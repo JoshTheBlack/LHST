@@ -127,7 +127,7 @@ pub struct JustAdded {
 }
 
 /// The tracker's catch-all platform. Its logo differs from title to title, so it is never kept.
-const OTHER: &str = "Other";
+pub const OTHER: &str = "Other";
 
 const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
@@ -207,6 +207,26 @@ pub fn is_studio(platform: &str) -> bool {
     STUDIOS.iter().any(|(_, p)| *p == platform)
 }
 
+/// TMDB's records for the television options that have no logo of their own in the app. Going by
+/// number matters: TMDB has several companies called TNT, and the first is Russian.
+const NETWORKS: &[(&str, u32)] = &[("BBC", 4), ("Bravo", 74), ("Max", 3186), ("MGM", 6219), ("PBS", 14), ("Peacock", 3353), ("Showtime", 67), ("Syfy", 77), ("TNT", 41)];
+
+/// Whether a TMDB company or network is the one an option is named after, ignoring endings such as "Pictures".
+fn same_maker(name: &str, option: &str) -> bool {
+    let core = |v: &str| {
+        let v = v.trim().to_lowercase();
+        let short = ["films", "pictures", "studios", "entertainment", "productions"].iter().find_map(|e| v.strip_suffix(e)).map(|v| v.trim_end().to_string());
+        short.filter(|s| !s.is_empty()).unwrap_or(v)
+    };
+    core(name) == core(option)
+}
+
+/// An option someone added to the tracker that the tables here don't know about.
+fn added_option<'a>(kind: Kind, d: &Value, options: &'a [String]) -> Option<&'a str> {
+    let makers = names(&d[if kind == Kind::Tv { "networks" } else { "production_companies" }]);
+    makers.iter().find_map(|m| options.iter().find(|o| *o != OTHER && same_maker(m, o))).map(String::as_str)
+}
+
 fn platform(kind: Kind, d: &Value) -> &'static str {
     let makers = names(&d["production_companies"]);
     let made_by = |part: &str| makers.iter().any(|m| m.starts_with(part));
@@ -269,11 +289,13 @@ fn trailer(sources: &[&Value]) -> Option<String> {
 fn maker_logo(kind: Kind, d: &Value, platform: &str) -> Option<String> {
     let path = |n: &Value| s(&n["logo_path"]).filter(|p| is_image_path(p));
     if kind == Kind::Tv {
-        return list(&d["networks"]).iter().find_map(path);
+        let named = |n: &&Value| platform == OTHER || n["name"].as_str().is_some_and(|n| same_maker(n, platform));
+        return list(&d["networks"]).iter().filter(named).find_map(path);
     }
     let studios = list(&d["production_companies"]);
     // In the table's order, so a Marvel film gets Marvel's logo and not a co-producer's.
     let ours = STUDIOS.iter().filter(|(_, p)| *p == platform).find_map(|(m, _)| studios.iter().filter(|n| n["name"].as_str().is_some_and(|n| n.starts_with(m))).find_map(path));
+    let ours = ours.or_else(|| studios.iter().filter(|n| n["name"].as_str().is_some_and(|n| same_maker(n, platform))).find_map(path));
     // A studio the tracker has no name for can still show its own logo.
     ours.or_else(|| studios.iter().find_map(path).filter(|_| platform == OTHER))
 }
@@ -425,9 +447,13 @@ impl App {
         } else {
             note("Air Dates", "TMDB has no dates yet.");
         }
-        let platform = platform(kind, &d);
+        let mut platform = platform(kind, &d);
+        if platform == OTHER {
+            let options = fields.iter().find(|f| f.name == "Studio/Platform").map_or(&[][..], |f| &f.options);
+            platform = added_option(kind, &d, options).unwrap_or(OTHER);
+        }
         set("Studio/Platform", platform.into());
-        if platform == "Other" {
+        if platform == OTHER {
             note("Studio/Platform", "Not recognised. Please choose one.");
         }
         let imdb = s(&d["external_ids"]["imdb_id"]).filter(|i| i.starts_with("tt")).unwrap_or_default();
@@ -553,11 +579,18 @@ impl App {
             if platform.is_empty() || !matches!(found, Logo::None) {
                 return Ok(found);
             }
-            let mut maker = if kind == e.kind { maker_logo(kind, &self.title(kind, e.tmdb_id).await?, platform) } else { None };
-            if maker.is_none() && kind == Kind::Movie {
-                maker = self.studio_logo(platform).await?;
+            let d = if kind == e.kind { self.title(kind, e.tmdb_id).await? } else { Value::Null };
+            let mut maker = maker_logo(kind, &d, platform);
+            if maker.is_none() {
+                maker = self.maker_by_name(kind, platform).await?;
             }
-            self.draw_logo(&slot, maker.as_deref(), platform != OTHER).await
+            let mut keep = platform != OTHER;
+            if maker.is_none() && kind == Kind::Tv {
+                // The show's own network is better than nothing, but must not be kept under another name.
+                maker = maker_logo(kind, &d, OTHER);
+                keep = false;
+            }
+            self.draw_logo(&slot, maker.as_deref(), keep).await
         };
         find.await.unwrap_or_else(|f: Fail| {
             f.log();
@@ -565,11 +598,23 @@ impl App {
         })
     }
 
-    /// Looks a studio up by name, for films where TMDB credits only a co-producer.
-    async fn studio_logo(&self, platform: &str) -> Res<Option<String>> {
-        let Some((name, _)) = STUDIOS.iter().find(|(_, p)| *p == platform) else { return Ok(None) };
-        let found = self.tmdb("search/company", &[("query", name)]).await?;
-        let mut named: Vec<_> = list(&found["results"]).iter().filter(|c| c["name"].as_str().is_some_and(|n| n.starts_with(name))).collect();
+    /// Finds a platform's logo without going by a title, for titles where TMDB credits only a co-producer.
+    pub async fn maker_by_name(&self, kind: Kind, platform: &str) -> Res<Option<String>> {
+        if kind == Kind::Tv {
+            let Some((_, id)) = NETWORKS.iter().find(|(p, _)| *p == platform) else { return Ok(None) };
+            return Ok(s(&self.tmdb(&format!("network/{id}"), &[]).await?["logo_path"]).filter(|p| is_image_path(p)));
+        }
+        let known = STUDIOS.iter().find(|(_, p)| *p == platform).map(|(n, _)| *n);
+        if platform.is_empty() || platform == OTHER {
+            return Ok(None);
+        }
+        let found = self.tmdb("search/company", &[("query", known.unwrap_or(platform))]).await?;
+        let ours = |c: &&Value| {
+            let name = c["name"].as_str().unwrap_or_default();
+            // Unrelated companies abroad often share a name, so a studio the app doesn't know must be American.
+            known.map_or_else(|| same_maker(name, platform) && c["origin_country"] == "US", |k| name.starts_with(k))
+        };
+        let mut named: Vec<_> = list(&found["results"]).iter().filter(ours).collect();
         // The shortest name is the studio itself, ahead of its regional and television arms.
         named.sort_by_key(|c| c["name"].as_str().map_or(0, str::len));
         Ok(named.into_iter().find_map(|c| s(&c["logo_path"])).filter(|p| is_image_path(p)))
@@ -735,6 +780,18 @@ mod tests {
         assert_eq!(maker_logo(Kind::Movie, &v, "Disney (MCU)").as_deref(), Some("/marvel.png"));
         assert_eq!(maker_logo(Kind::Movie, &v, "A24"), None, "never another studio's logo under this name");
         assert_eq!(maker_logo(Kind::Movie, &v, "Other").as_deref(), Some("/partner.png"));
+    }
+
+    #[test]
+    fn options_people_add_are_recognised() {
+        let options = ["Other".to_string(), "Max".into(), "Neon".into()];
+        let film = |name: &str| json!({"production_companies": [{"name": name, "logo_path": "/n.png"}]});
+        assert_eq!(added_option(Kind::Movie, &film("NEON"), &options), Some("Neon"));
+        assert_eq!(added_option(Kind::Movie, &film("Maxwell Films"), &options), None);
+        assert_eq!(maker_logo(Kind::Movie, &film("NEON"), "Neon").as_deref(), Some("/n.png"));
+        let show = json!({"networks": [{"name": "ITV1", "logo_path": "/itv.png"}]});
+        assert_eq!(maker_logo(Kind::Tv, &show, "BBC"), None, "never another network's logo under this name");
+        assert_eq!(maker_logo(Kind::Tv, &show, "Other").as_deref(), Some("/itv.png"));
     }
 
     #[test]

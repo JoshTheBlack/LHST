@@ -5,7 +5,7 @@ use crate::{
     db::text,
     error::{Fail, Res},
     tmdb::{Kind, list, s},
-    tracker::is_studio,
+    tracker::{OTHER, is_studio},
     vals,
 };
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
@@ -44,7 +44,68 @@ pub enum Logo {
     None,
 }
 
+/// One card on the Logos page.
+pub struct Card {
+    pub kind: Kind,
+    pub platform: String,
+    pub slot: String,
+    pub logo: Logo,
+}
+
+impl Card {
+    /// "Other" is left out because its logo differs from title to title.
+    pub fn missing(&self) -> bool {
+        matches!(self.logo, Logo::None) && self.platform != OTHER
+    }
+}
+
 impl App {
+    /// A card for every Studio/Platform option on any connected tracker, television first.
+    pub async fn logo_cards(&self) -> Res<Vec<Card>> {
+        let mut platforms = vec![];
+        for t in self.trackers().await? {
+            for p in self.fields(&t.source).await?.into_iter().filter(|f| f.name == "Studio/Platform").flat_map(|f| f.options) {
+                if !platforms.contains(&p) {
+                    platforms.push(p);
+                }
+            }
+        }
+        // Paramount and MGM make films and also run streaming services, so they appear in both groups.
+        let both = ["Paramount", "MGM"];
+        let mut out = vec![];
+        for kind in [Kind::Tv, Kind::Movie] {
+            for p in platforms.iter().filter(|p| is_studio(p) == (kind == Kind::Movie) || (kind == Kind::Tv && both.contains(&p.as_str()))) {
+                let slot = slot(kind, p);
+                out.push(Card { kind, platform: p.clone(), logo: self.logo(&slot).await?, slot });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Fetches a logo for every card without one. One failure must not stop the rest.
+    pub async fn fetch_missing_logos(&self) -> Res<(usize, Vec<String>)> {
+        let (mut got, mut failed) = (0, vec![]);
+        for c in self.logo_cards().await?.into_iter().filter(Card::missing) {
+            let one = async {
+                let mut maker = self.maker_by_name(c.kind, &c.platform).await?;
+                if maker.is_none() && c.kind == Kind::Tv {
+                    // An option the app doesn't know could be a studio as easily as a network.
+                    maker = self.maker_by_name(Kind::Movie, &c.platform).await?;
+                }
+                self.draw_logo(&c.slot, maker.as_deref(), true).await
+            };
+            match one.await {
+                Ok(Logo::Png { .. }) => got += 1,
+                Ok(_) => failed.push(c.platform),
+                Err(f) => {
+                    f.log();
+                    failed.push(c.platform);
+                }
+            }
+        }
+        Ok((got, failed))
+    }
+
     async fn stored_logo(&self, platform: &str, kind: &str) -> Res<Option<Vec<u8>>> {
         let r = self.db().row("SELECT png FROM logos WHERE platform = ? AND kind = ?", vals![platform, kind]).await?;
         Ok(r.and_then(|r| B64.decode(text(&r, "png")).ok()))

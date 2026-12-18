@@ -121,9 +121,7 @@ section .inline + .inline { margin-top: 1rem; }
 
 .added .panel { border-left: 3px solid var(--silver); }
 .added { margin-top: 0; }
-.years { display: flex; gap: 1rem; color: var(--soft); font-size: .88rem; }
-.years a { text-decoration: none; }
-.years a[aria-current] { color: var(--ink); border-bottom: 1px solid var(--silver); }
+.earlier { font-size: .88rem; color: var(--soft); margin-bottom: .8rem; }
 .tabs { position: relative; }
 .tabs > label { display: inline-block; cursor: pointer; padding: .5rem .2rem; margin-right: 1.5rem; color: var(--soft); border-bottom: 2px solid transparent; }
 .tabs > label:hover { color: var(--ink); }

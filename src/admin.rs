@@ -9,7 +9,7 @@ use crate::{
     logos::{self, Logo},
     pages::{csrf, page},
     tmdb::Kind,
-    tracker::is_studio,
+    tracker::OTHER,
     vals,
 };
 use axum::{
@@ -193,46 +193,56 @@ pub async fn change_trackers(State(app): AppState, s: Submitted) -> Res<Redirect
 // ---- Logos ----
 
 pub async fn logos(State(app): AppState, a: Admin) -> Res<Html<String>> {
-    let Ok(t) = app.tracker(None).await else {
-        return Ok(page(&a.0, "Logos", "/admin/logos", html! { h1 { "Logos" } p .empty { "Connect a tracker first." } }));
-    };
-    let platforms = app.fields(&t.source).await?.into_iter().find(|f| f.name == "Studio/Platform").map(|f| f.options).unwrap_or_default();
-    let mut all = vec![];
-    for kind in [Kind::Tv, Kind::Movie] {
-        let mut group = vec![];
-        // Paramount and MGM make films and also run streaming services, so they appear in both groups.
-        let both = ["Paramount", "MGM"];
-        for p in platforms.iter().filter(|p| is_studio(p) == (kind == Kind::Movie) || (kind == Kind::Tv && both.contains(&p.as_str()))) {
-            let slot = logos::slot(kind, p);
-            let l = app.logo(&slot).await?;
-            group.push((p, slot, l));
-        }
-        all.push((if kind == Kind::Tv { "Television" } else { "Movies" }, group));
+    logos_page(&app, &a.0, None).await
+}
+
+pub async fn fetch_logos(State(app): AppState, s: Submitted) -> Res<Html<String>> {
+    let s = s.admin()?;
+    let (got, failed) = app.fetch_missing_logos().await?;
+    if got > 0 {
+        app.record(&s.user.name, &format!("Fetched {got} logos from TMDB")).await;
     }
+    let mut said = format!("Fetched {got} {}.", if got == 1 { "logo" } else { "logos" });
+    if !failed.is_empty() {
+        said += &format!(" Nothing suitable was found for {}. You can upload those yourself.", failed.join(", "));
+    }
+    logos_page(&app, &s.user, Some(&said)).await
+}
+
+async fn logos_page(app: &App, user: &User, said: Option<&str>) -> Res<Html<String>> {
+    if app.trackers().await?.is_empty() {
+        return Ok(page(user, "Logos", "/admin/logos", html! { h1 { "Logos" } p .empty { "Connect a tracker first." } }));
+    }
+    let cards = app.logo_cards().await?;
     Ok(page(
-        &a.0,
+        user,
         "Logos",
         "/admin/logos",
         html! {
             h1 { "Logos" }
             p .soft { "These become the icons on tracker rows. A logo you upload is kept until you reset it. Anything without one gets a logo from TMDB the first time it's used: the streaming service for shows, and the studio for movies." }
-            @for (heading, group) in &all {
+            p .soft { "The list is every Studio/Platform option in your Notion trackers. Add an option there and it appears here." }
+            @if let Some(t) = said { p .notice role="status" { (t) } }
+            @if cards.iter().any(logos::Card::missing) {
+                form method="post" action="/admin/logos/fetch" { (csrf(user)) button { "Fetch missing logos" } }
+            }
+            @for (kind, heading) in [(Kind::Tv, "Television"), (Kind::Movie, "Movies")] {
             h2 .split { (heading) }
             div .logos {
-                @for (p, slot, l) in group {
+                @for logos::Card { platform: p, slot, logo: l, .. } in cards.iter().filter(|c| c.kind == kind) {
                     @let mine = matches!(l, Logo::Png { custom: true, .. });
                     div .panel {
                         @match l {
                             Logo::Png { .. } => { img src={ "/logo/" (url::form_urlencoded::byte_serialize(slot.as_bytes()).collect::<String>().replace('+', "%20")) } alt="" width="72" height="72"; }
                             Logo::Emoji { .. } => { span .ph { "Notion emoji" } }
-                            Logo::None => { span .ph { "None yet" } }
+                            Logo::None => { span .ph { @if p == OTHER { "Varies" } @else { "None yet" } } }
                         }
                         strong { (p) }
                         @if mine { small { "Custom" } }
                         details {
                             summary { "Change" }
                             form method="post" enctype="multipart/form-data" {
-                                (csrf(&a.0))
+                                (csrf(user))
                                 input type="hidden" name="platform" value=(slot);
                                 input type="file" name="file" accept="image/png,image/jpeg,image/webp" aria-label={ "New logo for " (p) };
                                 button { "Upload" }

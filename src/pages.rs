@@ -136,6 +136,11 @@ pub struct Find {
     /// The page just added, which gets its own row at the top.
     #[serde(default)]
     added: String,
+    /// Set to include the past year, which otherwise isn't fetched.
+    #[serde(default)]
+    past: String,
+    #[serde(default)]
+    tab: String,
 }
 
 fn poster(path: Option<&String>) -> Markup {
@@ -207,27 +212,34 @@ pub async fn home(State(app): AppState, user: User, Query(f): Query<Find>) -> Re
     ))
 }
 
-/// What shows below an empty search: the title just added, what starts next, and the whole tracker.
+/// What shows below an empty search: the title just added, what starts next, and every title by month.
 async fn overview(app: &App, user: &User, f: &Find) -> Res<Markup> {
     let trackers = app.trackers().await?;
-    let main = app.tracker(None).await?;
     let added = app.just_added(user, &f.added).await?;
-    let shown = match &added {
-        Some(a) => trackers.iter().find(|t| t.source == a.source).cloned().unwrap_or_else(|| main.clone()),
-        None => app.tracker(Some(&f.tracker)).await?,
-    };
-    let failed = |f: Fail| {
-        f.log();
-        html! { p .notice { (f.message) } }
-    };
-    let next = match app.tracker_rows(&main.source).await {
-        Ok(r) => coming_up(r),
-        Err(f) => return Ok(failed(f)),
-    };
-    let everything = match app.tracker_rows(&shown.source).await {
-        Ok(r) => index(r, &shown, &trackers, added.as_ref().map(|a| &a.row)),
-        Err(f) => failed(f),
-    };
+    let today = jiff::tz::TimeZone::UTC.to_datetime(jiff::Timestamp::now()).date();
+    let this_month = today.strftime("%Y-%m").to_string();
+    // A title added to an earlier month must still be visible in the list.
+    let past = !f.past.is_empty() || added.as_ref().is_some_and(|a| !a.row.start.is_empty() && month(&a.row) < this_month.as_str());
+    let from = if past { today.saturating_sub(jiff::Span::new().years(1)).strftime("%Y-%m").to_string() } else { this_month.clone() };
+    let (mut rows, mut problems) = (vec![], vec![]);
+    // Years that can't hold anything shown are not fetched. The main tracker also holds undated titles.
+    let oldest = today.year() as i64 - past as i64;
+    for t in trackers.iter().filter(|t| t.main || t.year >= oldest) {
+        match app.tracker_rows(&t.source).await {
+            Ok(r) => rows.extend(r),
+            Err(f) => {
+                problems.push(format!("{}: {}", t.name, f.message));
+                f.log();
+            }
+        }
+    }
+    // Notion can take a moment to list a new row, so it is put in by hand when missing.
+    if let Some(a) = added.as_ref().filter(|a| !rows.iter().any(|r| r.page_id == a.row.page_id)) {
+        rows.push(a.row.clone());
+    }
+    rows.sort_by(|a, b| (a.start.is_empty(), &a.start, &a.title).cmp(&(b.start.is_empty(), &b.start, &b.title)));
+    let on_movies = added.as_ref().map_or(f.tab == "movies", |a| is_movie(&a.row));
+    let open = added.as_ref().map_or(this_month.as_str(), |a| month(&a.row));
     Ok(html! {
         @if let Some(a) = &added {
             section .added aria-label="Just added" {
@@ -235,7 +247,7 @@ async fn overview(app: &App, user: &User, f: &Find) -> Res<Markup> {
                     div .row {
                         span .what role="status" {
                             strong { (a.row.title) }
-                            small { "Added to " (shown.name) @if !a.row.season.is_empty() { " · " (a.row.season) } }
+                            small { "Added" @if let Some(t) = trackers.iter().find(|t| t.source == a.source) { " to " (t.name) } @if !a.row.season.is_empty() { " · " (a.row.season) } }
                         }
                         @if crate::tracker::web_link(&a.row.url, true).is_ok() { a .button href=(a.row.url) target="_blank" rel="noopener noreferrer" { "Open in Notion ↗" } }
                         a .button href="/" { "Add another" }
@@ -246,8 +258,9 @@ async fn overview(app: &App, user: &User, f: &Find) -> Res<Markup> {
                 }
             }
         }
-        (next)
-        (everything)
+        @for p in &problems { p .notice { (p) } }
+        (coming_up(&rows, &today.to_string()))
+        (index(&rows, &from, open, on_movies, past))
     })
 }
 
@@ -261,21 +274,20 @@ fn tracker_row(r: &Row) -> Markup {
     }
 }
 
-fn today() -> String {
-    jiff::Timestamp::now().strftime("%Y-%m-%d").to_string()
-}
-
-fn coming_up(rows: Vec<Row>) -> Markup {
-    let today = today();
-    let mut next: Vec<_> = rows.into_iter().filter(|r| r.start >= today).collect();
-    next.sort_by(|a, b| a.start.cmp(&b.start));
+/// Expects rows in date order.
+fn coming_up(rows: &[Row], today: &str) -> Markup {
+    let next: Vec<_> = rows.iter().filter(|r| r.start.as_str() >= today).take(8).collect();
     html! {
         section {
             h2 { "Coming up" }
-            @if next.is_empty() { p .empty { "Nothing in this tracker starts after today." } }
-            @else { ul .list.panel { @for r in next.iter().take(8) { (tracker_row(r)) } } }
+            @if next.is_empty() { p .empty { "Nothing on the trackers starts after today." } }
+            @else { ul .list.panel { @for r in next { (tracker_row(r)) } } }
         }
     }
+}
+
+fn is_movie(r: &Row) -> bool {
+    r.category.contains("Movie")
 }
 
 /// The month a row starts in, such as `2026-12`, or nothing when it has no date.
@@ -283,24 +295,12 @@ fn month(r: &Row) -> &str {
     r.start.get(..7).unwrap_or_default()
 }
 
-/// Every row of one tracker, by month, with television and movies on separate tabs.
-fn index(mut rows: Vec<Row>, t: &Tracker, trackers: &[Tracker], added: Option<&Row>) -> Markup {
-    // Notion can take a moment to list a new row, so it is put in by hand when missing.
-    if let Some(a) = added.filter(|a| !rows.iter().any(|r| r.page_id == a.page_id)) {
-        rows.push(a.clone());
-    }
-    rows.sort_by(|a, b| (a.start.is_empty(), &a.start, &a.title).cmp(&(b.start.is_empty(), &b.start, &b.title)));
-    let is_movie = |r: &Row| r.category.contains("Movie");
-    let (movies, tv): (Vec<Row>, Vec<Row>) = rows.into_iter().partition(is_movie);
-    let on_movies = added.is_some_and(is_movie);
-    let now = today();
-    let open = added.map_or(&now[..7], month);
+/// Every title from one month onward, with television and movies on separate tabs. Expects rows in date order.
+fn index(rows: &[Row], from: &str, open: &str, on_movies: bool, past: bool) -> Markup {
+    let (movies, tv): (Vec<&Row>, Vec<&Row>) = rows.iter().filter(|r| r.start.is_empty() || month(r) >= from).partition(|r| is_movie(r));
     html! {
         section #index {
-            h2 { "Everything in " (t.name) }
-            @if trackers.len() > 1 {
-                p .years { "Year:" @for o in trackers { a href={ "/?tracker=" (o.id) "#index" } aria-current=[(o.id == t.id).then_some("true")] { (o.year) } } }
-            }
+            h2 { "All titles" small { (month_name(from)) " onward" } }
             div .tabs {
                 // Browsers may otherwise restore the last tab over the one chosen here.
                 input .hidden #tab-tv type="radio" name="tab" autocomplete="off" checked[!on_movies];
@@ -309,10 +309,14 @@ fn index(mut rows: Vec<Row>, t: &Tracker, trackers: &[Tracker], added: Option<&R
                 label for="tab-movies" { "Movies " small { (movies.len()) } }
                 @for (class, rows) in [("tv", &tv), ("movies", &movies)] {
                     div .tab.(class) {
+                        p .earlier {
+                            @if past { a href={ "/?tab=" (class) "#index" } { "Hide earlier months" } }
+                            @else { a href={ "/?past=1&tab=" (class) "#index" } { "Show the past year" } }
+                        }
                         @if rows.is_empty() { p .empty { "Nothing here yet." } }
                         @for group in rows.chunk_by(|a, b| month(a) == month(b)) {
-                            details .month open[month(&group[0]) == open] {
-                                summary { (month_name(month(&group[0]))) small { (group.len()) } }
+                            details .month open[month(group[0]) == open] {
+                                summary { (month_name(month(group[0]))) " " small { (group.len()) } }
                                 ul .list { @for r in group { (tracker_row(r)) } }
                             }
                         }
@@ -740,7 +744,7 @@ mod tests {
     }
 
     #[test]
-    fn the_index_lists_every_row_once() {
+    fn the_index_lists_titles_by_month() {
         let row = |id: &str, category: &str, start: &str| Row {
             page_id: id.into(),
             url: String::new(),
@@ -753,23 +757,26 @@ mod tests {
             imdb: String::new(),
             created: String::new(),
         };
-        let t = Tracker { id: "t".into(), name: "2026".into(), year: 2026, main: true, source: "s".into() };
-        let rows = vec![
-            row("a", "Television", "2026-03-09"),
-            row("b", "DTS Movie", "2026-03-01"),
-            row("c", "", ""),
-            row("d", "Television", "2025-12-30"),
-            row("e", "Television", "2026-03-02"),
+        let rows = [
+            row("old", "Television", "2026-02-27"),
+            row("a", "Television", "2026-03-02"),
+            row("b", "DTS Movie", "2026-03-05"),
+            row("c", "Television", "2026-03-09"),
+            row("d", "Television", "2027-01-04"),
+            row("e", "", ""),
         ];
-        let new = row("f", "Movie", "2026-07-01");
-        let html = index(rows, &t, std::slice::from_ref(&t), Some(&new)).into_string();
-        for id in ["a", "b", "c", "d", "e", "f"] {
-            assert_eq!(html.matches(&format!("Title {id}<")).count(), 1, "{id}");
+        let now = index(&rows, "2026-03", "2026-03", false, false).into_string();
+        for id in ["a", "b", "c", "d", "e"] {
+            assert_eq!(now.matches(&format!("Title {id}<")).count(), 1, "{id}");
         }
-        let at = |s: &str| html.find(s).unwrap_or_else(|| panic!("{s} is missing"));
-        assert!(at("December 2025") < at("March 2026") && at("Title e<") < at("Title a<") && at("Title a<") < at("No date yet"));
+        assert!(!now.contains("Title old") && now.contains("past=1"));
+        let at = |s: &str| now.find(s).unwrap_or_else(|| panic!("{s} is missing"));
+        assert!(at("Title a<") < at("Title c<") && at("Title c<") < at("January 2027") && at("January 2027") < at("No date yet"));
         assert!(at("No date yet") < at("Title b<"), "movies come after television");
-        assert_eq!(html.matches(" open>").count(), 1, "only the month of the new row is open");
+        assert_eq!(now.matches(" open>").count(), 2, "the current month is open on both tabs");
+        assert!(index(&rows, "2025-03", "2026-03", false, true).into_string().contains("Title old<"));
+        let next = coming_up(&rows, "2026-03-05").into_string();
+        assert!(next.contains("Title b<") && next.contains("Title d<") && !next.contains("Title a<") && !next.contains("Title e<"));
     }
 
     #[test]

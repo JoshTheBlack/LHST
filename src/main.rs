@@ -139,6 +139,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/admin/trackers", get(admin::trackers).post(admin::change_trackers))
         .route("/admin/trackers/new/{year}", get(year::page).post(year::change))
         .route("/admin/logos", get(admin::logos).post(admin::change_logo))
+        .route("/admin/logos/fetch", post(admin::fetch_logos))
         .route("/admin/keys", get(admin::keys).post(admin::change_keys))
         .route("/admin/settings", get(admin::settings).post(admin::change_settings))
         .route("/admin/activity", get(admin::activity))
