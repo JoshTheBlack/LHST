@@ -119,6 +119,13 @@ pub struct Added {
     pub url: String,
 }
 
+/// A row someone has just added, for showing it back to them.
+pub struct JustAdded {
+    pub row: Row,
+    pub source: String,
+    pub can_undo: bool,
+}
+
 /// The tracker's catch-all platform. Its logo differs from title to title, so it is never kept.
 const OTHER: &str = "Other";
 
@@ -574,6 +581,29 @@ impl App {
             Logo::Png { bytes, .. } => json!({"type": "file_upload", "file_upload": {"id": self.upload_png("logo.png", bytes).await?}}),
             Logo::None => json!({"type": "emoji", "emoji": if category == "Television" { "📺" } else { "🎬" }}),
         })
+    }
+
+    /// Finds a row added with this app. Anything else, including one already undone, is nothing.
+    pub async fn just_added(&self, user: &User, page_id: &str) -> Res<Option<JustAdded>> {
+        if page_id.is_empty() {
+            return Ok(None);
+        }
+        let Some(e) = self.db().row("SELECT data_source, user_id FROM entries WHERE page_id = ?", vals![page_id]).await? else { return Ok(None) };
+        let source = text(&e, "data_source");
+        let listed = self.tracker_rows(&source).await.unwrap_or_default().into_iter().find(|r| r.page_id == page_id);
+        let row = match listed {
+            Some(r) => r,
+            // Notion can take a moment to list a new row, but its own page is there at once.
+            None => match self.notion_get(&format!("pages/{page_id}")).await {
+                Ok(p) if p["in_trash"] != true => crate::notion::row(&p),
+                Ok(_) => return Ok(None),
+                Err(f) => {
+                    f.log();
+                    return Ok(None);
+                }
+            },
+        };
+        Ok(Some(JustAdded { row, source, can_undo: user.admin || text(&e, "user_id") == user.id }))
     }
 
     /// Moves a row to Notion's trash. Limited to rows this app added, so it can never remove anyone's earlier work.

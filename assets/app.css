@@ -119,6 +119,23 @@ section .inline + .inline { margin-top: 1rem; }
 .date { color: var(--soft); font-size: .88rem; min-width: 4rem; font-variant-numeric: tabular-nums; }
 .tag { font-size: .78rem; color: var(--soft); border: 1px solid var(--line); border-radius: 99px; padding: .1rem .6rem; white-space: nowrap; }
 
+.added .panel { border-left: 3px solid var(--silver); }
+.added { margin-top: 0; }
+.years { display: flex; gap: 1rem; color: var(--soft); font-size: .88rem; }
+.years a { text-decoration: none; }
+.years a[aria-current] { color: var(--ink); border-bottom: 1px solid var(--silver); }
+.tabs { position: relative; }
+.tabs > label { display: inline-block; cursor: pointer; padding: .5rem .2rem; margin-right: 1.5rem; color: var(--soft); border-bottom: 2px solid transparent; }
+.tabs > label:hover { color: var(--ink); }
+.tabs > :checked + label { color: var(--ink); border-color: var(--silver); }
+.tabs > :focus-visible + label { outline: 2px solid var(--silver); outline-offset: 2px; }
+.tab { display: none; border-top: 1px solid var(--line); padding-top: 1rem; }
+#tab-tv:checked ~ .tv, #tab-movies:checked ~ .movies { display: block; }
+.month { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); margin: 0 0 .5rem; }
+.month summary { color: var(--ink); margin: 0; padding: .7rem 1rem; }
+.month summary small { margin-left: .6rem; }
+.month .list { margin: 0; border-top: 1px solid var(--line); }
+
 .arts { display: grid; grid-template-columns: repeat(auto-fill, minmax(165px, 1fr)); gap: .6rem; margin-bottom: 1rem; }
 .art { position: relative; cursor: pointer; border-radius: var(--radius); overflow: hidden; aspect-ratio: 16 / 9; background: var(--field); display: block; border: 2px solid transparent; }
 .art input { position: absolute; opacity: 0; }

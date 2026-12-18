@@ -1,12 +1,13 @@
-//! The pages people use to add shows. All HTML is built here with maud, which escapes every value.
+//! The pages people use to add shows and movies. All HTML is built here with maud, which escapes every value.
 //! Nothing depends on JavaScript: each step is an ordinary form or link.
 
 use crate::{
     App, ImageHost,
     auth::{Fields, Submitted, User},
+    crypto,
     error::{Fail, Res},
     logos::Logo,
-    notion::Field,
+    notion::{Field, Row},
     tmdb::{self, Kind, is_image_path},
     tracker::{Content, Draft, NewEntry, Tracker, Values},
 };
@@ -18,12 +19,18 @@ use axum::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use maud::{DOCTYPE, Html as Markup, html};
 use serde::Deserialize;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, LazyLock},
+};
 
 type AppState = State<Arc<App>>;
 
 /// Backdrops shown before "More artwork" is opened.
 const FIRST_IMAGES: usize = 12;
+
+/// Browsers keep the stylesheet for a day, so its address changes whenever its content does.
+static STYLE_VERSION: LazyLock<String> = LazyLock::new(|| crypto::hash(include_str!("../assets/app.css")).chars().filter(char::is_ascii_alphanumeric).take(12).collect());
 
 fn shell(title: &str, body: Markup) -> Html<String> {
     Html(
@@ -35,7 +42,7 @@ fn shell(title: &str, body: Markup) -> Html<String> {
                     meta name="viewport" content="width=device-width, initial-scale=1";
                     meta name="color-scheme" content="dark";
                     title { (title) " · Lorehounds Show Tracker" }
-                    link rel="stylesheet" href={ "/assets/app.css?v=" (env!("CARGO_PKG_VERSION")) };
+                    link rel="stylesheet" href={ "/assets/app.css?v=" (*STYLE_VERSION) };
                     link rel="icon" href="/assets/icon.png";
                 }
                 body { (body) }
@@ -54,7 +61,7 @@ pub fn page(user: &User, title: &str, here: &str, body: Markup) -> Html<String> 
             header .top {
                 a .brand href="/" { img src="/assets/wordmark.png" alt="The Lorehounds Podcast" width="635" height="285"; }
                 nav aria-label="Main" {
-                    (link("/", "Add a show"))
+                    (link("/", "Add a title"))
                     @if user.admin {
                         (link("/admin/people", "People"))
                         (link("/admin/trackers", "Trackers"))
@@ -126,6 +133,9 @@ pub struct Find {
     q: String,
     #[serde(default)]
     tracker: String,
+    /// The page just added, which gets its own row at the top.
+    #[serde(default)]
+    added: String,
 }
 
 fn poster(path: Option<&String>) -> Markup {
@@ -145,7 +155,7 @@ pub async fn home(State(app): AppState, user: User, Query(f): Query<Find>) -> Re
                 h1 { "Connect your tracker" }
                 div .panel {
                     @if user.admin {
-                        p { "Two things are needed before shows can be added:" }
+                        p { "Two things are needed before titles can be added:" }
                         ol {
                             li { a href="/admin/settings" { "Add the Notion and TMDB keys" } " (skip this if they were set when the app was installed)" }
                             li { a href="/admin/trackers" { "Choose the Notion tracker" } }
@@ -155,13 +165,12 @@ pub async fn home(State(app): AppState, user: User, Query(f): Query<Find>) -> Re
             },
         ));
     }
-    let t = app.tracker(None).await?;
     let mut hits = app.search(&f.q).await?;
     app.mark_added(&mut hits).await?;
-    let upcoming = if f.q.is_empty() { Some(upcoming(&app, &t).await) } else { None };
+    let overview = if f.q.is_empty() { Some(overview(&app, &user, &f).await?) } else { None };
     Ok(page(
         &user,
-        "Add a show",
+        "Add a title",
         "/",
         html! {
             h1 { "Add a show or movie" }
@@ -169,7 +178,7 @@ pub async fn home(State(app): AppState, user: User, Query(f): Query<Find>) -> Re
                 input type="search" name="q" value=(f.q) placeholder="Search by title" aria-label="Title" required maxlength="100" autofocus[f.q.is_empty()];
                 button .main { "Search" }
             }
-            @if let Some(list) = upcoming { (list) }
+            @if let Some(o) = overview { (o) }
             @else if hits.is_empty() {
                 p .empty { "Nothing on TMDB matches “" (f.q) "”. Check the spelling, or try the original title." }
             } @else {
@@ -198,35 +207,124 @@ pub async fn home(State(app): AppState, user: User, Query(f): Query<Find>) -> Re
     ))
 }
 
-async fn upcoming(app: &App, t: &Tracker) -> Markup {
-    let today = jiff::Timestamp::now().strftime("%Y-%m-%d").to_string();
-    let rows = match app.tracker_rows(&t.source).await {
-        Ok(r) => r,
-        Err(f) => {
-            f.log();
-            return html! { p .notice { (f.message) } };
-        }
+/// What shows below an empty search: the title just added, what starts next, and the whole tracker.
+async fn overview(app: &App, user: &User, f: &Find) -> Res<Markup> {
+    let trackers = app.trackers().await?;
+    let main = app.tracker(None).await?;
+    let added = app.just_added(user, &f.added).await?;
+    let shown = match &added {
+        Some(a) => trackers.iter().find(|t| t.source == a.source).cloned().unwrap_or_else(|| main.clone()),
+        None => app.tracker(Some(&f.tracker)).await?,
     };
-    let total = rows.len();
+    let failed = |f: Fail| {
+        f.log();
+        html! { p .notice { (f.message) } }
+    };
+    let next = match app.tracker_rows(&main.source).await {
+        Ok(r) => coming_up(r),
+        Err(f) => return Ok(failed(f)),
+    };
+    let everything = match app.tracker_rows(&shown.source).await {
+        Ok(r) => index(r, &shown, &trackers, added.as_ref().map(|a| &a.row)),
+        Err(f) => failed(f),
+    };
+    Ok(html! {
+        @if let Some(a) = &added {
+            section .added aria-label="Just added" {
+                div .panel.list {
+                    div .row {
+                        span .what role="status" {
+                            strong { (a.row.title) }
+                            small { "Added to " (shown.name) @if !a.row.season.is_empty() { " · " (a.row.season) } }
+                        }
+                        @if crate::tracker::web_link(&a.row.url, true).is_ok() { a .button href=(a.row.url) target="_blank" rel="noopener noreferrer" { "Open in Notion ↗" } }
+                        a .button href="/" { "Add another" }
+                        @if a.can_undo {
+                            form method="post" action="/undo" { (csrf(user)) input type="hidden" name="page_id" value=(a.row.page_id); button .quiet { "Undo" } }
+                        }
+                    }
+                }
+            }
+        }
+        (next)
+        (everything)
+    })
+}
+
+fn tracker_row(r: &Row) -> Markup {
+    html! {
+        li { a href=(r.url) target="_blank" rel="noopener noreferrer" {
+            time .date datetime=(r.start) { @if r.start.is_empty() { "TBD" } @else { (pretty(&r.start)) } }
+            span .what { strong { (r.title) } small { (r.platform) @if !r.season.is_empty() { " · " (r.season) } } }
+            span .go { "Open in Notion ↗" }
+        } }
+    }
+}
+
+fn today() -> String {
+    jiff::Timestamp::now().strftime("%Y-%m-%d").to_string()
+}
+
+fn coming_up(rows: Vec<Row>) -> Markup {
+    let today = today();
     let mut next: Vec<_> = rows.into_iter().filter(|r| r.start >= today).collect();
     next.sort_by(|a, b| a.start.cmp(&b.start));
     html! {
         section {
-            h2 { "Coming up" small { (total) " titles in " (t.name) } }
+            h2 { "Coming up" }
             @if next.is_empty() { p .empty { "Nothing in this tracker starts after today." } }
-            @else {
-                ul .list.panel {
-                    @for r in next.iter().take(8) {
-                        li { a href=(r.url) target="_blank" rel="noopener noreferrer" {
-                            time .date datetime=(r.start) { (pretty(&r.start)) }
-                            span .what { strong { (r.title) } small { (r.platform) @if !r.season.is_empty() { " · " (r.season) } } }
-                            span .go { "Open in Notion ↗" }
-                        } }
+            @else { ul .list.panel { @for r in next.iter().take(8) { (tracker_row(r)) } } }
+        }
+    }
+}
+
+/// The month a row starts in, such as `2026-12`, or nothing when it has no date.
+fn month(r: &Row) -> &str {
+    r.start.get(..7).unwrap_or_default()
+}
+
+/// Every row of one tracker, by month, with television and movies on separate tabs.
+fn index(mut rows: Vec<Row>, t: &Tracker, trackers: &[Tracker], added: Option<&Row>) -> Markup {
+    // Notion can take a moment to list a new row, so it is put in by hand when missing.
+    if let Some(a) = added.filter(|a| !rows.iter().any(|r| r.page_id == a.page_id)) {
+        rows.push(a.clone());
+    }
+    rows.sort_by(|a, b| (a.start.is_empty(), &a.start, &a.title).cmp(&(b.start.is_empty(), &b.start, &b.title)));
+    let is_movie = |r: &Row| r.category.contains("Movie");
+    let (movies, tv): (Vec<Row>, Vec<Row>) = rows.into_iter().partition(is_movie);
+    let on_movies = added.is_some_and(is_movie);
+    let now = today();
+    let open = added.map_or(&now[..7], month);
+    html! {
+        section #index {
+            h2 { "Everything in " (t.name) }
+            @if trackers.len() > 1 {
+                p .years { "Year:" @for o in trackers { a href={ "/?tracker=" (o.id) "#index" } aria-current=[(o.id == t.id).then_some("true")] { (o.year) } } }
+            }
+            div .tabs {
+                // Browsers may otherwise restore the last tab over the one chosen here.
+                input .hidden #tab-tv type="radio" name="tab" autocomplete="off" checked[!on_movies];
+                label for="tab-tv" { "TV " small { (tv.len()) } }
+                input .hidden #tab-movies type="radio" name="tab" autocomplete="off" checked[on_movies];
+                label for="tab-movies" { "Movies " small { (movies.len()) } }
+                @for (class, rows) in [("tv", &tv), ("movies", &movies)] {
+                    div .tab.(class) {
+                        @if rows.is_empty() { p .empty { "Nothing here yet." } }
+                        @for group in rows.chunk_by(|a, b| month(a) == month(b)) {
+                            details .month open[month(&group[0]) == open] {
+                                summary { (month_name(month(&group[0]))) small { (group.len()) } }
+                                ul .list { @for r in group { (tracker_row(r)) } }
+                            }
+                        }
                     }
                 }
             }
         }
     }
+}
+
+fn month_name(month: &str) -> String {
+    format!("{month}-01").parse::<jiff::civil::Date>().map_or("No date yet".into(), |d| d.strftime("%B %Y").to_string())
 }
 
 fn pretty(date: &str) -> String {
@@ -592,23 +690,8 @@ async fn preview_page(app: &App, user: &User, t: &Tracker, e: &NewEntry, fields:
 pub async fn save(State(app): AppState, s: Submitted) -> Res<Response> {
     let e = entry(&s.form)?;
     match app.add(&s.user, &e).await {
-        Ok(a) => Ok(page(
-            &s.user,
-            "Added",
-            "",
-            html! {
-                h1 { "Added to the tracker" }
-                div .panel {
-                    p { strong { @if let Some(Content::One(v)) = e.values.get("Title") { (v) } } " is now in every view it belongs to." }
-                    div .actions {
-                        @if crate::tracker::web_link(&a.url, true).is_ok() { a .button.main href=(a.url) target="_blank" rel="noopener noreferrer" { "Open in Notion ↗" } }
-                        a .button href="/" { "Add another" }
-                        form method="post" action="/undo" { (csrf(&s.user)) input type="hidden" name="page_id" value=(a.page_id); button .quiet { "Undo" } }
-                    }
-                }
-            },
-        )
-        .into_response()),
+        // Redirecting means reloading the page can't send the form again.
+        Ok(a) => Ok(Redirect::to(&format!("/?added={}", a.page_id)).into_response()),
         Err(f) if f.status == 409 && f.message.contains("already in") => {
             let t = app.target(&e).await?;
             let fields = app.fields(&t.source).await?;
@@ -654,6 +737,39 @@ mod tests {
         assert_eq!(e.cover.as_deref(), Some("https://image.tmdb.org/t/p/original/a.jpg"));
         assert_eq!((e.tmdb_id, e.season), (5, Some(2)));
         assert!(entry(&form(&[("cover", "/../../x")])).is_err());
+    }
+
+    #[test]
+    fn the_index_lists_every_row_once() {
+        let row = |id: &str, category: &str, start: &str| Row {
+            page_id: id.into(),
+            url: String::new(),
+            title: format!("Title {id}"),
+            category: category.into(),
+            season: String::new(),
+            platform: String::new(),
+            start: start.into(),
+            end: String::new(),
+            imdb: String::new(),
+            created: String::new(),
+        };
+        let t = Tracker { id: "t".into(), name: "2026".into(), year: 2026, main: true, source: "s".into() };
+        let rows = vec![
+            row("a", "Television", "2026-03-09"),
+            row("b", "DTS Movie", "2026-03-01"),
+            row("c", "", ""),
+            row("d", "Television", "2025-12-30"),
+            row("e", "Television", "2026-03-02"),
+        ];
+        let new = row("f", "Movie", "2026-07-01");
+        let html = index(rows, &t, std::slice::from_ref(&t), Some(&new)).into_string();
+        for id in ["a", "b", "c", "d", "e", "f"] {
+            assert_eq!(html.matches(&format!("Title {id}<")).count(), 1, "{id}");
+        }
+        let at = |s: &str| html.find(s).unwrap_or_else(|| panic!("{s} is missing"));
+        assert!(at("December 2025") < at("March 2026") && at("Title e<") < at("Title a<") && at("Title a<") < at("No date yet"));
+        assert!(at("No date yet") < at("Title b<"), "movies come after television");
+        assert_eq!(html.matches(" open>").count(), 1, "only the month of the new row is open");
     }
 
     #[test]
