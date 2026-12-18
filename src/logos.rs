@@ -37,6 +37,9 @@ pub fn slot(kind: Kind, platform: &str) -> String {
     if kind == Kind::Movie && is_studio(platform) { format!("{MOVIE}{platform}") } else { platform.into() }
 }
 
+/// What drawn logos are stored as. Changing the name when their look changes means older ones are drawn again.
+const DRAWN: &str = "framed";
+
 #[derive(Clone)]
 pub enum Logo {
     Png { bytes: Vec<u8>, custom: bool },
@@ -129,7 +132,7 @@ impl App {
         if let Some((id, url)) = self.workspace_emoji(platform).await {
             return Ok(Logo::Emoji { id, url });
         }
-        if let Some(bytes) = self.stored_logo(platform, "generated").await? {
+        if let Some(bytes) = self.stored_logo(platform, DRAWN).await? {
             return Ok(Logo::Png { bytes, custom: false });
         }
         Ok(Logo::None)
@@ -150,7 +153,7 @@ impl App {
             (None, None) => return Ok(Logo::None),
         };
         if keep {
-            self.save_logo(slot, "generated", &png).await?;
+            self.save_logo(slot, DRAWN, &png).await?;
         }
         Ok(Logo::Png { bytes: png, custom: false })
     }
@@ -184,17 +187,27 @@ fn read(bytes: &[u8]) -> Res<RgbaImage> {
     Ok(r.decode().map_err(bad)?.into_rgba8())
 }
 
-fn finish(mut img: RgbaImage, round: bool) -> Res<Vec<u8>> {
-    if round {
-        let (r, edge) = (SIZE as f32 / 6.0, SIZE as f32 / 2.0);
-        for (x, y, p) in img.enumerate_pixels_mut() {
-            let dx = ((x as f32 + 0.5 - edge).abs() - (edge - r)).max(0.0);
-            let dy = ((y as f32 + 0.5 - edge).abs() - (edge - r)).max(0.0);
-            // Fading over one pixel keeps the corner smooth.
-            let cover = (r - (dx * dx + dy * dy).sqrt() + 0.5).clamp(0.0, 1.0);
-            p[3] = (p[3] as f32 * cover) as u8;
-        }
-    }
+/// How much of a pixel lies inside a centred rounded square. Fading over one pixel keeps the curve smooth.
+fn inside(x: u32, y: u32, side: f32, radius: f32) -> f32 {
+    let from_corner = |v: u32| ((v as f32 + 0.5 - SIZE as f32 / 2.0).abs() - (side / 2.0 - radius)).max(0.0);
+    (radius - from_corner(x).hypot(from_corner(y)) + 0.5).clamp(0.0, 1.0)
+}
+
+/// Gives a logo the look of the tracker's own ones: rounded, inside a white border, with a thin
+/// clear margin. The sizes were measured from those images.
+fn frame(img: &RgbaImage) -> RgbaImage {
+    const OUTER: (f32, f32) = (248.0, 50.0);
+    const INNER: (f32, f32) = (220.0, 38.0);
+    let side = INNER.0 as u32;
+    let logo = centred(&imageops::resize(img, side, side, imageops::FilterType::Lanczos3), Rgba([255; 4]));
+    RgbaImage::from_fn(SIZE, SIZE, |x, y| {
+        let (p, show) = (logo.get_pixel(x, y), inside(x, y, INNER.0, INNER.1));
+        let mix = |c: u8| (c as f32 * show + 255.0 * (1.0 - show)).round() as u8;
+        Rgba([mix(p[0]), mix(p[1]), mix(p[2]), (inside(x, y, OUTER.0, OUTER.1) * 255.0).round() as u8])
+    })
+}
+
+fn encode(img: RgbaImage) -> Res<Vec<u8>> {
     let mut out = Cursor::new(vec![]);
     DynamicImage::ImageRgba8(img).write_to(&mut out, ImageFormat::Png).map_err(|e| Fail::new(500, "The logo could not be saved.").detail(e))?;
     Ok(out.into_inner())
@@ -212,13 +225,13 @@ fn centred(img: &RgbaImage, back: Rgba<u8>) -> RgbaImage {
     out
 }
 
-/// An uploaded logo: re-encoded, which also drops any hidden data in the original file.
+/// An uploaded logo: kept in the shape it was made, but re-encoded, which also drops any hidden data in the original file.
 pub fn custom(bytes: &[u8]) -> Res<Vec<u8>> {
-    finish(centred(&fit(&read(bytes)?, SIZE), Rgba([0, 0, 0, 0])), false)
+    encode(centred(&fit(&read(bytes)?, SIZE), Rgba([0, 0, 0, 0])))
 }
 
 fn square(bytes: &[u8]) -> Res<Vec<u8>> {
-    finish(centred(&fit(&read(bytes)?, SIZE), Rgba([0, 0, 0, 0])), true)
+    encode(frame(&centred(&fit(&read(bytes)?, SIZE), Rgba([255; 4]))))
 }
 
 /// A wide wordmark centred on whichever of black or white makes it easier to see.
@@ -226,7 +239,7 @@ fn tile(bytes: &[u8]) -> Res<Vec<u8>> {
     let img = read(bytes)?;
     let (sum, n) = img.pixels().filter(|p| p[3] > 128).fold((0f32, 0f32), |(sum, n), p| (sum + 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32, n + 1.0));
     let back = if sum / n.max(1.0) > 110.0 { Rgba([0, 0, 0, 255]) } else { Rgba([255, 255, 255, 255]) };
-    finish(centred(&fit(&img, SIZE * 82 / 100), back), true)
+    encode(frame(&centred(&fit(&img, SIZE * 82 / 100), back)))
 }
 
 #[cfg(test)]
@@ -245,7 +258,11 @@ mod tests {
             assert_eq!(read(&made).unwrap().dimensions(), (SIZE, SIZE));
         }
         let dark_back = read(&tile(&png(600, 200, [255; 4])).unwrap()).unwrap();
-        assert_eq!(dark_back.get_pixel(128, 20).0, [0, 0, 0, 255]);
+        assert_eq!(dark_back.get_pixel(128, 40).0, [0, 0, 0, 255]);
+        assert_eq!((dark_back.get_pixel(128, 10).0, dark_back.get_pixel(0, 0)[3], dark_back.get_pixel(12, 12)[3]), ([255; 4], 0, 0), "white border, clear corners");
+        let theirs = read(bundled("Netflix").unwrap()).unwrap();
+        let differs = dark_back.enumerate_pixels().filter(|(x, y, p)| p[3].abs_diff(theirs.get_pixel(*x, *y)[3]) > 128).count();
+        assert!(differs < 120, "the outline differs from the tracker's logos in {differs} places");
     }
 
     #[test]
