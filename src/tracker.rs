@@ -19,6 +19,7 @@ use utoipa::ToSchema;
 
 /// Notion rejects any single piece of text longer than this.
 const CHUNK: usize = 2000;
+pub const MAX_VIDEOS: usize = 4;
 const MAX_TEXT: usize = 10_000;
 
 #[derive(Clone, Serialize, ToSchema)]
@@ -54,8 +55,10 @@ pub struct Draft {
     pub cover: Option<String>,
     /// TMDB image paths to choose a cover from.
     pub backdrops: Vec<String>,
-    pub tagline: String,
-    pub overview: String,
+    /// Trailers and teasers to choose from, the likeliest first.
+    pub videos: Vec<Video>,
+    /// Descriptions to choose from. The season's own comes before the show's.
+    pub texts: Vec<Text>,
     pub fields: Vec<Field>,
     /// A matching row already in the tracker.
     pub existing: Option<Row>,
@@ -63,6 +66,26 @@ pub struct Draft {
     pub tracker: Tracker,
     /// Set when the title starts in a year that has no tracker yet. `tracker` is then only a stand-in.
     pub missing_year: Option<i64>,
+}
+
+#[derive(Clone, Serialize, ToSchema)]
+pub struct Video {
+    pub url: String,
+    pub name: String,
+    /// `Trailer` or `Teaser`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub published: String,
+    /// The season it belongs to, when TMDB or its name says so.
+    pub season: Option<u32>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct Text {
+    /// `season`, `title` or `tagline`.
+    pub from: &'static str,
+    pub label: String,
+    pub text: String,
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]
@@ -77,6 +100,9 @@ pub struct NewEntry {
     /// An https image address.
     #[serde(default)]
     pub cover: Option<String>,
+    /// Links to videos shown on the row's page, at most four. Left empty, the Trailer field's video is shown.
+    #[serde(default)]
+    pub videos: Vec<String>,
     /// Keyed by the tracker's field names. Dates are `{"start": "2026-01-31", "end": "2026-02-28"}`.
     pub values: Values,
     /// Fields allowed to gain a dropdown option the tracker does not have yet.
@@ -276,13 +302,86 @@ fn genre(tmdb: &str) -> &str {
     }
 }
 
-/// Official trailers first; the season's own videos are passed before the show's.
-fn trailer(sources: &[&Value]) -> Option<String> {
-    let trailers = |v: &Value| list(&v["results"]).iter().filter(|v| v["site"] == "YouTube" && v["type"] == "Trailer").cloned().collect::<Vec<_>>();
-    let all = sources.iter().map(|v| trailers(v)).find(|t| !t.is_empty())?;
-    let pick = all.iter().find(|v| v["official"] == true).or(all.first())?;
-    let key = pick["key"].as_str().filter(|k| k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))?;
-    Some(format!("https://youtu.be/{key}"))
+/// The season a video's name mentions, such as "Season 3 Official Trailer" or "S03 Teaser".
+fn named_season(name: &str) -> Option<u32> {
+    let name = name.to_lowercase();
+    let words: Vec<_> = name.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let after = words.windows(2).find(|w| matches!(w[0], "season" | "series")).and_then(|w| w[1].parse().ok());
+    after.or_else(|| words.iter().find_map(|w| w.strip_prefix('s')?.parse().ok()))
+}
+
+/// Trailers and teasers to choose from. Within each group the oldest comes first: compared with
+/// what the Lorehounds picked for 2026, the first trailer beat later ones, which are often
+/// "final" trailers and TV spots.
+fn videos(season: Option<u32>, of_season: &Value, of_title: &Value) -> Vec<Video> {
+    let mut found: Vec<(_, Video)> = vec![];
+    for (v, own) in list(&of_season["results"]).iter().map(|v| (v, true)).chain(list(&of_title["results"]).iter().map(|v| (v, false))) {
+        let Some(key) = v["key"].as_str().filter(|k| is_video_key(k)) else { continue };
+        let kind = v["type"].as_str().unwrap_or_default();
+        let url = format!("https://youtu.be/{key}");
+        if v["site"] != "YouTube" || !matches!(kind, "Trailer" | "Teaser") || found.iter().any(|(_, f)| f.url == url) {
+            continue;
+        }
+        let name = s(&v["name"]).unwrap_or_default();
+        let belongs = if own { season } else { season.and(named_season(&name)) };
+        let scope = match belongs {
+            Some(n) if Some(n) == season => 0,
+            Some(_) => 2,
+            None => 1,
+        };
+        // TMDB files "Official Teaser Trailer" as a trailer, and also versions few people want embedded.
+        let lower = name.to_lowercase();
+        let teaser = kind == "Teaser" || lower.contains("teaser");
+        let special = ["sign language", "audio desc", "tickets", "tv spot", "now playing", "final trailer"].iter().any(|w| lower.contains(w));
+        let published: String = v["published_at"].as_str().and_then(|d| d.get(..10)).unwrap_or_default().into();
+        // From the second season on, a show-wide trailer is probably for an earlier one, so even a
+        // teaser for the right season beats it. For a first season they are the same thing.
+        let group = if season.is_some_and(|n| n > 1) { (scope, teaser as u8) } else { (if scope == 2 { 9 } else { teaser as u8 }, scope) };
+        found.push(((group, special, v["official"] != true, published.clone()), Video { url, name, kind: kind.into(), published, season: belongs }));
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    found.into_iter().map(|(_, v)| v).take(40).collect()
+}
+
+fn is_video_key(k: &str) -> bool {
+    (6..=20).contains(&k.len()) && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// The video's ID, for any of the ways a YouTube link is written.
+pub fn youtube_key(link: &str) -> Option<String> {
+    let u = url::Url::parse(link).ok()?;
+    let key = match u.host_str()?.trim_start_matches("www.").trim_start_matches("m.") {
+        "youtu.be" => u.path_segments()?.next()?.to_string(),
+        "youtube.com" | "youtube-nocookie.com" => match u.query_pairs().find(|(k, _)| k == "v") {
+            Some((_, v)) => v.into_owned(),
+            None => u.path_segments()?.nth(1)?.to_string(),
+        },
+        _ => return None,
+    };
+    is_video_key(&key).then_some(key)
+}
+
+/// The Notion block that plays a video on the page. Notion only has a player for some sites.
+fn video_block(link: &str) -> Value {
+    let host = url::Url::parse(link).ok().and_then(|u| u.host_str().map(|h| h.trim_start_matches("www.").to_string()));
+    if youtube_key(link).is_some() || host.as_deref() == Some("vimeo.com") {
+        json!({"type": "video", "video": {"type": "external", "external": {"url": link}}})
+    } else {
+        json!({"type": "embed", "embed": {"url": link}})
+    }
+}
+
+/// Text from TMDB, the season's own first. TMDB has no taglines for seasons, only for whole shows.
+fn texts(kind: Kind, season: Option<u32>, of_season: &Value, d: &Value) -> Vec<Text> {
+    let whole = if kind == Kind::Tv { "Whole show" } else { "Overview" };
+    [
+        ("season", season.map_or(String::new(), |n| format!("Season {n}")), &of_season["overview"]),
+        ("title", whole.into(), &d["overview"]),
+        ("tagline", if kind == Kind::Tv { "Show's tagline" } else { "Tagline" }.into(), &d["tagline"]),
+    ]
+    .into_iter()
+    .filter_map(|(from, label, v)| Some(Text { from, label, text: v.as_str().map(str::trim).filter(|t| !t.is_empty())?.into() }))
+    .collect()
 }
 
 /// TMDB path of the logo for a platform: the movie's studio, or the show's network.
@@ -392,7 +491,7 @@ impl App {
         };
         let title = s(&d[if kind == Kind::Tv { "name" } else { "title" }]).unwrap_or_default();
         set("Title", title.clone());
-        let mut overview = s(&d["overview"]).unwrap_or_default();
+        let mut of_season = Value::Null;
         let (mut label, mut heading) = (String::new(), title.clone());
         let range;
         if let Some(n) = season {
@@ -404,24 +503,17 @@ impl App {
             set("Category", "Television".into());
             set("Season", label.clone());
             set("Total Episodes", episodes(eps.len() as u64));
-            if let Some(o) = s(&sd["overview"]).filter(|_| n > 1) {
-                overview = o;
-            }
             let plan = schedule(&dates).or_else(|| {
                 let start = day(&sd["air_date"])?;
                 Some(Schedule { start, end: start, week_day: "TBD".into(), initial: "TBD".into(), note: Some("TMDB only has a start date for this season so far.") })
             });
             set("Week Day", plan.as_ref().map_or("TBD".into(), |p| p.week_day.clone()));
             set("Initial Episode Release", plan.as_ref().map_or("TBD".into(), |p| p.initial.clone()));
-            set("Trailer", trailer(&[&sd["videos"], &d["videos"]]).unwrap_or_default());
-            if n > 1 && trailer(&[&sd["videos"]]).is_none() {
-                note("Trailer", "TMDB has no trailer for this season, so this may be for an earlier one.");
-            }
             note("Air Dates", plan.as_ref().and_then(|p| p.note).unwrap_or("TMDB dates can be a day off from US air dates."));
             range = plan.map(|p| (p.start, p.end));
+            of_season = sd;
         } else {
             set("Category", "Movie".into());
-            set("Trailer", trailer(&[&d["videos"]]).unwrap_or_default());
             // Type 3 is a full cinema release; premieres and limited runs come earlier.
             let us = list(&d["release_dates"]["results"]).iter().find(|r| r["iso_3166_1"] == "US");
             let cinema = us.and_then(|r| list(&r["release_dates"]).iter().filter(|x| x["type"] == 3).filter_map(|x| day(&x["release_date"])).min());
@@ -463,7 +555,16 @@ impl App {
         if let Some(q) = s(&d["external_ids"]["wikidata_id"]) {
             set("Wikipedia", self.wikipedia(&q).await.unwrap_or_default());
         }
-        set("Logline", overview.clone());
+        let texts = texts(kind, season, &of_season, &d);
+        set("Logline", texts.first().filter(|t| t.from != "tagline").map(|t| t.text.clone()).unwrap_or_default());
+        let videos = videos(season, &of_season["videos"], &d["videos"]);
+        // A video named after another season is offered, but never chosen for anyone.
+        if let Some(v) = videos.first().filter(|v| v.season.is_none() || v.season == season) {
+            set("Trailer", v.url.clone());
+            if v.season.is_none() && season.is_some_and(|n| n > 1) {
+                note("Trailer", "TMDB has no trailer for this season, so the one chosen may be for an earlier season.");
+            }
+        }
         if let Some((start, end)) = range {
             values.insert("Air Dates".into(), Content::Range { start: start.to_string(), end: Some(end.to_string()) });
         }
@@ -472,8 +573,7 @@ impl App {
         values.retain(|k, _| fields.iter().any(|f| f.name == *k));
         let existing = self.tracker_rows(&t.source).await?.into_iter().find(|r| r.is(&title, &label, &imdb));
         let cover = s(&d["backdrop_path"]).filter(|p| is_image_path(p)).or(backdrops.first().cloned()).map(|p| tmdb::image(&p, "original"));
-        let tagline = s(&d["tagline"]).unwrap_or_default();
-        Ok(Draft { kind, tmdb_id: id, season, heading, values, notes, cover, backdrops, tagline, overview, fields, existing, tracker: t, missing_year })
+        Ok(Draft { kind, tmdb_id: id, season, heading, values, notes, cover, backdrops, videos, texts, fields, existing, tracker: t, missing_year })
     }
 
     /// Checks every value against the tracker's own fields and converts it to Notion's format.
@@ -492,6 +592,10 @@ impl App {
         if let Some(c) = &e.cover {
             web_link(c, true)?;
         }
+        if e.videos.len() > MAX_VIDEOS {
+            return Err(Fail::bad(format!("Choose at most {MAX_VIDEOS} videos.")));
+        }
+        e.videos.iter().try_for_each(|v| web_link(v, true))?;
         Ok(Value::Object(props))
     }
 
@@ -544,6 +648,10 @@ impl App {
             if let Some(c) = &e.cover {
                 body["cover"] = json!({"type": "external", "external": {"url": c}});
             }
+            // The Trailer field is only a link, so the page gets a player as well.
+            let trailer = one("Trailer");
+            let shown: Vec<&str> = if e.videos.is_empty() { vec![&trailer] } else { e.videos.iter().map(String::as_str).collect() };
+            body["children"] = shown.into_iter().filter(|v| !v.is_empty()).map(video_block).collect();
             match self.notion_post("pages", &body).await {
                 // After a timeout the row may exist, so look before reporting a failure.
                 Err(f) if f.status == 504 => find().await?.map(|r| Added { page_id: r.page_id, url: r.url }).ok_or(f),
@@ -759,7 +867,17 @@ mod tests {
     #[test]
     fn edited_dates_are_compared_with_the_rest() {
         let t = Tracker { id: String::new(), name: String::new(), year: 2027, main: true, source: String::new() };
-        let mut e = NewEntry { tracker: None, kind: Kind::Tv, tmdb_id: 1, season: Some(1), cover: None, values: Values::new(), new_options: vec![], allow_duplicate: false };
+        let mut e = NewEntry {
+            tracker: None,
+            kind: Kind::Tv,
+            tmdb_id: 1,
+            season: Some(1),
+            cover: None,
+            videos: vec![],
+            values: Values::new(),
+            new_options: vec![],
+            allow_duplicate: false,
+        };
         e.values.insert("Air Dates".into(), Content::Range { start: "2027-04-02".into(), end: None });
         for (k, v) in [("Quarter", "Q1"), ("Year", "2027"), ("Week Day", "Binge")] {
             e.values.insert(k.into(), Content::One(v.into()));
@@ -795,11 +913,42 @@ mod tests {
     }
 
     #[test]
-    fn season_trailers_beat_show_trailers() {
-        let v = |k: &str, o: bool| json!({"results": [{"site": "YouTube", "type": "Trailer", "key": k, "official": o}]});
-        assert_eq!(trailer(&[&v("season", false), &v("show", true)]).as_deref(), Some("https://youtu.be/season"));
-        assert_eq!(trailer(&[&json!({}), &v("show", true)]).as_deref(), Some("https://youtu.be/show"));
-        assert_eq!(trailer(&[&v("\"><script>", true)]), None);
+    fn videos_for_the_right_season_come_first() {
+        let v = |key: &str, kind: &str, name: &str, day: &str| json!({"site": "YouTube", "type": kind, "key": key, "name": name, "official": true, "published_at": day});
+        let season =
+            json!({"results": [v("teaser3", "Teaser", "Teaser", "2026-01-01"), v("final3", "Trailer", "Final", "2026-03-01"), v("first3", "Trailer", "Trailer", "2026-02-01")]});
+        let show = json!({"results": [
+            v("season1", "Trailer", "Season 1 Trailer", "2022-01-01"), v("general", "Trailer", "Official Trailer", "2022-01-02"), v("named3", "Trailer", "S03 | Trailer", "2026-02-02"),
+            v("first3", "Trailer", "Trailer", "2026-02-01"), v("clip123", "Clip", "Clip", "2026-01-01"), v("\"><script>", "Trailer", "x", "2026-01-01")
+        ]});
+        let order = |n, a: &Value, b: &Value| videos(n, a, b).iter().map(|v| v.url.rsplit('/').next().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(order(Some(3), &season, &show), ["first3", "named3", "final3", "teaser3", "general", "season1"]);
+        let film = json!({"results": [v("teaser0", "Trailer", "Official Teaser Trailer", "2025-12-01"), v("signed0", "Trailer", "American Sign Language Trailer", "2026-01-01"), v("main000", "Trailer", "Official Trailer", "2026-03-01")]});
+        assert_eq!(order(None, &Value::Null, &film), ["main000", "signed0", "teaser0"]);
+        let first = json!({"results": [v("teaser1", "Teaser", "Teaser", "2026-01-01")]});
+        assert_eq!(order(Some(1), &first, &json!({"results": [v("general", "Trailer", "Trailer", "2026-02-01")]})), ["general", "teaser1"]);
+        assert_eq!(order(None, &Value::Null, &json!({"results": [v("sequel", "Trailer", "Season 9 joke", "2026-02-01")]})), ["sequel"]);
+        assert_eq!((named_season("The Show Season 12: Trailer"), named_season("S02 Teaser"), named_season("Stars")), (Some(12), Some(2), None));
+    }
+
+    #[test]
+    fn season_text_comes_first() {
+        let d = json!({"overview": "Show", "tagline": "Line"});
+        let from = |v: Vec<Text>| v.iter().map(|t| t.from).collect::<Vec<_>>();
+        assert_eq!(from(texts(Kind::Tv, Some(1), &json!({"overview": "Season"}), &d)), ["season", "title", "tagline"]);
+        assert_eq!(from(texts(Kind::Tv, Some(2), &json!({"overview": " "}), &d)), ["title", "tagline"]);
+        assert_eq!(from(texts(Kind::Movie, None, &Value::Null, &json!({}))), [""; 0]);
+    }
+
+    #[test]
+    fn video_links() {
+        for l in ["https://youtu.be/a8RHqN93qfo?si=x", "https://www.youtube.com/watch?pp=1&v=a8RHqN93qfo", "https://m.youtube.com/embed/a8RHqN93qfo"] {
+            assert_eq!(youtube_key(l).as_deref(), Some("a8RHqN93qfo"), "{l}");
+            assert_eq!(video_block(l)["type"], "video");
+        }
+        assert_eq!(youtube_key("https://evil.test/watch?v=a8RHqN93qfo"), None);
+        assert_eq!(youtube_key("https://youtu.be/\"onload"), None);
+        assert_eq!(video_block("https://example.com/v")["embed"]["url"], "https://example.com/v");
     }
 
     #[test]

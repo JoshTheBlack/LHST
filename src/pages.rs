@@ -9,7 +9,7 @@ use crate::{
     logos::Logo,
     notion::{Field, Row},
     tmdb::{self, Kind, is_image_path},
-    tracker::{Content, Draft, NewEntry, Tracker, Values},
+    tracker::{Content, Draft, MAX_VIDEOS, NewEntry, Tracker, Values, Video, youtube_key},
 };
 use axum::{
     extract::{Path, Query, State},
@@ -28,6 +28,8 @@ type AppState = State<Arc<App>>;
 
 /// Backdrops shown before "More artwork" is opened.
 const FIRST_IMAGES: usize = 12;
+/// Trailers shown before "More videos" is opened.
+const FIRST_VIDEOS: usize = 5;
 
 /// Browsers keep the stylesheet for a day, so its address changes whenever its content does.
 static STYLE_VERSION: LazyLock<String> = LazyLock::new(|| crypto::hash(include_str!("../assets/app.css")).chars().filter(char::is_ascii_alphanumeric).take(12).collect());
@@ -396,12 +398,65 @@ fn entry_inputs(user: &User, kind: Kind, id: u64, season: Option<u32>) -> Markup
     }
 }
 
-/// Lets the page show one cover that is hosted somewhere other than TMDB.
+/// Lets the page show YouTube's thumbnails, and one cover that is hosted somewhere other than TMDB.
 fn allow_image(mut r: Response, cover: Option<&str>) -> Response {
+    let mut hosts = "https://i.ytimg.com".to_string();
     if let Some(u) = cover.and_then(|c| url::Url::parse(c).ok()).filter(|u| u.scheme() == "https") {
-        r.extensions_mut().insert(ImageHost(u.origin().ascii_serialization()));
+        hosts = format!("{hosts} {}", u.origin().ascii_serialization());
     }
+    r.extensions_mut().insert(ImageHost(hosts));
     r
+}
+
+fn thumbnail(link: &str) -> Markup {
+    html! {
+        @if let Some(k) = youtube_key(link) { img src={ "https://i.ytimg.com/vi/" (k) "/mqdefault.jpg" } alt="" width="320" height="180" loading="lazy" referrerpolicy="no-referrer"; }
+        @else { span .blank { "Video" } }
+    }
+}
+
+/// Choosing which videos the row gets. The first one ticked also fills the Trailer field.
+fn video_picker(d: &Draft, chosen: &[String]) -> Markup {
+    let outside = chosen.iter().find(|c| !d.videos.iter().any(|v| v.url == **c)).map(String::as_str).unwrap_or_default();
+    // Ticked videos are always in view, even when they come from further down the list.
+    let (first, rest): (Vec<_>, Vec<_>) = d.videos.iter().enumerate().partition(|(i, v)| *i < FIRST_VIDEOS || chosen.contains(&v.url));
+    let item = |v: &Video| {
+        html! {
+            li {
+                label {
+                    input type="checkbox" name="video" value=(v.url) checked[chosen.contains(&v.url)];
+                    (thumbnail(&v.url))
+                    span .what {
+                        strong { (v.name) }
+                        small {
+                            @match (v.season, d.kind) {
+                                (Some(n), _) => { "Season " (n) " · " }
+                                (None, Kind::Tv) => { "Whole show · " }
+                                _ => {}
+                            }
+                            (v.kind) @if !v.published.is_empty() { " · " (v.published) }
+                        }
+                    }
+                }
+                a .go href=(v.url) target="_blank" rel="noopener noreferrer" aria-label={ "Watch " (v.name) } { "Watch ↗" }
+            }
+        }
+    };
+    html! {
+        section .panel {
+            h2 { "Trailers" small { (d.videos.len()) " to choose from" } }
+            p .soft { "Ticked videos play on the title's Notion page, in this order. The first also goes in the Trailer field. Choose up to " (MAX_VIDEOS) "." }
+            @if let Some(n) = d.notes.get("Trailer").filter(|_| chosen.len() == 1 && d.videos.first().is_some_and(|v| v.url == chosen[0])) { p .notice { (n) } }
+            @if !first.is_empty() { ul .list.videos { @for (_, v) in &first { (item(v)) } } }
+            @if !rest.is_empty() {
+                details { summary { "More videos (" (rest.len()) ")" } ul .list.videos { @for (_, v) in &rest { (item(v)) } } }
+            }
+            label .field { span { "Or link to another video" }
+                input type="url" name="video" value=(outside) placeholder="https://" pattern="https://.*" maxlength="500";
+                em .hint { "This is added to the ones ticked above." }
+            }
+        }
+    }
 }
 
 fn editor(user: &User, trackers: &[Tracker], d: &Draft, edited: Option<&NewEntry>, problem: Option<&str>) -> Response {
@@ -424,6 +479,12 @@ fn editor(user: &User, trackers: &[Tracker], d: &Draft, edited: Option<&NewEntry
     };
     let here = format!("/add/{}/{}{}", d.kind.path(), d.tmdb_id, d.season.map_or(String::new(), |n| format!("/{n}")));
     let asked = edited.and_then(|e| e.tracker.as_deref()).unwrap_or_default();
+    let has_trailer = d.fields.iter().any(|f| f.name == "Trailer");
+    let chosen = match (edited, values.get("Trailer")) {
+        (Some(e), _) if !e.videos.is_empty() => e.videos.clone(),
+        (_, Some(Content::One(v))) if !v.is_empty() => vec![v.clone()],
+        _ => vec![],
+    };
     let small = |f: &&Field| !matches!(f.kind.as_str(), "rich_text" | "multi_select") && f.kind != "url";
     let body = html! {
         p .crumb { a href="/" { "← Search" } }
@@ -473,15 +534,26 @@ fn editor(user: &User, trackers: &[Tracker], d: &Draft, edited: Option<&NewEntry
                 }
                 div .grid { @for f in d.fields.iter().filter(small) { (input(f, values, &d.notes)) } }
             }
+            (video_picker(d, &chosen))
+            // Tells the next page that this tracker has the field, which the first video then fills.
+            @if has_trailer { input type="hidden" name="f:Trailer" value=""; }
             section .panel {
                 h2 { "Description and links" }
-                @for f in d.fields.iter().filter(|f| !small(f)) {
+                @for f in d.fields.iter().filter(|f| !small(f) && f.name != "Trailer") {
                     (input(f, values, &d.notes))
                     @if f.name == "Logline" {
-                        p .picks {
-                            @if let Some(Content::One(v)) = values.get("Logline") { span { (v.chars().count()) " characters" } }
-                            @if !d.tagline.is_empty() { button .quiet formaction="/review" name="use" value="tagline" { "Use the tagline: “" (d.tagline) "”" } }
-                            @if !d.overview.is_empty() { button .quiet formaction="/review" name="use" value="overview" { "Use TMDB's overview (" (d.overview.chars().count()) " characters)" } }
+                        @let now = match values.get("Logline") { Some(Content::One(v)) => v.trim(), _ => "" };
+                        p .picks { span { (now.chars().count()) " characters" } }
+                        @if !d.texts.is_empty() {
+                            ul .list.texts {
+                                @for t in &d.texts {
+                                    li .row {
+                                        span .what { strong { (t.label) } small { (t.text.chars().count()) " characters" } p { (t.text) } }
+                                        @if t.text == now { span .tag { "In use" } }
+                                        @else { button formaction="/review" name="use" value=(t.from) { "Use this" } }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -572,6 +644,10 @@ fn entry(f: &Fields) -> Res<NewEntry> {
             _ => {}
         }
     }
+    let videos: Vec<String> = f.0.iter().filter(|(k, v)| k == "video" && !v.trim().is_empty()).map(|(_, v)| v.trim().to_string()).collect();
+    if let Some(t) = values.get_mut("Trailer") {
+        *t = Content::One(videos.first().cloned().unwrap_or_default());
+    }
     let typed = f.get("cover_url");
     let cover = match (typed, f.get("cover")) {
         ("", "") => None,
@@ -585,6 +661,7 @@ fn entry(f: &Fields) -> Res<NewEntry> {
         tmdb_id: f.get("id").parse().map_err(|_| Fail::bad("The form was not understood."))?,
         season: f.get("season").parse().ok(),
         cover,
+        videos,
         values,
         new_options,
         allow_duplicate: f.get("allow_duplicate") == "yes",
@@ -599,13 +676,11 @@ async fn edit_again(app: &App, user: &User, e: &NewEntry, problem: Option<&str>)
 /// Back to the form with the person's edits intact, optionally swapping in a different logline.
 pub async fn review(State(app): AppState, s: Submitted) -> Res<Response> {
     let mut e = entry(&s.form)?;
-    let usage = s.form.get("use");
-    if !usage.is_empty() {
-        let d = app.title(e.kind, e.tmdb_id).await?;
-        let text = if usage == "tagline" { &d["tagline"] } else { &d["overview"] };
-        e.values.insert("Logline".into(), Content::One(text.as_str().unwrap_or_default().into()));
+    let d = app.draft(e.tracker.as_deref(), e.kind, e.tmdb_id, e.season).await?;
+    if let Some(t) = d.texts.iter().find(|t| t.from == s.form.get("use")) {
+        e.values.insert("Logline".into(), Content::One(t.text.clone()));
     }
-    edit_again(&app, &s.user, &e, None).await
+    Ok(editor(&s.user, &app.trackers().await?, &d, Some(&e), None))
 }
 
 pub async fn preview(State(app): AppState, s: Submitted) -> Res<Response> {
@@ -655,6 +730,10 @@ async fn preview_page(app: &App, user: &User, t: &Tracker, e: &NewEntry, fields:
                     }
                     @if let Some(r) = e.values.get("Air Dates") { p { (show(r)) } }
                     p .soft { (one("Logline")) }
+                    @if !e.videos.is_empty() {
+                        p .soft { "Playing on the page:" }
+                        div .playing { @for v in &e.videos { a href=(v) target="_blank" rel="noopener noreferrer" aria-label="Watch this video" { (thumbnail(v)) } } }
+                    }
                 }
             }
             dl .panel {
@@ -671,6 +750,7 @@ async fn preview_page(app: &App, user: &User, t: &Tracker, e: &NewEntry, fields:
             (entry_inputs(user, e.kind, e.tmdb_id, e.season))
             input type="hidden" name="tracker" value=(e.tracker.as_deref().unwrap_or_default());
             input type="hidden" name="cover_url" value=(e.cover.as_deref().unwrap_or_default());
+            @for v in &e.videos { input type="hidden" name="video" value=(v); }
             @for (k, v) in &e.values {
                 @match v {
                     Content::One(v) => { input type="hidden" name={ "f:" (k) } value={ @if e.new_options.contains(k) { "+" } (v) }; }

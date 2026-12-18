@@ -33,7 +33,7 @@ use std::{
 };
 use tokio::sync::Mutex;
 
-/// Attached to a response whose page shows one image from outside TMDB.
+/// Attached to a response whose page shows images from outside TMDB. Holds the hosts they may come from.
 #[derive(Clone)]
 pub struct ImageHost(pub String);
 
