@@ -74,8 +74,8 @@ async fn people_page(app: &App, a: &Admin, said: Option<Markup>) -> Res<Html<Str
                 label .field { span { "Role" } select name="role" { option value="editor" { "Editor: adds titles" } option value="admin" { "Administrator: manages the app too" } } }
                 @if invites {
                     label .field { span { "Invitation" } select name="invite" {
-                        option value="link" { "Give me a link to send" }
                         option value="email" { "Email it to them" }
+                        option value="link" { "Give me a link to send" }
                         option value="none" { "None: they can already sign in" }
                     } }
                 }
