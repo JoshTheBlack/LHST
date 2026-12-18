@@ -146,6 +146,15 @@ e, r = login("ed", sid="e1", tamper={"name": evil}); check("invited person gets 
 check("names are escaped", evil not in a.get(APP + "/admin/people").text and "&lt;script&gt;" in a.get(APP + "/admin/people").text)
 check("editor can't open admin pages", e.get(APP + "/admin/people").status_code == 403)
 check("editor can't post admin forms", post(e, "/admin/people", csrf=token(e, "/"), do="add", email="y@example.com", role="admin").status_code == 403)
+te = token(e, "/"); nav = e.get(APP + "/").text
+check("editors see trackers and logos only", "/admin/trackers" in nav and "/admin/logos" in nav and not any("/admin/" + p in nav for p in ["people", "keys", "settings", "activity"]))
+for p in ["keys", "settings", "activity"]: check("editor can't open " + p, e.get(APP + "/admin/" + p).status_code == 403)
+for p, d in [("keys", {"do": "add", "name": "x", "days": "30"}), ("settings", {"do": "tmdb_key", "value": "x"})]: check("editor can't change " + p, post(e, "/admin/" + p, csrf=te, **d).status_code == 403)
+check("editor can open trackers and logos", all(e.get(APP + "/admin/" + p).status_code == 200 for p in ["trackers", "logos"]))
+check("editor can change trackers", post(e, "/admin/trackers", csrf=te, do="remove", id="none").status_code == 303)
+check("tracker changes need a token", post(e, "/admin/trackers", do="remove", id="none").status_code == 403)
+check("trackers and logos are closed to strangers", all(requests.get(APP + p, allow_redirects=False).status_code == 303 for p in ["/admin/trackers", "/admin/logos", "/admin/trackers/new/2030"]) and requests.post(APP + "/admin/logos/fetch", allow_redirects=False).status_code == 303)
+check("editor can upload a logo", e.post(APP + "/admin/logos", data={"csrf": te, "platform": "Hulu", "reset": "yes"}, files={"file": ("", b"")}, allow_redirects=False).status_code == 303)
 check("another person's token refused", post(a, "/admin/people", csrf=token(e, "/"), do="add", email="y@example.com").status_code == 403)
 check("SQL text is only text", post(a, "/admin/people", csrf=t, do="remove", id="' OR '1'='1").status_code == 400 and inside(e))
 

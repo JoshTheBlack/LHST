@@ -7,7 +7,7 @@
 use crate::{
     App,
     admin::connect,
-    auth::{Admin, Submitted, User},
+    auth::{Submitted, User},
     error::{Fail, Res},
     notion::Row,
     pages::{csrf, page as layout},
@@ -98,8 +98,8 @@ impl App {
     }
 }
 
-pub async fn page(State(app): State<Arc<App>>, a: Admin, Path(year): Path<i64>, Query(q): Query<Next>) -> Res<Html<String>> {
-    show(&app, &a.0, year, &q.next, None).await
+pub async fn page(State(app): State<Arc<App>>, user: User, Path(year): Path<i64>, Query(q): Query<Next>) -> Res<Html<String>> {
+    show(&app, &user, year, &q.next, None).await
 }
 
 async fn show(app: &App, user: &User, year: i64, next: &str, problem: Option<&str>) -> Res<Html<String>> {
@@ -165,7 +165,6 @@ fn renamed(name: &str, from: &Tracker, year: i64) -> String {
 
 pub async fn change(State(app): State<Arc<App>>, Path(year): Path<i64>, s: Submitted) -> Result<Redirect, axum::response::Response> {
     use axum::response::IntoResponse;
-    let s = s.admin().map_err(IntoResponse::into_response)?;
     let next = s.form.get("next").to_string();
     match set_up(&app, &s.user, year, s.form.get("source")).await {
         Ok(()) => Ok(Redirect::to(if next.is_empty() { "/admin/trackers" } else { crate::auth::safe_next(&next) })),

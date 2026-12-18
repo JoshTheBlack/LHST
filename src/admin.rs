@@ -1,4 +1,5 @@
-//! Pages for administrators: people, trackers, logos, API keys, secrets, storage and activity.
+//! Pages for looking after the app. Everyone on the list can use trackers and logos. People, API
+//! keys, secrets, storage and activity are for administrators only.
 
 use crate::{
     App,
@@ -27,8 +28,8 @@ fn date(t: i64) -> String {
     jiff::Timestamp::from_second(t).ok().filter(|_| t > 0).map_or("Never".into(), |d| d.strftime("%Y-%m-%d %H:%M UTC").to_string())
 }
 
-fn row_button(a: &Admin, to: &str, action: &str, id: &str, label: &str) -> Markup {
-    html! { form method="post" action=(to) { (csrf(&a.0)) input type="hidden" name="id" value=(id); button .quiet name="do" value=(action) { (label) } } }
+fn row_button(user: &User, to: &str, action: &str, id: &str, label: &str) -> Markup {
+    html! { form method="post" action=(to) { (csrf(user)) input type="hidden" name="id" value=(id); button .quiet name="do" value=(action) { (label) } } }
 }
 
 // ---- People ----
@@ -71,7 +72,7 @@ async fn people_page(app: &App, a: &Admin, said: Option<Markup>) -> Res<Html<Str
             form .inline.panel method="post" {
                 (csrf(&a.0))
                 label .field { span { "Email address" } input type="email" name="email" required maxlength="180"; }
-                label .field { span { "Role" } select name="role" { option value="editor" { "Editor: adds titles" } option value="admin" { "Administrator: manages the app too" } } }
+                label .field { span { "Role" } select name="role" { option value="editor" { "Editor: adds titles, manages trackers and logos" } option value="admin" { "Administrator: also manages people, keys and settings" } } }
                 @if invites {
                     label .field { span { "Invitation" } select name="invite" {
                         option value="email" { "Email it to them" }
@@ -100,12 +101,12 @@ async fn people_page(app: &App, a: &Admin, said: Option<Markup>) -> Res<Html<Str
                         span .tag { @if text(r, "role") == "admin" { "Administrator" } @else { "Editor" } }
                         @if id != a.0.id {
                             @if new && invites {
-                                (row_button(a, "/admin/people", "email", &id, if until > 0 { "Email again" } else { "Email invitation" }))
-                                (row_button(a, "/admin/people", "invite", &id, if until > 0 { "New link" } else { "Get link" }))
-                                @if until > now() { (row_button(a, "/admin/people", "cancel", &id, "Cancel invite")) }
+                                (row_button(&a.0, "/admin/people", "email", &id, if until > 0 { "Email again" } else { "Email invitation" }))
+                                (row_button(&a.0, "/admin/people", "invite", &id, if until > 0 { "New link" } else { "Get link" }))
+                                @if until > now() { (row_button(&a.0, "/admin/people", "cancel", &id, "Cancel invite")) }
                             }
-                            (row_button(a, "/admin/people", "role", &id, if text(r, "role") == "admin" { "Make editor" } else { "Make administrator" }))
-                            (row_button(a, "/admin/people", "remove", &id, "Remove"))
+                            (row_button(&a.0, "/admin/people", "role", &id, if text(r, "role") == "admin" { "Make editor" } else { "Make administrator" }))
+                            (row_button(&a.0, "/admin/people", "remove", &id, "Remove"))
                         } @else { span .soft { "You" } }
                     }
                 }
@@ -197,17 +198,17 @@ pub async fn change_people(State(app): AppState, s: Submitted) -> Res<Response> 
 
 // ---- Trackers ----
 
-pub async fn trackers(State(app): AppState, a: Admin) -> Res<Html<String>> {
+pub async fn trackers(State(app): AppState, user: User) -> Res<Html<String>> {
     let list = app.trackers().await?;
     Ok(page(
-        &a.0,
+        &user,
         "Trackers",
         "/admin/trackers",
         html! {
             h1 { "Trackers" }
             p .soft { "Titles go to the tracker for the year they start. Undated titles go to the main one." }
             form .inline.panel method="post" {
-                (csrf(&a.0))
+                (csrf(&user))
                 label .field { span { "Link to the tracker in Notion" } input name="link" required maxlength="500" placeholder="https://www.notion.so/…"; }
                 label .field.short { span { "Year" } input type="number" name="year" min="2000" max="2100" required; }
                 button .main name="do" value="add" { "Connect" }
@@ -220,8 +221,8 @@ pub async fn trackers(State(app): AppState, a: Admin) -> Res<Html<String>> {
                     @for t in &list {
                         li .row {
                             span .what { strong { (t.name) } small { (t.year) } }
-                            @if t.main { span .tag { "Main" } } @else { (row_button(&a, "/admin/trackers", "main", &t.id, "Make main")) }
-                            (row_button(&a, "/admin/trackers", "remove", &t.id, "Disconnect"))
+                            @if t.main { span .tag { "Main" } } @else { (row_button(&user, "/admin/trackers", "main", &t.id, "Make main")) }
+                            (row_button(&user, "/admin/trackers", "remove", &t.id, "Disconnect"))
                         }
                     }
                 }
@@ -254,7 +255,6 @@ pub async fn connect(app: &App, user: &User, name: &str, source: &str, year: i64
 }
 
 pub async fn change_trackers(State(app): AppState, s: Submitted) -> Res<Redirect> {
-    let s = s.admin()?;
     let (db, id) = (app.db(), s.form.get("id"));
     match s.form.get("do") {
         "add" => {
@@ -277,12 +277,11 @@ pub async fn change_trackers(State(app): AppState, s: Submitted) -> Res<Redirect
 
 // ---- Logos ----
 
-pub async fn logos(State(app): AppState, a: Admin) -> Res<Html<String>> {
-    logos_page(&app, &a.0, None).await
+pub async fn logos(State(app): AppState, user: User) -> Res<Html<String>> {
+    logos_page(&app, &user, None).await
 }
 
 pub async fn fetch_logos(State(app): AppState, s: Submitted) -> Res<Html<String>> {
-    let s = s.admin()?;
     let (got, failed) = app.fetch_missing_logos().await?;
     if got > 0 {
         app.record(&s.user.name, &format!("Fetched {got} logos from TMDB")).await;
@@ -342,7 +341,7 @@ async fn logos_page(app: &App, user: &User, said: Option<&str>) -> Res<Html<Stri
     ))
 }
 
-pub async fn change_logo(State(app): AppState, a: Admin, headers: HeaderMap, mut form: Multipart) -> Res<Redirect> {
+pub async fn change_logo(State(app): AppState, user: User, headers: HeaderMap, mut form: Multipart) -> Res<Redirect> {
     let broken = |e: axum::extract::multipart::MultipartError| Fail::bad("The upload was too large or incomplete. The limit is 3 MB.").detail(e);
     let (mut token, mut platform, mut file, mut reset) = (String::new(), String::new(), vec![], false);
     while let Some(part) = form.next_field().await.map_err(broken)? {
@@ -354,18 +353,18 @@ pub async fn change_logo(State(app): AppState, a: Admin, headers: HeaderMap, mut
             _ => {}
         }
     }
-    check_csrf(&app, &headers, &a.0, &token)?;
+    check_csrf(&app, &headers, &user, &token)?;
     if platform.is_empty() || platform.len() > 100 {
         return Err(Fail::bad("The form was not understood."));
     }
     if reset {
         app.db().run("DELETE FROM logos WHERE platform = ?", vals![&platform]).await?;
-        app.record(&a.0.name, &format!("Reset the {platform} logo")).await;
+        app.record(&user.name, &format!("Reset the {platform} logo")).await;
     } else if file.is_empty() {
         return Err(Fail::bad("Choose an image first."));
     } else {
         app.save_logo(&platform, "custom", &logos::custom(&file)?).await?;
-        app.record(&a.0.name, &format!("Changed the {platform} logo")).await;
+        app.record(&user.name, &format!("Changed the {platform} logo")).await;
     }
     Ok(Redirect::to("/admin/logos"))
 }
@@ -402,7 +401,7 @@ async fn keys_page(app: &App, a: &Admin, fresh: Option<&str>) -> Res<Html<String
                         li .row {
                             span .what { strong { (text(r, "name")) } small { (text(r, "owner")) " · last used " (date(int(r, "used"))) } }
                             span .tag { @if int(r, "expires") < now() { "Expired" } @else { "Until " (date(int(r, "expires")).get(..10).unwrap_or_default()) } }
-                            (row_button(a, "/admin/keys", "revoke", &text(r, "id"), "Revoke"))
+                            (row_button(&a.0, "/admin/keys", "revoke", &text(r, "id"), "Revoke"))
                         }
                     }
                 }

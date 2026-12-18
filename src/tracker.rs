@@ -411,7 +411,7 @@ impl App {
             Some(i) => all.iter().find(|t| t.id == i),
             None => all.iter().find(|t| t.main).or(all.first()),
         };
-        found.cloned().ok_or_else(|| Fail::new(404, "No tracker is connected yet. An administrator can add one under Trackers."))
+        found.cloned().ok_or_else(|| Fail::new(404, "No tracker is connected yet. Add one under Trackers."))
     }
 
     /// The tracker for a title: the one asked for, else the one for the year it starts. The second

@@ -64,10 +64,10 @@ pub fn page(user: &User, title: &str, here: &str, body: Markup) -> Html<String> 
                 a .brand href="/" { img src="/assets/wordmark.png" alt="The Lorehounds Podcast" width="635" height="285"; }
                 nav aria-label="Main" {
                     (link("/", "Add a title"))
+                    (link("/admin/trackers", "Trackers"))
+                    (link("/admin/logos", "Logos"))
                     @if user.admin {
                         (link("/admin/people", "People"))
-                        (link("/admin/trackers", "Trackers"))
-                        (link("/admin/logos", "Logos"))
                         (link("/admin/keys", "API keys"))
                         (link("/admin/settings", "Settings"))
                         (link("/admin/activity", "Activity"))
@@ -167,7 +167,7 @@ pub async fn home(State(app): AppState, user: User, Query(f): Query<Find>) -> Re
                             li { a href="/admin/settings" { "Add the Notion and TMDB keys" } " (skip this if they were set when the app was installed)" }
                             li { a href="/admin/trackers" { "Choose the Notion tracker" } }
                         }
-                    } @else { p { "An administrator needs to connect the Notion tracker first." } }
+                    } @else { p { a href="/admin/trackers" { "Connect the Notion tracker" } " to get started. If that asks for a key, an administrator needs to add it under Settings." } }
                 }
             },
         ));
@@ -493,8 +493,7 @@ fn editor(user: &User, trackers: &[Tracker], d: &Draft, edited: Option<&NewEntry
         @if let Some(y) = d.missing_year {
             div .notice {
                 p { "This starts in " (y) ", and there's no " (y) " tracker yet." }
-                @if user.admin { a .button href={ "/admin/trackers/new/" (y) "?next=" (here) } { "Set up the " (y) " tracker" } }
-                @else { p { "An administrator can set it up under Trackers. Or choose another tracker below." } }
+                a .button href={ "/admin/trackers/new/" (y) "?next=" (here) } { "Set up the " (y) " tracker" }
             }
         }
         @if let Some(p) = problem { p .notice.bad role="alert" { (p) } }
