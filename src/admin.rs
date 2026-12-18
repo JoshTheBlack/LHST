@@ -1,0 +1,464 @@
+//! Pages for administrators: people, trackers, logos, API keys, secrets, storage and activity.
+
+use crate::{
+    App,
+    auth::{Admin, KEY_OWNER_LIMIT, Submitted, User, check_csrf, now},
+    crypto,
+    db::{Db, int, text},
+    error::{Fail, Res},
+    logos::{self, Logo},
+    pages::{csrf, page},
+    vals,
+};
+use axum::{
+    extract::{Multipart, State},
+    http::HeaderMap,
+    response::{Html, IntoResponse, Redirect, Response},
+};
+use maud::{Html as Markup, html};
+use std::sync::Arc;
+
+type AppState = State<Arc<App>>;
+
+fn date(t: i64) -> String {
+    chrono::DateTime::from_timestamp(t, 0).filter(|_| t > 0).map_or("Never".into(), |d| d.format("%Y-%m-%d %H:%M UTC").to_string())
+}
+
+fn row_button(a: &Admin, to: &str, action: &str, id: &str, label: &str) -> Markup {
+    html! { form method="post" action=(to) { (csrf(&a.0)) input type="hidden" name="id" value=(id); button .quiet name="do" value=(action) { (label) } } }
+}
+
+// ---- People ----
+
+pub async fn add_person(db: &Db, email: &str, admin: bool) -> Res<()> {
+    let email = email.trim().to_lowercase();
+    if email.len() > 180 || !email.split_once('@').is_some_and(|(a, b)| !a.is_empty() && b.contains('.')) || email.contains(char::is_whitespace) {
+        return Err(Fail::bad("Please enter a full email address."));
+    }
+    let added = db
+        .claim(
+            "INSERT INTO users (id, email, name, role, ident, created, confirmed) VALUES (?, ?, ?, ?, ?, ?, 0)",
+            vals![crypto::id(), &email, &email, if admin { "admin" } else { "editor" }, format!("new:{email}"), now()],
+        )
+        .await?;
+    if added { Ok(()) } else { Err(Fail::bad("That person is already on the list.")) }
+}
+
+pub async fn people(State(app): AppState, a: Admin) -> Res<Html<String>> {
+    let rows = app.db().rows("SELECT id, email, name, role, ident, confirmed FROM users ORDER BY email", &[]).await?;
+    Ok(page(
+        &a.0,
+        "People",
+        "/admin/people",
+        html! {
+            h1 { "People" }
+            p .soft { "Someone can use the app only if they're listed here and your sign-in provider lets them in. Removing them signs them out straight away and turns off their API keys." }
+            form .inline.panel method="post" {
+                (csrf(&a.0))
+                label .field { span { "Email address" } input type="email" name="email" required maxlength="180"; }
+                label .field { span { "Role" } select name="role" { option value="editor" { "Editor: adds shows" } option value="admin" { "Administrator: manages the app too" } } }
+                button .main name="do" value="add" { "Add person" }
+            }
+            ul .list.panel {
+                @for r in &rows {
+                    @let id = text(r, "id");
+                    li .row {
+                        span .what {
+                            strong { (text(r, "name")) }
+                            small { (text(r, "email")) " · " @if text(r, "ident").starts_with("new:") { "hasn't signed in yet" } @else { "last confirmed " (date(int(r, "confirmed"))) } }
+                        }
+                        span .tag { @if text(r, "role") == "admin" { "Administrator" } @else { "Editor" } }
+                        @if id != a.0.id {
+                            (row_button(&a, "/admin/people", "role", &id, if text(r, "role") == "admin" { "Make editor" } else { "Make administrator" }))
+                            (row_button(&a, "/admin/people", "remove", &id, "Remove"))
+                        } @else { span .soft { "You" } }
+                    }
+                }
+            }
+        },
+    ))
+}
+
+pub async fn change_people(State(app): AppState, s: Submitted) -> Res<Redirect> {
+    let s = s.admin()?;
+    let (db, id) = (app.db(), s.form.get("id"));
+    // Blocking changes to yourself also guarantees that at least one administrator always remains.
+    if id == s.user.id {
+        return Err(Fail::bad("You can't change your own access. Ask another administrator."));
+    }
+    let who = db.row("SELECT email, role FROM users WHERE id = ?", vals![id]).await?;
+    match (s.form.get("do"), who) {
+        ("add", _) => {
+            add_person(&db, s.form.get("email"), s.form.get("role") == "admin").await?;
+            app.record(&s.user.name, &format!("Added {} to the app", s.form.get("email"))).await;
+        }
+        ("role", Some(w)) => {
+            let role = if text(&w, "role") == "admin" { "editor" } else { "admin" };
+            db.run("UPDATE users SET role = ? WHERE id = ?", vals![role, id]).await?;
+            app.record(&s.user.name, &format!("Changed {} to {role}", text(&w, "email"))).await;
+        }
+        ("remove", Some(w)) => {
+            db.run("DELETE FROM sessions WHERE user_id = ?", vals![id]).await?;
+            db.run("DELETE FROM api_keys WHERE user_id = ?", vals![id]).await?;
+            db.run("DELETE FROM users WHERE id = ?", vals![id]).await?;
+            app.record(&s.user.name, &format!("Removed {}", text(&w, "email"))).await;
+        }
+        _ => return Err(Fail::bad("That person is no longer on the list.")),
+    }
+    Ok(Redirect::to("/admin/people"))
+}
+
+// ---- Trackers ----
+
+pub async fn trackers(State(app): AppState, a: Admin) -> Res<Html<String>> {
+    let list = app.trackers().await?;
+    Ok(page(
+        &a.0,
+        "Trackers",
+        "/admin/trackers",
+        html! {
+            h1 { "Trackers" }
+            p .soft { "Titles go to the tracker for the year they start. Undated titles go to the main one." }
+            form .inline.panel method="post" {
+                (csrf(&a.0))
+                label .field { span { "Link to the tracker in Notion" } input name="link" required maxlength="500" placeholder="https://www.notion.so/…"; }
+                label .field.short { span { "Year" } input type="number" name="year" min="2000" max="2100" required; }
+                button .main name="do" value="add" { "Connect" }
+            }
+            @if let Some(next) = list.iter().map(|t| t.year + 1).max() {
+                p { a .button href={ "/admin/trackers/new/" (next) } { "Set up the " (next) " tracker" } }
+            }
+            @if !list.is_empty() {
+                ul .list.panel {
+                    @for t in &list {
+                        li .row {
+                            span .what { strong { (t.name) } small { (t.year) } }
+                            @if t.main { span .tag { "Main" } } @else { (row_button(&a, "/admin/trackers", "main", &t.id, "Make main")) }
+                            (row_button(&a, "/admin/trackers", "remove", &t.id, "Disconnect"))
+                        }
+                    }
+                }
+                p .soft { "Disconnecting only removes the tracker from this app. Nothing in Notion changes." }
+            }
+        },
+    ))
+}
+
+pub async fn connect(app: &App, user: &User, name: &str, source: &str, year: i64) -> Res<()> {
+    let fields = app.fields(source).await?;
+    if let Some(missing) = ["Title", "Category", "Air Dates", "Quarter", "Studio/Platform"].iter().find(|n| !fields.iter().any(|f| f.name == **n)) {
+        return Err(Fail::bad(format!("That database has no “{missing}” field, so it doesn't look like a show tracker.")));
+    }
+    let all = app.trackers().await?;
+    if let Some(t) = all.iter().find(|t| t.year == year) {
+        // Two trackers for one year would make choosing by date a coin toss.
+        return Err(Fail::bad(format!("{year} already has a tracker, {}. Disconnect it first to use another.", t.name)));
+    }
+    let name: String = if name.contains(&year.to_string()) { name.into() } else { format!("{name} ({year})") }.trim().chars().take(100).collect();
+    if !app
+        .db()
+        .claim("INSERT INTO trackers (id, name, data_source, year, main) VALUES (?, ?, ?, ?, ?)", vals![crypto::id(), &name, source, year, i64::from(all.is_empty())])
+        .await?
+    {
+        return Err(Fail::bad("That tracker is already connected."));
+    }
+    app.record(&user.name, &format!("Connected {name}")).await;
+    Ok(())
+}
+
+pub async fn change_trackers(State(app): AppState, s: Submitted) -> Res<Redirect> {
+    let s = s.admin()?;
+    let (db, id) = (app.db(), s.form.get("id"));
+    match s.form.get("do") {
+        "add" => {
+            let year: i64 = s.form.get("year").parse().ok().filter(|y| (2000..=2100).contains(y)).ok_or_else(|| Fail::bad("Please enter the tracker's year."))?;
+            let (name, source) = app.find_database(s.form.get("link")).await?;
+            connect(&app, &s.user, &name, &source, year).await?;
+        }
+        "main" => {
+            db.run("UPDATE trackers SET main = 0", &[]).await?;
+            db.run("UPDATE trackers SET main = 1 WHERE id = ?", vals![id]).await?;
+        }
+        "remove" => {
+            db.run("DELETE FROM trackers WHERE id = ?", vals![id]).await?;
+            app.record(&s.user.name, "Disconnected a tracker").await;
+        }
+        _ => return Err(Fail::bad("The form was not understood.")),
+    }
+    Ok(Redirect::to("/admin/trackers"))
+}
+
+// ---- Logos ----
+
+pub async fn logos(State(app): AppState, a: Admin) -> Res<Html<String>> {
+    let Ok(t) = app.tracker(None).await else {
+        return Ok(page(&a.0, "Logos", "/admin/logos", html! { h1 { "Logos" } p .empty { "Connect a tracker first." } }));
+    };
+    let platforms = app.fields(&t.source).await?.into_iter().find(|f| f.name == "Studio/Platform").map(|f| f.options).unwrap_or_default();
+    let mut all = vec![];
+    for p in platforms {
+        let l = app.logo(&p).await?;
+        all.push((p, l));
+    }
+    Ok(page(
+        &a.0,
+        "Logos",
+        "/admin/logos",
+        html! {
+            h1 { "Logos" }
+            p .soft { "These become the icons on TV rows. A logo you upload is kept until you reset it. Platforms without one get a logo from TMDB the first time they're used. Movies always use 🎬." }
+            div .logos {
+                @for (p, l) in &all {
+                    @let mine = matches!(l, Logo::Png { custom: true, .. });
+                    div .panel {
+                        @match l {
+                            Logo::Png { .. } => { img src={ "/logo/" (url::form_urlencoded::byte_serialize(p.as_bytes()).collect::<String>().replace('+', "%20")) } alt="" width="72" height="72"; }
+                            Logo::Emoji { .. } => { span .ph { "Notion emoji" } }
+                            Logo::None => { span .ph { "None yet" } }
+                        }
+                        strong { (p) }
+                        @if mine { small { "Custom" } }
+                        details {
+                            summary { "Change" }
+                            form method="post" enctype="multipart/form-data" {
+                                (csrf(&a.0))
+                                input type="hidden" name="platform" value=(p);
+                                input type="file" name="file" accept="image/png,image/jpeg,image/webp" aria-label={ "New logo for " (p) };
+                                button { "Upload" }
+                                @if mine { button .quiet name="reset" value="yes" { "Reset to original" } }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+    ))
+}
+
+pub async fn change_logo(State(app): AppState, a: Admin, headers: HeaderMap, mut form: Multipart) -> Res<Redirect> {
+    let broken = |e: axum::extract::multipart::MultipartError| Fail::bad("The upload was too large or incomplete. The limit is 3 MB.").detail(e);
+    let (mut token, mut platform, mut file, mut reset) = (String::new(), String::new(), vec![], false);
+    while let Some(part) = form.next_field().await.map_err(broken)? {
+        match part.name().unwrap_or_default() {
+            "csrf" => token = part.text().await.map_err(broken)?,
+            "platform" => platform = part.text().await.map_err(broken)?,
+            "reset" => reset = true,
+            "file" => file = part.bytes().await.map_err(broken)?.to_vec(),
+            _ => {}
+        }
+    }
+    check_csrf(&app, &headers, &a.0, &token)?;
+    if platform.is_empty() || platform.len() > 100 {
+        return Err(Fail::bad("The form was not understood."));
+    }
+    if reset {
+        app.db().run("DELETE FROM logos WHERE platform = ?", vals![&platform]).await?;
+        app.record(&a.0.name, &format!("Reset the {platform} logo")).await;
+    } else if file.is_empty() {
+        return Err(Fail::bad("Choose an image first."));
+    } else {
+        app.save_logo(&platform, "custom", &logos::custom(&file)?).await?;
+        app.record(&a.0.name, &format!("Changed the {platform} logo")).await;
+    }
+    Ok(Redirect::to("/admin/logos"))
+}
+
+// ---- API keys ----
+
+pub async fn keys(State(app): AppState, a: Admin) -> Res<Html<String>> {
+    keys_page(&app, &a, None).await
+}
+
+async fn keys_page(app: &App, a: &Admin, fresh: Option<&str>) -> Res<Html<String>> {
+    let rows =
+        app.db().rows("SELECT k.id, k.name, k.created, k.expires, k.used, u.name AS owner FROM api_keys k JOIN users u ON u.id = k.user_id ORDER BY k.created DESC", &[]).await?;
+    Ok(page(
+        &a.0,
+        "API keys",
+        "/admin/keys",
+        html! {
+            h1 { "API keys" }
+            p .soft { "For scripts and assistants. A key can search, and add or undo rows, as you. It can't manage people, keys or settings. The API describes itself at " a href="/api/openapi.json" { "/api/openapi.json" } "." }
+            @if let Some(k) = fresh {
+                div .notice role="status" { p { "Copy this key now. It won't be shown again." } code .secret { (k) } }
+            }
+            form .inline.panel method="post" {
+                (csrf(&a.0))
+                label .field { span { "What is it for?" } input name="name" required maxlength="80"; }
+                label .field.short { span { "Works for" } select name="days" { option value="30" { "30 days" } option value="90" { "90 days" } option value="365" { "1 year" } } }
+                button .main name="do" value="add" { "Create key" }
+            }
+            p .soft { "A key also stops working if its owner goes " (KEY_OWNER_LIMIT / 86400) " days without signing in." }
+            @if !rows.is_empty() {
+                ul .list.panel {
+                    @for r in &rows {
+                        li .row {
+                            span .what { strong { (text(r, "name")) } small { (text(r, "owner")) " · last used " (date(int(r, "used"))) } }
+                            span .tag { @if int(r, "expires") < now() { "Expired" } @else { "Until " (date(int(r, "expires")).get(..10).unwrap_or_default()) } }
+                            (row_button(a, "/admin/keys", "revoke", &text(r, "id"), "Revoke"))
+                        }
+                    }
+                }
+            }
+        },
+    ))
+}
+
+pub async fn change_keys(State(app): AppState, s: Submitted) -> Res<Response> {
+    let s = s.admin()?;
+    if s.form.get("do") == "revoke" {
+        app.db().run("DELETE FROM api_keys WHERE id = ?", vals![s.form.get("id")]).await?;
+        app.record(&s.user.name, "Revoked an API key").await;
+        return Ok(Redirect::to("/admin/keys").into_response());
+    }
+    let name: String = s.form.get("name").chars().take(80).collect();
+    let days: i64 = s.form.get("days").parse().ok().filter(|d| [30, 90, 365].contains(d)).unwrap_or(30);
+    if name.is_empty() {
+        return Err(Fail::bad("Say what the key is for."));
+    }
+    let key = format!("lhst_{}", crypto::token());
+    app.db()
+        .run(
+            "INSERT INTO api_keys (id, user_id, name, hash, created, expires, used) VALUES (?, ?, ?, ?, ?, ?, 0)",
+            vals![crypto::id(), &s.user.id, &name, crypto::hash(&key), now(), now() + days * 86400],
+        )
+        .await?;
+    app.record(&s.user.name, &format!("Created the API key “{name}”")).await;
+    Ok(keys_page(&app, &Admin(s.user), Some(&key)).await?.into_response())
+}
+
+// ---- Settings and storage ----
+
+/// Holds the sealed address of the database chosen in the app. It cannot live in a database,
+/// because it is what says which database to open.
+pub fn pointer(data_dir: &str) -> String {
+    format!("{data_dir}/database.sealed")
+}
+
+pub async fn settings(State(app): AppState, a: Admin) -> Res<Html<String>> {
+    let mut secrets = vec![];
+    for (name, label, help) in
+        [("notion_token", "Notion key", "From your Notion connection's settings."), ("tmdb_key", "TMDB key", "The long “API Read Access Token”, not the short API key.")]
+    {
+        secrets.push((name, label, help, app.pinned(name).is_some(), app.setting(name).await?.is_some()));
+    }
+    Ok(page(
+        &a.0,
+        "Settings",
+        "/admin/settings",
+        html! {
+            h1 { "Settings" }
+            section .panel {
+                h2 { "Keys" }
+                p .soft { "Saved keys are encrypted and never shown again." }
+                @for (name, label, help, pinned, set) in &secrets {
+                    form .inline method="post" {
+                        (csrf(&a.0))
+                        label .field { span { (label) }
+                            input type="password" name="value" autocomplete="off" required maxlength="500" disabled[*pinned] placeholder=(if *set { "Saved. Enter a new one to replace it." } else { "Not set" });
+                            em .hint { @if *pinned { "Set by the server's configuration, so it can't be changed here." } @else { (help) } }
+                        }
+                        @if !pinned { button name="do" value=(name) { "Save" } }
+                    }
+                }
+            }
+            section .panel {
+                h2 { "Storage" small { (app.db().engine) } }
+                p { "The app keeps its people, keys, custom logos and activity here. Shows live only in Notion." }
+                @if app.cfg.database_url.is_some() {
+                    p .soft { "The database is set by the server's configuration. You can copy everything to a new one here, then update DATABASE_URL to start using it." }
+                } @else {
+                    p .soft { "To move, enter the address of an empty MySQL, MariaDB or PostgreSQL database. Everything is copied first, then the app switches over. The old database is left as it was." }
+                }
+                form .inline method="post" {
+                    (csrf(&a.0))
+                    label .field { span { "New database address" }
+                        input type="password" name="url" autocomplete="off" required maxlength="500" placeholder="postgres://user:password@host/name";
+                        em .hint { "For a database outside your own network, add ?sslmode=verify-full (PostgreSQL) or ?ssl-mode=VERIFY_IDENTITY (MySQL, MariaDB)." }
+                    }
+                    button name="do" value="move" { @if app.cfg.database_url.is_some() { "Copy" } @else { "Copy and switch" } }
+                }
+                @if app.cfg.database_url.is_none() && app.db().engine != "SQLite" {
+                    form method="post" { (csrf(&a.0)) button .quiet name="do" value="local" { "Move back to a local file" } }
+                }
+            }
+        },
+    ))
+}
+
+pub async fn change_settings(State(app): AppState, s: Submitted) -> Res<Response> {
+    let s = s.admin()?;
+    match s.form.get("do") {
+        name @ ("notion_token" | "tmdb_key") => {
+            let value = s.form.get("value");
+            let name = if name == "tmdb_key" { "tmdb_key" } else { "notion_token" };
+            if app.pinned(name).is_some() || value.is_empty() || !value.bytes().all(|b| b.is_ascii_graphic()) {
+                return Err(Fail::bad("That key can't be saved."));
+            }
+            app.save_setting(name, value).await?;
+            app.record(&s.user.name, &format!("Changed the {} key", if name == "tmdb_key" { "TMDB" } else { "Notion" })).await;
+        }
+        "move" => {
+            let url = s.form.get("url");
+            if url.starts_with("sqlite") {
+                return Err(Fail::bad("Enter a MySQL, MariaDB or PostgreSQL address."));
+            }
+            return move_to(&app, &s, url).await;
+        }
+        "local" if app.cfg.database_url.is_none() => {
+            let url = format!("sqlite://{}/app-{}.db?mode=rwc", app.cfg.data_dir, now());
+            return move_to(&app, &s, &url).await;
+        }
+        _ => return Err(Fail::bad("The form was not understood.")),
+    }
+    Ok(Redirect::to("/admin/settings").into_response())
+}
+
+async fn move_to(app: &App, s: &Submitted, url: &str) -> Res<Response> {
+    let target = Db::connect(url).await?;
+    let copied = app.db().copy_to(&target).await?;
+    let pinned = app.cfg.database_url.is_some();
+    if !pinned {
+        // Saved before switching, so a restart never goes back to the old database by surprise.
+        let path = pointer(&app.cfg.data_dir);
+        let sealed = app.vault.seal("database", url);
+        std::fs::write(format!("{path}.new"), sealed).and_then(|_| std::fs::rename(format!("{path}.new"), &path)).map_err(|e| {
+            Fail::new(500, "Everything was copied, but the new address couldn't be saved, so nothing has switched. Check that the data folder is writable.").detail(e)
+        })?;
+        app.use_db(target.clone());
+    }
+    app.record(&s.user.name, &format!("Copied {copied} records to {}", target.engine)).await;
+    Ok(page(
+        &s.user,
+        "Storage",
+        "/admin/settings",
+        html! {
+            h1 { "Everything was copied" }
+            div .panel {
+                p { (copied) " records are now in " (target.engine) "." }
+                @if pinned { p { "To start using it, set DATABASE_URL to the new address and restart the app. Changes made before then stay in the old database." } }
+                @else { p { "The app is using it now." } }
+                a .button href="/admin/settings" { "Back to settings" }
+            }
+        },
+    )
+    .into_response())
+}
+
+// ---- Activity ----
+
+pub async fn activity(State(app): AppState, a: Admin) -> Res<Html<String>> {
+    let rows = app.db().rows("SELECT happened, who, what FROM activity ORDER BY happened DESC LIMIT 200", &[]).await?;
+    Ok(page(
+        &a.0,
+        "Activity",
+        "/admin/activity",
+        html! {
+            h1 { "Activity" }
+            p .soft { "The latest 200 actions. Older entries are removed after 180 days." }
+            ul .list.panel {
+                @for r in &rows { li .row { time .date { (date(int(r, "happened"))) } span .what { strong { (text(r, "what")) } small { (text(r, "who")) } } } }
+            }
+        },
+    ))
+}

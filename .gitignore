@@ -1,0 +1,22 @@
+# Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Research, throwaway work and planning
+reference/
+prototype/
+PLAN.md
+Questions.md
+HANDOFF.md
+
+# Running data
+data/
+*.db
+*.db-*
+*.sqlite*
+
+# Build output
+target/

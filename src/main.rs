@@ -1,0 +1,234 @@
+mod admin;
+mod api;
+mod auth;
+mod config;
+mod crypto;
+mod db;
+mod error;
+mod logos;
+mod notion;
+mod pages;
+mod tmdb;
+mod tracker;
+mod year;
+
+use auth::now;
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, Request, State},
+    http::{HeaderValue, header},
+    middleware::{self, Next},
+    response::Response,
+    routing::{get, post},
+};
+use config::Config;
+use crypto::Vault;
+use db::{Db, text};
+use error::{Fail, Res};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex as SyncMutex, RwLock},
+    time::{Duration, Instant},
+};
+use tokio::sync::Mutex;
+
+/// Attached to a response whose page shows one image from outside TMDB.
+#[derive(Clone)]
+pub struct ImageHost(pub String);
+
+/// Name, ID and image address of a custom emoji in the Notion workspace.
+type Emoji = (String, String, String);
+
+pub struct App {
+    pub cfg: Config,
+    pub vault: Vault,
+    pub http: reqwest::Client,
+    db: RwLock<Db>,
+    provider: Mutex<Option<auth::Provider>>,
+    recheck: Mutex<()>,
+    rows: Mutex<HashMap<String, (Instant, Vec<notion::Row>)>>,
+    emoji: Mutex<Option<(Instant, Vec<Emoji>)>>,
+    usage: SyncMutex<HashMap<String, (i64, u32)>>,
+}
+
+impl App {
+    /// A cheap handle. Taking a copy lets an administrator switch databases while requests run.
+    pub fn db(&self) -> Db {
+        self.db.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+    pub fn use_db(&self, db: Db) {
+        *self.db.write().unwrap_or_else(|e| e.into_inner()) = db;
+    }
+
+    /// The value set in the environment, if any. It wins over one saved in the app, so a deployment can pin it.
+    pub fn pinned(&self, name: &str) -> Option<String> {
+        match name {
+            "notion_token" => self.cfg.notion_token.clone(),
+            "tmdb_key" => self.cfg.tmdb_key.clone(),
+            _ => None,
+        }
+    }
+
+    pub async fn setting(&self, name: &'static str) -> Res<Option<String>> {
+        if let Some(v) = self.pinned(name) {
+            return Ok(Some(v));
+        }
+        let r = self.db().row("SELECT value FROM settings WHERE name = ?", vals![name]).await?;
+        Ok(r.and_then(|r| self.vault.open(name, &text(&r, "value"))))
+    }
+
+    pub async fn save_setting(&self, name: &'static str, value: &str) -> Res<()> {
+        let db = self.db();
+        db.run("DELETE FROM settings WHERE name = ?", vals![name]).await?;
+        db.run("INSERT INTO settings (name, value) VALUES (?, ?)", vals![name, self.vault.seal(name, value)]).await?;
+        Ok(())
+    }
+
+    /// The log is a convenience, so failing to write it never fails the action itself.
+    pub async fn record(&self, who: &str, what: &str) {
+        let db = self.db();
+        let _ = db.run("DELETE FROM activity WHERE happened < ?", vals![now() - 180 * 86400]).await;
+        if let Err(e) = db.run("INSERT INTO activity (id, happened, who, what) VALUES (?, ?, ?, ?)", vals![crypto::id(), now(), who, what]).await {
+            e.log();
+        }
+    }
+}
+
+async fn headers(State(app): State<Arc<App>>, req: Request, next: Next) -> Response {
+    let mut r = next.run(req).await;
+    let extra = r.extensions().get::<ImageHost>().map(|h| h.0.clone()).unwrap_or_default();
+    let h = r.headers_mut();
+    // No script-src means no JavaScript at all can run, even if markup were somehow injected.
+    // form-action includes the provider because signing out ends on its page.
+    let provider = app.provider_origin().unwrap_or_default();
+    let csp =
+        format!("default-src 'none'; style-src 'self'; img-src 'self' https://image.tmdb.org {extra}; form-action 'self' {provider}; base-uri 'none'; frame-ancestors 'none'");
+    if let Ok(v) = csp.parse() {
+        h.insert(header::CONTENT_SECURITY_POLICY, v);
+    }
+    for (name, value) in [
+        ("x-content-type-options", "nosniff"),
+        ("referrer-policy", "same-origin"),
+        ("cross-origin-opener-policy", "same-origin"),
+        ("cross-origin-resource-policy", "same-origin"),
+        ("permissions-policy", "camera=(), microphone=(), geolocation=()"),
+    ] {
+        h.insert(name, HeaderValue::from_static(value));
+    }
+    if app.cfg.https() {
+        h.insert(header::STRICT_TRANSPORT_SECURITY, HeaderValue::from_static("max-age=31536000"));
+    }
+    h.entry(header::CACHE_CONTROL).or_insert(HeaderValue::from_static("no-store"));
+    r
+}
+
+fn router(app: Arc<App>) -> Router {
+    let (api, doc) = api::router();
+    let doc = Arc::new(doc);
+    Router::new()
+        .route("/", get(pages::home))
+        .route("/add/{kind}/{id}", get(pages::choose))
+        .route("/add/{kind}/{id}/{season}", get(pages::choose_season))
+        .route("/review", post(pages::review))
+        .route("/preview", post(pages::preview))
+        .route("/save", post(pages::save))
+        .route("/undo", post(pages::undo))
+        .route("/logo/{platform}", get(pages::logo))
+        .route("/admin/people", get(admin::people).post(admin::change_people))
+        .route("/admin/trackers", get(admin::trackers).post(admin::change_trackers))
+        .route("/admin/trackers/new/{year}", get(year::page).post(year::change))
+        .route("/admin/logos", get(admin::logos).post(admin::change_logo))
+        .route("/admin/keys", get(admin::keys).post(admin::change_keys))
+        .route("/admin/settings", get(admin::settings).post(admin::change_settings))
+        .route("/admin/activity", get(admin::activity))
+        .route("/login", get(auth::login_page))
+        .route("/logout", post(auth::logout))
+        .route("/auth/start", get(auth::start))
+        .route("/auth/callback", get(auth::callback))
+        .route("/auth/backchannel-logout", post(auth::backchannel_logout))
+        .route("/assets/{file}", get(pages::asset))
+        .route("/health", get(|| async { "ok" }))
+        .route("/api/openapi.json", get(move || async move { Json((*doc).clone()) }))
+        .merge(api)
+        .fallback(|| async { Fail::new(404, "There's nothing at this address.") })
+        .layer(DefaultBodyLimit::max(3 << 20))
+        .layer(middleware::from_fn_with_state(app.clone(), headers))
+        .with_state(app)
+}
+
+/// The image has no shell or curl, so the binary checks itself for Docker's health check.
+async fn health() -> bool {
+    let port = std::env::var("PORT").unwrap_or_else(|_| "8080".into());
+    let r = reqwest::Client::new().get(format!("http://127.0.0.1:{port}/health")).timeout(Duration::from_secs(3)).send().await;
+    r.is_ok_and(|r| r.status().is_success())
+}
+
+async fn open_database(cfg: &Config, vault: &Vault) -> Result<Db, String> {
+    let say = |e: Fail| format!("{} ({})", e.message, e.detail);
+    if let Some(url) = &cfg.database_url {
+        return Db::connect(url).await.map_err(say);
+    }
+    let chosen = match std::fs::read_to_string(admin::pointer(&cfg.data_dir)) {
+        Ok(sealed) => Some(vault.open("database", sealed.trim()).ok_or("The saved database address can't be decrypted. Was APP_KEY changed?")?),
+        Err(_) => None,
+    };
+    Db::connect(&chosen.unwrap_or_else(|| format!("sqlite://{}/app.db?mode=rwc", cfg.data_dir))).await.map_err(say)
+}
+
+async fn run() -> Result<(), String> {
+    let cfg = Config::load()?;
+    let vault = Vault::new(&cfg.app_key);
+    let db = open_database(&cfg, &vault).await?;
+    for email in &cfg.admin_emails {
+        // Only fills in missing people, so a role changed in the app is not undone by a restart.
+        if db.row("SELECT id FROM users WHERE email = ?", vals![email]).await.map_err(|e| e.detail)?.is_none() {
+            admin::add_person(&db, email, true).await.map_err(|e| e.detail)?;
+        }
+    }
+    let https = cfg.https();
+    let port = cfg.port;
+    let app = Arc::new(App {
+        http: auth::client(https),
+        cfg,
+        vault,
+        db: RwLock::new(db),
+        provider: Default::default(),
+        recheck: Default::default(),
+        rows: Default::default(),
+        emoji: Default::default(),
+        usage: Default::default(),
+    });
+    if cfg!(feature = "dev-login") {
+        tracing::warn!("DEVELOPMENT BUILD: anyone who can reach this app is signed in as an administrator");
+    }
+    let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await.map_err(|e| format!("port {port}: {e}"))?;
+    tracing::info!(port, engine = app.db().engine, "ready");
+    axum::serve(listener, router(app))
+        .with_graceful_shutdown(async {
+            let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signals are available");
+            tokio::select! { _ = term.recv() => {}, _ = tokio::signal::ctrl_c() => {} }
+        })
+        .await
+        .map_err(|e| e.to_string())
+}
+
+// One thread is plenty for a handful of people, and keeps memory low.
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> std::process::ExitCode {
+    if std::env::args().nth(1).as_deref() == Some("health") {
+        return if health().await { 0 } else { 1 }.into();
+    }
+    sqlx::any::install_default_drivers();
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,sqlx=warn".into()))
+        .with_target(false)
+        .with_ansi(false)
+        .init();
+    match run().await {
+        Ok(()) => 0.into(),
+        Err(e) => {
+            tracing::error!("could not start: {e}");
+            1.into()
+        }
+    }
+}

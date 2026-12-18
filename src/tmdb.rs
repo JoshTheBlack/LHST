@@ -1,0 +1,168 @@
+//! The few TMDB calls the app needs.
+
+use crate::{
+    App,
+    error::{Fail, Res},
+};
+use chrono::NaiveDate;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use utoipa::ToSchema;
+
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Tv,
+    Movie,
+}
+
+impl Kind {
+    pub fn path(self) -> &'static str {
+        match self {
+            Kind::Tv => "tv",
+            Kind::Movie => "movie",
+        }
+    }
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct Hit {
+    pub kind: Kind,
+    pub tmdb_id: u64,
+    pub title: String,
+    pub year: String,
+    /// TMDB image path, for example `/abc.jpg`.
+    pub poster: Option<String>,
+    pub overview: String,
+    /// What this app has already added: a season label such as `S02`, or `Movie`.
+    pub added: Vec<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct Season {
+    pub number: u32,
+    pub name: String,
+    pub air_date: Option<String>,
+    pub episodes: u64,
+    pub poster: Option<String>,
+    /// Link to the Notion row when this season is already in the tracker.
+    pub in_tracker: Option<String>,
+}
+
+pub fn s(v: &Value) -> Option<String> {
+    v.as_str().filter(|s| !s.is_empty()).map(Into::into)
+}
+
+pub fn day(v: &Value) -> Option<NaiveDate> {
+    v.as_str()?.get(..10)?.parse().ok()
+}
+
+pub fn list(v: &Value) -> &[Value] {
+    v.as_array().map_or(&[], |a| a)
+}
+
+pub fn image(path: &str, size: &str) -> String {
+    format!("https://image.tmdb.org/t/p/{size}{path}")
+}
+
+/// Guards every place an image path enters a URL or page.
+pub fn is_image_path(p: &str) -> bool {
+    p.len() < 80
+        && p.strip_prefix('/').and_then(|p| p.split_once('.')).is_some_and(|(name, ext)| {
+            !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') && matches!(ext, "jpg" | "png" | "svg" | "webp")
+        })
+}
+
+impl App {
+    pub async fn tmdb(&self, path: &str, query: &[(&str, &str)]) -> Res<Value> {
+        let key = self.setting("tmdb_key").await?.ok_or_else(|| Fail::new(503, "The TMDB key has not been set up yet. An administrator can add it under Settings."))?;
+        let r = self
+            .http
+            .get(format!("https://api.themoviedb.org/3/{path}"))
+            .bearer_auth(key)
+            .query(query)
+            .send()
+            .await
+            .map_err(|e| Fail::new(502, "TMDB is not responding. Please try again shortly.").detail(e.without_url()))?;
+        match r.status().as_u16() {
+            200 => r.json().await.map_err(|e| Fail::new(502, "TMDB sent an answer the app could not read.").detail(e)),
+            401 => Err(Fail::new(502, "TMDB rejected the key. An administrator needs to update it under Settings.")),
+            404 => Err(Fail::new(404, "TMDB has no such title or season.")),
+            429 => Err(Fail::new(503, "TMDB is busy. Please try again in a moment.")),
+            n => Err(Fail::new(502, "TMDB had a problem. Please try again shortly.").detail(n)),
+        }
+    }
+
+    pub async fn search(&self, q: &str) -> Res<Vec<Hit>> {
+        let q: String = q.trim().chars().take(100).collect();
+        if q.is_empty() {
+            return Ok(vec![]);
+        }
+        let r = self.tmdb("search/multi", &[("query", &q), ("include_adult", "false")]).await?;
+        Ok(list(&r["results"])
+            .iter()
+            .filter_map(|v| {
+                let (kind, title, date) = match v["media_type"].as_str()? {
+                    "tv" => (Kind::Tv, &v["name"], &v["first_air_date"]),
+                    "movie" => (Kind::Movie, &v["title"], &v["release_date"]),
+                    _ => return None,
+                };
+                Some(Hit {
+                    kind,
+                    tmdb_id: v["id"].as_u64()?,
+                    title: s(title)?,
+                    year: date.as_str().and_then(|d| d.get(..4)).unwrap_or("No date").into(),
+                    poster: s(&v["poster_path"]).filter(|p| is_image_path(p)),
+                    overview: s(&v["overview"]).unwrap_or_default(),
+                    added: vec![],
+                })
+            })
+            .collect())
+    }
+
+    pub async fn title(&self, kind: Kind, id: u64) -> Res<Value> {
+        let more = if kind == Kind::Tv { "external_ids,videos" } else { "external_ids,videos,release_dates" };
+        self.tmdb(&format!("{}/{id}", kind.path()), &[("append_to_response", more)]).await
+    }
+
+    pub async fn season(&self, id: u64, season: u32) -> Res<Value> {
+        self.tmdb(&format!("tv/{id}/season/{season}"), &[("append_to_response", "videos")]).await
+    }
+
+    /// Wide images, best-rated first as TMDB orders them.
+    pub async fn backdrops(&self, kind: Kind, id: u64) -> Res<Vec<String>> {
+        let r = self.tmdb(&format!("{}/{id}/images", kind.path()), &[("include_image_language", "en,null")]).await?;
+        Ok(list(&r["backdrops"]).iter().filter_map(|b| s(&b["file_path"])).filter(|p| is_image_path(p)).collect())
+    }
+
+    pub async fn wikipedia(&self, wikidata: &str) -> Option<String> {
+        if !wikidata.strip_prefix('Q').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
+            return None;
+        }
+        let url = format!("https://www.wikidata.org/w/api.php?action=wbgetentities&ids={wikidata}&props=sitelinks/urls&sitefilter=enwiki&format=json");
+        let v: Value = self.http.get(url).send().await.ok()?.json().await.ok()?;
+        s(&v["entities"][wikidata]["sitelinks"]["enwiki"]["url"])
+    }
+
+    pub async fn tmdb_image(&self, path: &str) -> Res<Vec<u8>> {
+        if !is_image_path(path) {
+            return Err(Fail::bad("That is not a TMDB image."));
+        }
+        // TMDB serves every SVG logo as a PNG too, so the app never has to handle SVG.
+        let path = path.replace(".svg", ".png");
+        let bad = |e: reqwest::Error| Fail::new(502, "TMDB did not return the image.").detail(e);
+        let r = self.http.get(image(&path, "w500")).send().await.and_then(|r| r.error_for_status()).map_err(bad)?;
+        Ok(r.bytes().await.map_err(bad)?.to_vec())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn image_paths() {
+        assert!(super::is_image_path("/2I1OFQJ0L9T0dpU6FobKFWV2PxX.jpg"));
+        for bad in ["", "/", "/../x.jpg", "//evil.test/x.jpg", "/a.jpg?x", "/a\".jpg", "/a.html", "a.jpg"] {
+            assert!(!super::is_image_path(bad), "{bad}");
+        }
+    }
+}

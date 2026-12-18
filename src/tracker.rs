@@ -1,0 +1,685 @@
+//! Turns TMDB data into suggested tracker values, checks what a person submits, and adds the row.
+
+use crate::{
+    App,
+    auth::{User, now},
+    crypto,
+    db::{int, text},
+    error::{Fail, Res},
+    logos::Logo,
+    notion::{Field, Row},
+    tmdb::{self, Kind, day, is_image_path, list, s},
+    vals,
+};
+use chrono::{Datelike, Days, NaiveDate};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use utoipa::ToSchema;
+
+/// Notion rejects any single piece of text longer than this.
+const CHUNK: usize = 2000;
+const MAX_TEXT: usize = 10_000;
+
+#[derive(Clone, Serialize, ToSchema)]
+pub struct Tracker {
+    pub id: String,
+    pub name: String,
+    pub year: i64,
+    pub main: bool,
+    #[serde(skip)]
+    pub source: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(untagged)]
+pub enum Content {
+    Range { start: String, end: Option<String> },
+    Many(Vec<String>),
+    One(String),
+}
+
+pub type Values = BTreeMap<String, Content>;
+
+#[derive(Serialize, ToSchema)]
+pub struct Draft {
+    pub kind: Kind,
+    pub tmdb_id: u64,
+    pub season: Option<u32>,
+    pub heading: String,
+    /// Suggested values, keyed by the tracker's field names.
+    pub values: Values,
+    /// Reasons to look twice at a field, keyed by field name.
+    pub notes: BTreeMap<String, String>,
+    pub cover: Option<String>,
+    /// TMDB image paths to choose a cover from.
+    pub backdrops: Vec<String>,
+    pub tagline: String,
+    pub overview: String,
+    pub fields: Vec<Field>,
+    /// A matching row already in the tracker.
+    pub existing: Option<Row>,
+    /// The tracker this would go to, chosen by start date unless one was asked for.
+    pub tracker: Tracker,
+    /// Set when the title starts in a year that has no tracker yet. `tracker` is then only a stand-in.
+    pub missing_year: Option<i64>,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+pub struct NewEntry {
+    /// Tracker ID. Leave out to choose by start date.
+    #[serde(default)]
+    pub tracker: Option<String>,
+    pub kind: Kind,
+    pub tmdb_id: u64,
+    #[serde(default)]
+    pub season: Option<u32>,
+    /// An https image address.
+    #[serde(default)]
+    pub cover: Option<String>,
+    /// Keyed by the tracker's field names. Dates are `{"start": "2026-01-31", "end": "2026-02-28"}`.
+    pub values: Values,
+    /// Fields allowed to gain a dropdown option the tracker does not have yet.
+    #[serde(default)]
+    pub new_options: Vec<String>,
+    /// Add the row even though the tracker seems to have it already.
+    #[serde(default)]
+    pub allow_duplicate: bool,
+}
+
+impl NewEntry {
+    fn start(&self) -> Option<NaiveDate> {
+        match self.values.get("Air Dates") {
+            Some(Content::Range { start, .. }) => start.parse().ok(),
+            _ => None,
+        }
+    }
+
+    /// Calculated fields that no longer agree with the start date, usually because only the date was edited.
+    pub fn mismatches(&self, t: &Tracker) -> Vec<String> {
+        let Some(start) = self.start() else { return vec![] };
+        let (quarter, year) = quarter_year(start, t.year);
+        let day = DAYS[start.weekday().num_days_from_monday() as usize];
+        [("Quarter", quarter.as_str()), ("Year", year.as_str()), ("Week Day", day)]
+            .into_iter()
+            .filter_map(|(f, want)| match self.values.get(f) {
+                // Binge and TBD are choices about the schedule, not weekdays that could be wrong.
+                Some(Content::One(v)) if v != want && !v.is_empty() && !(f == "Week Day" && !DAYS.contains(&v.as_str())) => {
+                    Some(format!("{f} says {v}, but the start date suggests {want}."))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct Added {
+    pub page_id: String,
+    pub url: String,
+}
+
+const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
+struct Schedule {
+    start: NaiveDate,
+    end: NaiveDate,
+    week_day: String,
+    initial: String,
+    note: Option<&'static str>,
+}
+
+/// `dates` holds one entry per episode, in order, with `None` for episodes TMDB has no date for.
+fn schedule(dates: &[Option<NaiveDate>]) -> Option<Schedule> {
+    let start = (*dates.first()?)?;
+    let first = dates.iter().filter(|d| **d == Some(start)).count();
+    if first == dates.len() && first > 1 {
+        // The tracker shows a full-season drop as one week.
+        return Some(Schedule { start, end: start + Days::new(7), week_day: "Binge".into(), initial: "Binge".into(), note: None });
+    }
+    let last = dates.last().copied().flatten();
+    Some(Schedule {
+        start,
+        end: last.unwrap_or(start + Days::new(7 * (dates.len() - first) as u64)),
+        week_day: DAYS[start.weekday().num_days_from_monday() as usize].into(),
+        initial: format!("{first}ep"),
+        note: last.is_none().then_some("TMDB doesn't have every episode date yet. The end date assumes one episode a week."),
+    })
+}
+
+/// Shows that began the year before are filed under Q1 of the tracker's year.
+fn quarter_year(start: NaiveDate, tracker_year: i64) -> (String, String) {
+    let y = start.year() as i64;
+    if y < tracker_year { ("Q1".into(), format!("{y}-{tracker_year}")) } else { (format!("Q{}", start.month0() / 3 + 1), y.to_string()) }
+}
+
+fn episodes(n: u64) -> String {
+    match n {
+        0 => "TBD".into(),
+        1 => "1ep".into(),
+        n => format!("{n}eps"),
+    }
+}
+
+fn names(v: &Value) -> Vec<&str> {
+    list(v).iter().filter_map(|n| n["name"].as_str()).collect()
+}
+
+fn platform(kind: Kind, d: &Value) -> &'static str {
+    let makers = names(&d["production_companies"]);
+    let made_by = |part: &str| makers.iter().any(|m| m.starts_with(part));
+    if kind == Kind::Movie {
+        // Sub-brands come before the studios that own them.
+        let studios = [
+            ("Marvel Studios", "Disney (MCU)"),
+            ("Lucasfilm", "Disney (Star Wars)"),
+            ("Pixar", "Disney (Pixar)"),
+            ("DC Studios", "Warner (DCU)"),
+            ("Walt Disney", "Walt Disney Studios"),
+            ("20th Century", "20th Century Studios"),
+            ("A24", "A24"),
+            ("Focus Features", "Focus Features"),
+            ("Lionsgate", "Lionsgate"),
+            ("Amazon MGM", "MGM"),
+            ("Metro-Goldwyn-Mayer", "MGM"),
+            ("Paramount", "Paramount"),
+            ("Columbia Pictures", "Sony Pictures"),
+            ("Sony Pictures", "Sony Pictures"),
+            ("TOHO", "Toho Studios"),
+            ("Warner Bros. Pictures Animation", "Warner Bros. Animation"),
+            ("Warner Bros.", "Warner Brothers Studios"),
+            ("New Line", "Warner Brothers Studios"),
+            ("Universal", "Universal Pictures"),
+        ];
+        return studios.iter().find(|(m, _)| made_by(m)).map_or("Other", |(_, p)| p);
+    }
+    for n in names(&d["networks"]) {
+        return match n {
+            "Netflix" => "Netflix",
+            "Prime Video" | "Amazon" => "Amazon",
+            "Apple TV" | "Apple TV+" => "AppleTV",
+            "Disney+" if made_by("Marvel") => "Disney (MCU)",
+            "Disney+" if made_by("Lucasfilm") => "Disney (Star Wars)",
+            "Disney+" => "Disney+",
+            "HBO" | "HBO Max" | "Max" => "HBO Max",
+            // TMDB credits Hulu, where FX shows stream, but the tracker files them under FX.
+            "Hulu" if made_by("FX") => "FX",
+            "FX" | "FXX" => "FX",
+            "Hulu" => "Hulu",
+            "Peacock" => "Peacock",
+            "Paramount+" | "Paramount+ with Showtime" => "Paramount",
+            "AMC" | "AMC+" => "AMC+",
+            "STARZ" | "Starz" => "Starz",
+            "MGM+" => "MGM",
+            "ABC" => "ABC",
+            "Bravo" => "Bravo",
+            "Crunchyroll" => "Crunchyroll",
+            "PBS" => "PBS",
+            "Showtime" => "Showtime",
+            "Syfy" | "SYFY" => "Syfy",
+            "TNT" => "TNT",
+            n if n.starts_with("BBC") => "BBC",
+            _ => continue,
+        };
+    }
+    "Other"
+}
+
+fn genre(tmdb: &str) -> &str {
+    match tmdb {
+        "Action & Adventure" => "Action/Adventure",
+        "Sci-Fi & Fantasy" | "Science Fiction" => "Sci-Fi",
+        "Animation" => "Animated",
+        "Music" => "Musical",
+        "War & Politics" | "War" => "Drama/War",
+        other => other,
+    }
+}
+
+/// Official trailers first; the season's own videos are passed before the show's.
+fn trailer(sources: &[&Value]) -> Option<String> {
+    let trailers = |v: &Value| list(&v["results"]).iter().filter(|v| v["site"] == "YouTube" && v["type"] == "Trailer").cloned().collect::<Vec<_>>();
+    let all = sources.iter().map(|v| trailers(v)).find(|t| !t.is_empty())?;
+    let pick = all.iter().find(|v| v["official"] == true).or(all.first())?;
+    let key = pick["key"].as_str().filter(|k| k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))?;
+    Some(format!("https://youtu.be/{key}"))
+}
+
+/// The TMDB path of a network logo, for platforms the app has no logo for.
+pub fn network_logo(d: &Value) -> Option<String> {
+    list(&d["networks"]).iter().find_map(|n| s(&n["logo_path"])).filter(|p| is_image_path(p))
+}
+
+impl App {
+    pub async fn trackers(&self) -> Res<Vec<Tracker>> {
+        let rows = self.db().rows("SELECT id, name, data_source, year, main FROM trackers ORDER BY year DESC, name", &[]).await?;
+        Ok(rows.iter().map(|r| Tracker { id: text(r, "id"), name: text(r, "name"), source: text(r, "data_source"), year: int(r, "year"), main: int(r, "main") == 1 }).collect())
+    }
+
+    pub async fn tracker(&self, id: Option<&str>) -> Res<Tracker> {
+        let all = self.trackers().await?;
+        let found = match id.filter(|i| !i.is_empty()) {
+            Some(i) => all.iter().find(|t| t.id == i),
+            None => all.iter().find(|t| t.main).or(all.first()),
+        };
+        found.cloned().ok_or_else(|| Fail::new(404, "No tracker is connected yet. An administrator can add one under Trackers."))
+    }
+
+    /// The tracker for a title: the one asked for, else the one for the year it starts. The second
+    /// value is that year when it has no tracker yet. Undated titles go to the main tracker.
+    pub async fn tracker_for(&self, asked: Option<&str>, start: Option<NaiveDate>) -> Res<(Tracker, Option<i64>)> {
+        let main = self.tracker(asked).await?;
+        let Some(year) = start.map(|d| d.year() as i64).filter(|_| asked.is_none_or(str::is_empty)) else {
+            return Ok((main, None));
+        };
+        if main.year == year {
+            return Ok((main, None));
+        }
+        Ok(match self.trackers().await?.into_iter().find(|t| t.year == year) {
+            Some(t) => (t, None),
+            None => (main, Some(year)),
+        })
+    }
+
+    /// Rows of the newest trackers together, for spotting titles that are already in one of them.
+    async fn recent_rows(&self) -> Res<Vec<Row>> {
+        let mut out = vec![];
+        for t in self.trackers().await?.iter().take(3) {
+            out.extend(self.tracker_rows(&t.source).await?);
+        }
+        Ok(out)
+    }
+
+    pub async fn mark_added(&self, hits: &mut [tmdb::Hit]) -> Res<()> {
+        let rows = self.db().rows("SELECT DISTINCT item FROM entries WHERE page_id <> '' ORDER BY item", &[]).await?;
+        for item in rows.iter().map(|r| text(r, "item")) {
+            let mut p = item.split(':');
+            let (kind, id, season) = (p.next(), p.next().and_then(|i| i.parse().ok()), p.next().unwrap_or_default());
+            for h in hits.iter_mut().filter(|h| Some(h.kind.path()) == kind && Some(h.tmdb_id) == id) {
+                h.added.push(if season.is_empty() { "Movie".into() } else { format!("S{season:0>2}") });
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn seasons(&self, d: &Value) -> Res<Vec<tmdb::Season>> {
+        let rows = self.recent_rows().await?;
+        let imdb = s(&d["external_ids"]["imdb_id"]).unwrap_or_default();
+        let title = s(&d["name"]).unwrap_or_default();
+        Ok(list(&d["seasons"])
+            .iter()
+            .filter_map(|v| {
+                let number = v["season_number"].as_u64()? as u32;
+                // Season 0 is TMDB's bucket for specials.
+                (number > 0).then(|| tmdb::Season {
+                    number,
+                    name: s(&v["name"]).unwrap_or_else(|| format!("Season {number}")),
+                    air_date: s(&v["air_date"]),
+                    episodes: v["episode_count"].as_u64().unwrap_or(0),
+                    poster: s(&v["poster_path"]).filter(|p| is_image_path(p)),
+                    in_tracker: rows.iter().find(|r| r.is(&title, &season_label(d, number), &imdb)).map(|r| r.url.clone()),
+                })
+            })
+            .collect())
+    }
+
+    pub async fn draft(&self, asked: Option<&str>, kind: Kind, id: u64, season: Option<u32>) -> Res<Draft> {
+        let season = match (kind, season) {
+            (Kind::Tv, None) => return Err(Fail::bad("Choose a season.")),
+            (Kind::Movie, _) => None,
+            (_, n) => n,
+        };
+        let (d, backdrops) = tokio::try_join!(self.title(kind, id), self.backdrops(kind, id))?;
+        let mut values = Values::new();
+        let mut notes = BTreeMap::<String, String>::new();
+        let mut note = |f: &str, n: &str| {
+            notes.insert(f.into(), n.into());
+        };
+        let mut set = |f: &str, v: String| {
+            if !v.is_empty() {
+                values.insert(f.into(), Content::One(v));
+            }
+        };
+        let title = s(&d[if kind == Kind::Tv { "name" } else { "title" }]).unwrap_or_default();
+        set("Title", title.clone());
+        let mut overview = s(&d["overview"]).unwrap_or_default();
+        let (mut label, mut heading) = (String::new(), title.clone());
+        let range;
+        if let Some(n) = season {
+            let sd = self.season(id, n).await?;
+            let eps = list(&sd["episodes"]);
+            let dates: Vec<_> = eps.iter().map(|e| day(&e["air_date"])).collect();
+            label = season_label(&d, n);
+            heading = format!("{title}, season {n}");
+            set("Category", "Television".into());
+            set("Season", label.clone());
+            set("Total Episodes", episodes(eps.len() as u64));
+            if let Some(o) = s(&sd["overview"]).filter(|_| n > 1) {
+                overview = o;
+            }
+            let plan = schedule(&dates).or_else(|| {
+                let start = day(&sd["air_date"])?;
+                Some(Schedule { start, end: start, week_day: "TBD".into(), initial: "TBD".into(), note: Some("TMDB only has a start date for this season so far.") })
+            });
+            set("Week Day", plan.as_ref().map_or("TBD".into(), |p| p.week_day.clone()));
+            set("Initial Episode Release", plan.as_ref().map_or("TBD".into(), |p| p.initial.clone()));
+            set("Trailer", trailer(&[&sd["videos"], &d["videos"]]).unwrap_or_default());
+            if n > 1 && trailer(&[&sd["videos"]]).is_none() {
+                note("Trailer", "TMDB has no trailer for this season, so this may be for an earlier one.");
+            }
+            note("Air Dates", plan.as_ref().and_then(|p| p.note).unwrap_or("TMDB dates can be a day off from US air dates."));
+            range = plan.map(|p| (p.start, p.end));
+        } else {
+            set("Category", "Movie".into());
+            set("Trailer", trailer(&[&d["videos"]]).unwrap_or_default());
+            // Type 3 is a full cinema release; premieres and limited runs come earlier.
+            let us = list(&d["release_dates"]["results"]).iter().find(|r| r["iso_3166_1"] == "US");
+            let cinema = us.and_then(|r| list(&r["release_dates"]).iter().filter(|x| x["type"] == 3).filter_map(|x| day(&x["release_date"])).min());
+            if cinema.is_none() {
+                note("Category", "TMDB lists no US cinema release. If this goes straight to streaming, consider DTS Movie.");
+            }
+            range = cinema.or_else(|| day(&d["release_date"])).map(|start| (start, start + Days::new(7)));
+        }
+        let (t, missing_year) = self.tracker_for(asked, range.map(|r| r.0)).await?;
+        let fields = self.fields(&t.source).await?;
+        // Until the right tracker exists, work out values as if it did.
+        let t_year = missing_year.unwrap_or(t.year);
+        let (quarter, year) = range.map_or(("TBD".into(), t_year.to_string()), |(start, _)| quarter_year(start, t_year));
+        set("Quarter", quarter);
+        set("Year", year);
+        if let Some((start, end)) = range {
+            let begins = start.year() as i64;
+            if begins > t_year || begins < t_year - 1 {
+                note("Year", &format!("This is outside {t_year}, the year of the tracker you're adding to."));
+            } else if begins == t_year && end.year() > start.year() {
+                note("Year", &format!("This runs into {}. If it belongs in that year's tracker, choose it above.", end.year()));
+            }
+        } else {
+            note("Air Dates", "TMDB has no dates yet.");
+        }
+        let platform = platform(kind, &d);
+        set("Studio/Platform", platform.into());
+        if platform == "Other" {
+            note("Studio/Platform", "Not recognised. Please choose one.");
+        }
+        let imdb = s(&d["external_ids"]["imdb_id"]).filter(|i| i.starts_with("tt")).unwrap_or_default();
+        if !imdb.is_empty() {
+            set("IMDb", format!("https://www.imdb.com/title/{imdb}/"));
+        }
+        if let Some(q) = s(&d["external_ids"]["wikidata_id"]) {
+            set("Wikipedia", self.wikipedia(&q).await.unwrap_or_default());
+        }
+        set("Logline", overview.clone());
+        if let Some((start, end)) = range {
+            values.insert("Air Dates".into(), Content::Range { start: start.to_string(), end: Some(end.to_string()) });
+        }
+        let known = |g: &&str| fields.iter().any(|f| f.name == "Genre" && f.options.iter().any(|o| o == g));
+        values.insert("Genre".into(), Content::Many(names(&d["genres"]).into_iter().map(genre).filter(known).map(Into::into).collect()));
+        values.retain(|k, _| fields.iter().any(|f| f.name == *k));
+        let existing = self.tracker_rows(&t.source).await?.into_iter().find(|r| r.is(&title, &label, &imdb));
+        let cover = s(&d["backdrop_path"]).filter(|p| is_image_path(p)).or(backdrops.first().cloned()).map(|p| tmdb::image(&p, "original"));
+        let tagline = s(&d["tagline"]).unwrap_or_default();
+        Ok(Draft { kind, tmdb_id: id, season, heading, values, notes, cover, backdrops, tagline, overview, fields, existing, tracker: t, missing_year })
+    }
+
+    /// Checks every value against the tracker's own fields and converts it to Notion's format.
+    pub fn check(&self, e: &NewEntry, fields: &[Field]) -> Res<Value> {
+        let mut props = serde_json::Map::new();
+        for (name, value) in &e.values {
+            let f = fields.iter().find(|f| f.name == *name).ok_or_else(|| Fail::bad(format!("The tracker has no field called “{name}”.")))?;
+            if let Some(v) = property(f, value, e.new_options.contains(name))? {
+                props.insert(name.clone(), v);
+            }
+        }
+        let title_field = fields.iter().find(|f| f.kind == "title").map_or("Title", |f| &f.name);
+        if !props.contains_key(title_field) {
+            return Err(Fail::bad("Please enter a title."));
+        }
+        if let Some(c) = &e.cover {
+            web_link(c, true)?;
+        }
+        Ok(Value::Object(props))
+    }
+
+    /// Where an entry will be saved, going by the start date the person settled on rather than TMDB's.
+    pub async fn target(&self, e: &NewEntry) -> Res<Tracker> {
+        match self.tracker_for(e.tracker.as_deref(), e.start()).await? {
+            (t, None) => Ok(t),
+            (_, Some(year)) => Err(Fail::bad(format!("There's no {year} tracker yet. Set it up under Trackers, or choose another tracker."))),
+        }
+    }
+
+    pub async fn add(&self, user: &User, e: &NewEntry) -> Res<Added> {
+        let t = self.target(e).await?;
+        let props = self.check(e, &self.fields(&t.source).await?)?;
+        let one = |f: &str| match e.values.get(f) {
+            Some(Content::One(v)) => v.trim().to_string(),
+            _ => String::new(),
+        };
+        let (title, season) = (one("Title"), one("Season"));
+        let imdb = one("IMDb").split("/title/").nth(1).and_then(|r| r.split('/').next()).unwrap_or_default().to_string();
+
+        let item = match e.season {
+            Some(n) => format!("{}:{}:{n}", e.kind.path(), e.tmdb_id),
+            None => format!("{}:{}", e.kind.path(), e.tmdb_id),
+        };
+        let find = || async {
+            self.rows.lock().await.remove(&t.source);
+            Ok::<_, Fail>(self.tracker_rows(&t.source).await?.into_iter().find(|r| r.is(&title, &season, &imdb)))
+        };
+        if !e.allow_duplicate
+            && let Some(r) = find().await?
+        {
+            return Err(Fail::new(409, format!("“{}” is already in {}.", r.title, t.name)));
+        }
+        // Reserving the item first means a double click, or two people adding the same show at
+        // once, produces one row. A deliberate duplicate gets a key of its own.
+        let key = crypto::hash(&format!("{}\0{item}\0{}", t.source, if e.allow_duplicate { crypto::id() } else { String::new() }));
+        let db = self.db();
+        // A reservation left by a crash stops counting after two minutes, longer than any add takes.
+        // A finished one whose row was deleted in Notion must not block adding the show again.
+        db.run("DELETE FROM entries WHERE id = ? AND (created < ? OR page_id <> '')", vals![&key, now() - 120]).await?;
+        let claimed =
+            db.claim("INSERT INTO entries (id, data_source, item, page_id, user_id, created) VALUES (?, ?, ?, '', ?, ?)", vals![&key, &t.source, &item, &user.id, now()]).await?;
+        if !claimed {
+            return Err(Fail::new(409, "This is being added right now. Give it a moment, then check the tracker."));
+        }
+        let made = async {
+            let icon = self.icon(e, &one("Category"), &one("Studio/Platform")).await?;
+            let mut body = json!({"parent": {"type": "data_source_id", "data_source_id": t.source}, "properties": props, "icon": icon});
+            if let Some(c) = &e.cover {
+                body["cover"] = json!({"type": "external", "external": {"url": c}});
+            }
+            match self.notion_post("pages", &body).await {
+                // After a timeout the row may exist, so look before reporting a failure.
+                Err(f) if f.status == 504 => find().await?.map(|r| Added { page_id: r.page_id, url: r.url }).ok_or(f),
+                Err(f) => Err(f),
+                Ok(p) => Ok(Added { page_id: s(&p["id"]).unwrap_or_default(), url: s(&p["url"]).unwrap_or_default() }),
+            }
+        };
+        match made.await {
+            Ok(a) => {
+                db.run("UPDATE entries SET page_id = ? WHERE id = ?", vals![&a.page_id, &key]).await?;
+                self.rows.lock().await.remove(&t.source);
+                self.record(&user.name, &format!("Added “{title}” {season} to {}", t.name)).await;
+                Ok(a)
+            }
+            Err(f) => {
+                db.run("DELETE FROM entries WHERE id = ?", vals![&key]).await?;
+                Err(f)
+            }
+        }
+    }
+
+    async fn icon(&self, e: &NewEntry, category: &str, platform: &str) -> Res<Value> {
+        let emoji = |x: &str| json!({"type": "emoji", "emoji": x});
+        // Every movie in the tracker uses this icon, whatever its studio.
+        if category != "Television" {
+            return Ok(emoji("🎬"));
+        }
+        let network = match self.logo(platform).await? {
+            Logo::None => network_logo(&self.title(e.kind, e.tmdb_id).await?),
+            _ => None,
+        };
+        // A missing logo is not worth losing the entry over.
+        let logo = self.logo_or_draw(platform, network.as_deref()).await.unwrap_or_else(|f| {
+            f.log();
+            Logo::None
+        });
+        Ok(match logo {
+            Logo::Emoji { id, .. } => json!({"type": "custom_emoji", "custom_emoji": {"id": id}}),
+            Logo::Png { bytes, .. } => json!({"type": "file_upload", "file_upload": {"id": self.upload_png("logo.png", bytes).await?}}),
+            Logo::None => emoji("📺"),
+        })
+    }
+
+    /// Moves a row to Notion's trash. Limited to rows this app added, so it can never remove anyone's earlier work.
+    pub async fn undo(&self, user: &User, page_id: &str) -> Res<()> {
+        let row = self.db().row("SELECT id, data_source, user_id FROM entries WHERE page_id = ?", vals![page_id]).await?;
+        let row = row.filter(|r| !page_id.is_empty() && (user.admin || text(r, "user_id") == user.id));
+        let row = row.ok_or_else(|| Fail::new(404, "You can only undo rows you added with this app."))?;
+        self.notion_patch(&format!("pages/{page_id}"), &json!({"in_trash": true})).await?;
+        self.db().run("DELETE FROM entries WHERE id = ?", vals![text(&row, "id")]).await?;
+        self.rows.lock().await.remove(&text(&row, "data_source"));
+        self.record(&user.name, &format!("Moved a row to Notion's trash ({page_id})")).await;
+        Ok(())
+    }
+}
+
+fn season_label(d: &Value, n: u32) -> String {
+    if d["type"] == "Miniseries" { "LtdSeries".into() } else { format!("S{n:02}") }
+}
+
+pub fn web_link(v: &str, https_only: bool) -> Res<()> {
+    let ok = url::Url::parse(v).is_ok_and(|u| (u.scheme() == "https" || (u.scheme() == "http" && !https_only)) && u.host_str().is_some() && u.username().is_empty());
+    if ok && v.len() <= 2000 { Ok(()) } else { Err(Fail::bad(format!("“{}” is not a valid web address.", v.chars().take(80).collect::<String>()))) }
+}
+
+fn property(f: &Field, value: &Content, new_options: bool) -> Res<Option<Value>> {
+    let wrong = || Fail::bad(format!("“{}” has a value of the wrong kind.", f.name));
+    let option = |v: &str| {
+        let allowed = f.options.iter().any(|o| o == v) || (new_options && v.chars().count() <= 100 && !v.contains(','));
+        if allowed { Ok(json!({"name": v})) } else { Err(Fail::bad(format!("“{}” has no option called “{}”.", f.name, v.chars().take(80).collect::<String>()))) }
+    };
+    Ok(Some(match (f.kind.as_str(), value) {
+        (_, Content::One(v)) if v.trim().is_empty() => return Ok(None),
+        ("date", Content::Range { start, end }) => {
+            let end = end.as_deref().filter(|e| !e.is_empty());
+            if start.is_empty() {
+                return if end.is_some() { Err(Fail::bad(format!("“{}” needs a start date.", f.name))) } else { Ok(None) };
+            }
+            let parse = |v: &str| v.parse::<NaiveDate>().map_err(|_| Fail::bad(format!("“{}” has an invalid date.", f.name)));
+            let (start, end) = (parse(start)?, end.map(parse).transpose()?);
+            if end.is_some_and(|e| e < start) {
+                return Err(Fail::bad(format!("“{}” ends before it starts.", f.name)));
+            }
+            json!({"date": {"start": start.to_string(), "end": end.map(|e| e.to_string())}})
+        }
+        (kind @ ("title" | "rich_text"), Content::One(v)) => {
+            let chars: Vec<char> = v.trim().replace("\r\n", "\n").chars().collect();
+            let limit = if kind == "title" { 300 } else { MAX_TEXT };
+            if chars.len() > limit {
+                return Err(Fail::bad(format!("“{}” is too long. The limit is {limit} characters.", f.name)));
+            }
+            let parts: Vec<_> = chars.chunks(CHUNK).map(|c| json!({"type": "text", "text": {"content": c.iter().collect::<String>()}})).collect();
+            json!({kind: parts})
+        }
+        ("select", Content::One(v)) => json!({"select": option(v.trim())?}),
+        ("multi_select", Content::Many(v)) => json!({"multi_select": v.iter().filter(|v| !v.is_empty()).map(|v| option(v)).collect::<Res<Vec<_>>>()?}),
+        ("url", Content::One(v)) => {
+            web_link(v.trim(), false)?;
+            json!({"url": v.trim()})
+        }
+        ("email", Content::One(v)) if v.len() < 200 && v.contains('@') => json!({"email": v.trim()}),
+        ("number", Content::One(v)) => json!({"number": v.trim().parse::<f64>().ok().filter(|n| n.is_finite()).ok_or_else(wrong)?}),
+        ("checkbox", Content::One(v)) => json!({"checkbox": v == "true"}),
+        _ => return Err(wrong()),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn d(v: &str) -> NaiveDate {
+        v.parse().unwrap()
+    }
+    fn field(kind: &str, options: &[&str]) -> Field {
+        Field { name: "F".into(), kind: kind.into(), options: options.iter().map(|o| o.to_string()).collect() }
+    }
+
+    #[test]
+    fn weekly_show_ends_on_its_last_episode() {
+        let dates: Vec<_> = (0..15).map(|w| Some(d("2026-01-08") + Days::new(7 * w))).collect();
+        let s = schedule(&dates).unwrap();
+        assert_eq!((s.start, s.end), (d("2026-01-08"), d("2026-04-16")));
+        assert_eq!((s.week_day.as_str(), s.initial.as_str()), ("Thu", "1ep"));
+    }
+
+    #[test]
+    fn full_drop_is_a_binge_week() {
+        let s = schedule(&[Some(d("2026-06-25")); 8]).unwrap();
+        assert_eq!((s.end, s.week_day.as_str(), s.initial.as_str()), (d("2026-07-02"), "Binge", "Binge"));
+    }
+
+    #[test]
+    fn missing_dates_fall_back_to_weekly() {
+        let s = schedule(&[Some(d("2026-03-01")), Some(d("2026-03-01")), None, None]).unwrap();
+        assert_eq!((s.end, s.initial.as_str()), (d("2026-03-15"), "2ep"));
+        assert!(s.note.is_some());
+        assert!(schedule(&[None, None]).is_none());
+        assert!(schedule(&[]).is_none());
+    }
+
+    #[test]
+    fn quarters() {
+        assert_eq!(quarter_year(d("2025-12-17"), 2026), ("Q1".into(), "2025-2026".into()));
+        assert_eq!(quarter_year(d("2026-12-31"), 2026), ("Q4".into(), "2026".into()));
+        assert_eq!(quarter_year(d("2026-04-01"), 2026), ("Q2".into(), "2026".into()));
+    }
+
+    #[test]
+    fn edited_dates_are_compared_with_the_rest() {
+        let t = Tracker { id: String::new(), name: String::new(), year: 2027, main: true, source: String::new() };
+        let mut e = NewEntry { tracker: None, kind: Kind::Tv, tmdb_id: 1, season: Some(1), cover: None, values: Values::new(), new_options: vec![], allow_duplicate: false };
+        e.values.insert("Air Dates".into(), Content::Range { start: "2027-04-02".into(), end: None });
+        for (k, v) in [("Quarter", "Q1"), ("Year", "2027"), ("Week Day", "Binge")] {
+            e.values.insert(k.into(), Content::One(v.into()));
+        }
+        assert_eq!(e.mismatches(&t), ["Quarter says Q1, but the start date suggests Q2."]);
+    }
+
+    #[test]
+    fn fx_shows_on_hulu_are_fx() {
+        let v = json!({"networks": [{"name": "Hulu"}], "production_companies": [{"name": "FX Productions"}]});
+        assert_eq!(platform(Kind::Tv, &v), "FX");
+        assert_eq!(platform(Kind::Tv, &json!({"networks": [{"name": "Hulu"}]})), "Hulu");
+    }
+
+    #[test]
+    fn season_trailers_beat_show_trailers() {
+        let v = |k: &str, o: bool| json!({"results": [{"site": "YouTube", "type": "Trailer", "key": k, "official": o}]});
+        assert_eq!(trailer(&[&v("season", false), &v("show", true)]).as_deref(), Some("https://youtu.be/season"));
+        assert_eq!(trailer(&[&json!({}), &v("show", true)]).as_deref(), Some("https://youtu.be/show"));
+        assert_eq!(trailer(&[&v("\"><script>", true)]), None);
+    }
+
+    #[test]
+    fn values_are_checked() {
+        let one = |v: &str| Content::One(v.into());
+        assert!(property(&field("select", &["S01"]), &one("S11"), false).is_err());
+        assert!(property(&field("select", &["S01"]), &one("S11"), true).is_ok());
+        assert!(property(&field("url", &[]), &one("javascript:alert(1)"), false).is_err());
+        assert!(property(&field("url", &[]), &one("https://example.com"), false).is_ok());
+        let range = |a: &str, b: &str| Content::Range { start: a.into(), end: Some(b.into()) };
+        assert!(property(&field("date", &[]), &range("2026-02-02", "2026-01-01"), false).is_err());
+        assert!(property(&field("date", &[]), &range("2026-02-30", ""), false).is_err());
+        assert!(property(&field("date", &[]), &range("", ""), false).unwrap().is_none());
+        assert!(property(&field("select", &[]), &Content::Many(vec![]), false).is_err());
+        assert!(property(&field("rich_text", &[]), &one("  "), false).unwrap().is_none());
+        let long = property(&field("rich_text", &[]), &one(&"é".repeat(4500)), false).unwrap().unwrap();
+        assert_eq!(long["rich_text"].as_array().unwrap().len(), 3);
+        assert!(web_link("https://user@evil.test/a.jpg", true).is_err());
+        assert!(web_link("http://a.test/a.jpg", true).is_err());
+    }
+}

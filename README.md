@@ -1,0 +1,35 @@
+# Lorehounds Show Tracker
+
+Search TMDB, check the details, and add a show or movie to the Lorehounds' Notion tracker.
+
+- Sign-in through any OpenID Connect provider, limited to people on the app's own list.
+- Every tracker field can be edited, with a preview before anything is sent.
+- Stores only people, keys, custom logos and activity. Shows live in Notion.
+- SQLite by default; MySQL, MariaDB and PostgreSQL are supported, with a copy-and-switch option in Settings.
+- Each title goes to the tracker for the year it starts, with guided setup when a new year's tracker is needed.
+- No JavaScript. The container holds one static binary and runs as a non-root user.
+
+## Run it
+
+1. Copy `.env.example` to `.env` and fill it in.
+2. In your sign-in provider, create a confidential client with:
+   - Redirect address: `https://<your address>/auth/callback`
+   - Back-channel logout address: `https://<your address>/auth/backchannel-logout`
+   - After sign-out address: `https://<your address>/login`
+   - Scopes: `openid email profile offline_access`
+3. Start it with `docker compose up -d` behind a reverse proxy that handles HTTPS. It listens on port 8080.
+4. Sign in as one of the `ADMIN_EMAILS`, then connect a tracker under **Trackers**.
+
+## API
+
+Create a key under **API keys** and send it as `Authorization: Bearer <key>`. The API is described at `/api/openapi.json`, which is generated from the code.
+
+## Develop
+
+`docker build --build-arg FEATURES=dev-login -t showtracker-dev .` builds a version that signs you in automatically. Never expose it. Published images are built without it.
+
+This product uses the TMDB API but is not endorsed or certified by TMDB.
+
+## License
+
+The code is available under the MIT license. That does not cover the Lorehounds' artwork or the streaming platforms' logos in `assets/`, which belong to their owners.

@@ -1,0 +1,183 @@
+//! Platform logos: which one to use, and drawing one when none exists.
+
+use crate::{
+    App,
+    db::text,
+    error::{Fail, Res},
+    tmdb::{list, s},
+    vals,
+};
+use base64::{Engine, engine::general_purpose::STANDARD as B64};
+use image::{DynamicImage, ImageFormat, ImageReader, Limits, Rgba, RgbaImage, imageops};
+use std::io::Cursor;
+
+const SIZE: u32 = 256;
+
+macro_rules! bundled {
+    ($($platform:literal => $file:literal),* $(,)?) => {
+        fn bundled(platform: &str) -> Option<&'static [u8]> {
+            match platform { $($platform => Some(include_bytes!(concat!("../assets/logos/", $file))),)* _ => None }
+        }
+    };
+}
+// The images the tracker already uses, so new rows look the same as existing ones.
+bundled! {
+    "ABC" => "abc.png", "Amazon" => "prime.png", "AMC+" => "amc.png", "AppleTV" => "apple-tv.png", "Crunchyroll" => "crunchyroll.png",
+    "Disney+" => "disney.png", "Disney (MCU)" => "disney.png", "Disney (Star Wars)" => "disney.png", "FX" => "fx.png",
+    "HBO Max" => "hbo-max.png", "Hulu" => "hulu.png", "Netflix" => "netflix.png", "Paramount" => "paramount.png", "Starz" => "starz.png",
+}
+
+#[derive(Clone)]
+pub enum Logo {
+    Png { bytes: Vec<u8>, custom: bool },
+    Emoji { id: String, url: String },
+    None,
+}
+
+impl App {
+    async fn stored_logo(&self, platform: &str, kind: &str) -> Res<Option<Vec<u8>>> {
+        let r = self.db().row("SELECT png FROM logos WHERE platform = ? AND kind = ?", vals![platform, kind]).await?;
+        Ok(r.and_then(|r| B64.decode(text(&r, "png")).ok()))
+    }
+
+    pub async fn save_logo(&self, platform: &str, kind: &str, png: &[u8]) -> Res<()> {
+        let db = self.db();
+        db.run("DELETE FROM logos WHERE platform = ?", vals![platform]).await?;
+        db.run("INSERT INTO logos (platform, kind, png) VALUES (?, ?, ?)", vals![platform, kind, B64.encode(png)]).await?;
+        Ok(())
+    }
+
+    /// A custom logo always wins, and nothing here ever replaces one.
+    pub async fn logo(&self, platform: &str) -> Res<Logo> {
+        if let Some(bytes) = self.stored_logo(platform, "custom").await? {
+            return Ok(Logo::Png { bytes, custom: true });
+        }
+        if let Some(b) = bundled(platform) {
+            return Ok(Logo::Png { bytes: b.to_vec(), custom: false });
+        }
+        if let Some((id, url)) = self.workspace_emoji(platform).await {
+            return Ok(Logo::Emoji { id, url });
+        }
+        if let Some(bytes) = self.stored_logo(platform, "generated").await? {
+            return Ok(Logo::Png { bytes, custom: false });
+        }
+        Ok(Logo::None)
+    }
+
+    /// Like `logo`, but draws and keeps one from TMDB when there is nothing else.
+    pub async fn logo_or_draw(&self, platform: &str, network_logo: Option<&str>) -> Res<Logo> {
+        let found = self.logo(platform).await?;
+        if !matches!(found, Logo::None) {
+            return Ok(found);
+        }
+        let apps = self.tmdb("watch/providers/tv", &[("watch_region", "US")]).await?;
+        let app = list(&apps["results"]).iter().find(|p| p["provider_name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(platform))).and_then(|p| s(&p["logo_path"]));
+        let png = match (app, network_logo) {
+            (Some(path), _) => square(&self.tmdb_image(&path).await?)?,
+            (None, Some(path)) => tile(&self.tmdb_image(path).await?)?,
+            (None, None) => return Ok(Logo::None),
+        };
+        self.save_logo(platform, "generated", &png).await?;
+        Ok(Logo::Png { bytes: png, custom: false })
+    }
+
+    async fn workspace_emoji(&self, platform: &str) -> Option<(String, String)> {
+        let mut cache = self.emoji.lock().await;
+        if cache.as_ref().is_none_or(|(at, _)| at.elapsed().as_secs() > 600) {
+            let list_of = self.notion_get("custom_emojis?page_size=100").await.ok()?;
+            let all = list(&list_of["results"]).iter().filter_map(|e| Some((squash(&s(&e["name"])?), s(&e["id"])?, s(&e["url"]).unwrap_or_default()))).collect();
+            *cache = Some((std::time::Instant::now(), all));
+        }
+        let want = squash(platform);
+        cache.as_ref()?.1.iter().find(|(n, ..)| *n == want || n.strip_prefix('s') == Some(&want)).map(|(_, id, url)| (id.clone(), url.clone()))
+    }
+}
+
+fn squash(name: &str) -> String {
+    name.to_lowercase().chars().filter(|c| c.is_ascii_alphanumeric()).collect()
+}
+
+/// Decodes an untrusted image. Size limits stop small files that expand to fill memory, and
+/// SVG is not accepted because it can carry scripts.
+fn read(bytes: &[u8]) -> Res<RgbaImage> {
+    let bad = |_| Fail::bad("That image could not be read. Use a PNG, JPEG or WebP file up to 4096 pixels wide.");
+    let mut r = ImageReader::new(Cursor::new(bytes)).with_guessed_format().map_err(|_| Fail::bad("That image could not be read."))?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(80 << 20);
+    r.limits(limits);
+    Ok(r.decode().map_err(bad)?.into_rgba8())
+}
+
+fn finish(mut img: RgbaImage, round: bool) -> Res<Vec<u8>> {
+    if round {
+        let (r, edge) = (SIZE as f32 / 6.0, SIZE as f32 / 2.0);
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            let dx = ((x as f32 + 0.5 - edge).abs() - (edge - r)).max(0.0);
+            let dy = ((y as f32 + 0.5 - edge).abs() - (edge - r)).max(0.0);
+            // Fading over one pixel keeps the corner smooth.
+            let cover = (r - (dx * dx + dy * dy).sqrt() + 0.5).clamp(0.0, 1.0);
+            p[3] = (p[3] as f32 * cover) as u8;
+        }
+    }
+    let mut out = Cursor::new(vec![]);
+    DynamicImage::ImageRgba8(img).write_to(&mut out, ImageFormat::Png).map_err(|e| Fail::new(500, "The logo could not be saved.").detail(e))?;
+    Ok(out.into_inner())
+}
+
+fn fit(img: &RgbaImage, side: u32) -> RgbaImage {
+    let scale = side as f32 / img.width().max(img.height()).max(1) as f32;
+    let to = |n: u32| ((n as f32 * scale) as u32).max(1);
+    imageops::resize(img, to(img.width()), to(img.height()), imageops::FilterType::Lanczos3)
+}
+
+fn centred(img: &RgbaImage, back: Rgba<u8>) -> RgbaImage {
+    let mut out = RgbaImage::from_pixel(SIZE, SIZE, back);
+    imageops::overlay(&mut out, img, (SIZE - img.width()) as i64 / 2, (SIZE - img.height()) as i64 / 2);
+    out
+}
+
+/// An uploaded logo: re-encoded, which also drops any hidden data in the original file.
+pub fn custom(bytes: &[u8]) -> Res<Vec<u8>> {
+    finish(centred(&fit(&read(bytes)?, SIZE), Rgba([0, 0, 0, 0])), false)
+}
+
+fn square(bytes: &[u8]) -> Res<Vec<u8>> {
+    finish(centred(&fit(&read(bytes)?, SIZE), Rgba([0, 0, 0, 0])), true)
+}
+
+/// A wide wordmark centred on whichever of black or white makes it easier to see.
+fn tile(bytes: &[u8]) -> Res<Vec<u8>> {
+    let img = read(bytes)?;
+    let (sum, n) = img.pixels().filter(|p| p[3] > 128).fold((0f32, 0f32), |(sum, n), p| (sum + 0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32, n + 1.0));
+    let back = if sum / n.max(1.0) > 110.0 { Rgba([0, 0, 0, 255]) } else { Rgba([255, 255, 255, 255]) };
+    finish(centred(&fit(&img, SIZE * 82 / 100), back), true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn png(w: u32, h: u32, c: [u8; 4]) -> Vec<u8> {
+        let mut out = Cursor::new(vec![]);
+        RgbaImage::from_pixel(w, h, Rgba(c)).write_to(&mut out, ImageFormat::Png).unwrap();
+        out.into_inner()
+    }
+
+    #[test]
+    fn logos_are_square_pngs() {
+        for made in [custom(&png(600, 200, [9, 9, 9, 255])).unwrap(), tile(&png(600, 200, [255; 4])).unwrap(), square(&png(80, 80, [1, 2, 3, 255])).unwrap()] {
+            assert_eq!(read(&made).unwrap().dimensions(), (SIZE, SIZE));
+        }
+        let dark_back = read(&tile(&png(600, 200, [255; 4])).unwrap()).unwrap();
+        assert_eq!(dark_back.get_pixel(128, 20).0, [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn hostile_files_are_refused() {
+        assert!(custom(b"<svg xmlns='http://www.w3.org/2000/svg'><script/></svg>").is_err());
+        assert!(custom(&png(5000, 1, [0; 4])).is_err());
+        assert!(custom(b"").is_err());
+    }
+}

@@ -1,0 +1,15 @@
+services:
+  showtracker:
+    image: ghcr.io/joshtheblack/lhst:latest
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - data:/data
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    pids_limit: 64
+
+volumes:
+  data:

@@ -1,0 +1,6 @@
+# Allow only what the build needs, so secrets and research can never enter the build.
+*
+!Cargo.toml
+!Cargo.lock
+!src
+!assets

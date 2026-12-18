@@ -1,0 +1,35 @@
+[package]
+name = "showtracker"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+# Signs everyone in as an administrator. Only for local testing; release images are built without it.
+dev-login = []
+
+[dependencies]
+aws-lc-rs = "1.20.0"
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "form", "json", "query", "multipart"] }
+base64 = "0.23.1"
+chrono = { version = "0.4.46", default-features = false, features = ["std", "clock", "serde"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
+jsonwebtoken = { version = "12.0.0", default-features = false, features = ["aws_lc_rs"] }
+maud = "0.28.0"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "multipart", "http2", "form", "query"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "any", "sqlite", "postgres", "mysql"] }
+tokio = { version = "1.54.2", default-features = false, features = ["rt", "net", "signal", "sync", "time", "macros"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt", "env-filter"] }
+url = "2.5.9"
+utoipa = "6.0.0"
+utoipa-axum = "0.3.0"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
