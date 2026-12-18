@@ -100,8 +100,9 @@ async fn people_page(app: &App, a: &Admin, said: Option<Markup>) -> Res<Html<Str
                         span .tag { @if text(r, "role") == "admin" { "Administrator" } @else { "Editor" } }
                         @if id != a.0.id {
                             @if new && invites {
-                                (row_button(a, "/admin/people", "invite", &id, if until > 0 { "New invitation" } else { "Invite" }))
-                                @if until > now() { (row_button(a, "/admin/people", "cancel", &id, "Cancel invitation")) }
+                                (row_button(a, "/admin/people", "email", &id, if until > 0 { "Email again" } else { "Email invitation" }))
+                                (row_button(a, "/admin/people", "invite", &id, if until > 0 { "New link" } else { "Get link" }))
+                                @if until > now() { (row_button(a, "/admin/people", "cancel", &id, "Cancel invite")) }
                             }
                             (row_button(a, "/admin/people", "role", &id, if text(r, "role") == "admin" { "Make editor" } else { "Make administrator" }))
                             (row_button(a, "/admin/people", "remove", &id, "Remove"))
@@ -121,7 +122,7 @@ fn invitation(app: &App, email: &str, i: &Invited) -> Markup {
             @else { p { "Send this link to " (email) ":" } }
             code .secret { (i.link) }
             p .soft {
-                "It works once, until " (date(i.expires)) ", and won't be shown again. Whoever opens it gets this person's access, so send it privately. "
+                "It works once, until " (date(i.expires)) ", and won't be shown again. Any earlier link for them has stopped working. Whoever opens it gets this person's access, so send it privately. "
                 @if app.cfg.invites.as_ref().is_some_and(|s| s.provider == Provider::PocketId) { "They must sign up with exactly this email address. " }
                 "Afterwards they sign in at " (app.cfg.link("/")) "."
             }
@@ -153,13 +154,13 @@ pub async fn change_people(State(app): AppState, s: Submitted) -> Res<Response> 
                     }
                     Err(f) => {
                         f.log();
-                        html! { p .notice.bad role="alert" { (email) " was added, but not invited. " (f.message) " You can try again with the Invite button." } }
+                        html! { p .notice.bad role="alert" { (email) " was added, but not invited. " (f.message) " You can try again with the buttons next to their name." } }
                     }
                 });
             }
         }
-        ("invite", Some(w)) => {
-            let i = app.invite(id, false).await?;
+        (how @ ("invite" | "email"), Some(w)) => {
+            let i = app.invite(id, how == "email").await?;
             app.record(&a.0.name, &format!("Invited {}", text(&w, "email"))).await;
             said = Some(invitation(&app, &text(&w, "email"), &i));
         }

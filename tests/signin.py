@@ -220,6 +220,8 @@ else:
     check("a new invitation replaces the old one", len(invites) == 1 and two != one and link(two) in r.text)
     check("cancelling works", post(a, "/admin/people", csrf=t, do="cancel", id=who).status_code == 303 and not invites and "invited until" not in person("g1@example.com")[0])
     r = add("g2@example.com", "email"); check("invitations can be emailed", mailed == [["g2@example.com"]] and "being emailed" in r.text)
+    old = list(invites); r = post(a, "/admin/people", csrf=t, do="email", id=person("g2@example.com")[1])
+    check("an invitation can be emailed again", mailed == [["g2@example.com"]] * 2 and "being emailed" in r.text and len(invites) == 1 and list(invites) != old)
     broken.add("DELETE"); r = post(a, "/admin/people", csrf=t, do="remove", id=person("g2@example.com")[1]); broken.clear()
     check("a broken provider can't stop a removal", "couldn" in r.text and not person("g2@example.com")[1])
     broken.add("POST"); r = add("g3@example.com", "link"); broken.clear()
