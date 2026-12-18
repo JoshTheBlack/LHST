@@ -18,7 +18,7 @@ use axum::{
     extract::{Path, Query, State},
     response::{Html, Redirect},
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use maud::html;
 use serde::Deserialize;
 use serde_json::json;
@@ -43,14 +43,14 @@ struct Copy {
     kept: usize,
 }
 
-fn time(v: &str) -> Option<DateTime<Utc>> {
+fn time(v: &str) -> Option<Timestamp> {
     v.parse().ok()
 }
 
 /// Only rows made in the act of copying, which also still exist in the original, count as copied.
 /// Either test alone could match something a person added by hand.
-fn is_copied(r: &Row, copy_made: DateTime<Utc>, originals: &[Row]) -> bool {
-    let at_copy_time = time(&r.created).is_some_and(|t| (t - copy_made).num_seconds().abs() <= COPY_WINDOW);
+fn is_copied(r: &Row, copy_made: Timestamp, originals: &[Row]) -> bool {
+    let at_copy_time = time(&r.created).is_some_and(|t| (t.as_second() - copy_made.as_second()).abs() <= COPY_WINDOW);
     at_copy_time && !r.page_id.is_empty() && originals.iter().any(|o| o.title == r.title && o.season == r.season && o.start == r.start && o.page_id != r.page_id)
 }
 

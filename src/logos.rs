@@ -4,7 +4,8 @@ use crate::{
     App,
     db::text,
     error::{Fail, Res},
-    tmdb::{list, s},
+    tmdb::{Kind, list, s},
+    tracker::is_studio,
     vals,
 };
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
@@ -25,6 +26,15 @@ bundled! {
     "ABC" => "abc.png", "Amazon" => "prime.png", "AMC+" => "amc.png", "AppleTV" => "apple-tv.png", "Crunchyroll" => "crunchyroll.png",
     "Disney+" => "disney.png", "Disney (MCU)" => "disney.png", "Disney (Star Wars)" => "disney.png", "FX" => "fx.png",
     "HBO Max" => "hbo-max.png", "Hulu" => "hulu.png", "Netflix" => "netflix.png", "Paramount" => "paramount.png", "Starz" => "starz.png",
+}
+
+/// Movies show the studio and television shows the streaming service, so "Paramount" needs one of each.
+const MOVIE: &str = "movie:";
+
+/// The name a logo is stored under.
+pub fn slot(kind: Kind, platform: &str) -> String {
+    // A film released by a streaming service uses that service's usual logo.
+    if kind == Kind::Movie && is_studio(platform) { format!("{MOVIE}{platform}") } else { platform.into() }
 }
 
 #[derive(Clone)]
@@ -64,20 +74,23 @@ impl App {
         Ok(Logo::None)
     }
 
-    /// Like `logo`, but draws and keeps one from TMDB when there is nothing else.
-    pub async fn logo_or_draw(&self, platform: &str, network_logo: Option<&str>) -> Res<Logo> {
-        let found = self.logo(platform).await?;
-        if !matches!(found, Logo::None) {
-            return Ok(found);
-        }
-        let apps = self.tmdb("watch/providers/tv", &[("watch_region", "US")]).await?;
-        let app = list(&apps["results"]).iter().find(|p| p["provider_name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(platform))).and_then(|p| s(&p["logo_path"]));
-        let png = match (app, network_logo) {
+    /// Draws a logo from TMDB and, if asked, keeps it for next time.
+    pub async fn draw_logo(&self, slot: &str, maker: Option<&str>, keep: bool) -> Res<Logo> {
+        let app = match slot.starts_with(MOVIE) {
+            true => None,
+            false => {
+                let apps = self.tmdb("watch/providers/tv", &[("watch_region", "US")]).await?;
+                list(&apps["results"]).iter().find(|p| p["provider_name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(slot))).and_then(|p| s(&p["logo_path"]))
+            }
+        };
+        let png = match (app, maker) {
             (Some(path), _) => square(&self.tmdb_image(&path).await?)?,
             (None, Some(path)) => tile(&self.tmdb_image(path).await?)?,
             (None, None) => return Ok(Logo::None),
         };
-        self.save_logo(platform, "generated", &png).await?;
+        if keep {
+            self.save_logo(slot, "generated", &png).await?;
+        }
         Ok(Logo::Png { bytes: png, custom: false })
     }
 

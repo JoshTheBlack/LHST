@@ -101,8 +101,9 @@ async fn headers(State(app): State<Arc<App>>, req: Request, next: Next) -> Respo
     // No script-src means no JavaScript at all can run, even if markup were somehow injected.
     // form-action includes the provider because signing out ends on its page.
     let provider = app.provider_origin().unwrap_or_default();
-    let csp =
-        format!("default-src 'none'; style-src 'self'; img-src 'self' https://image.tmdb.org {extra}; form-action 'self' {provider}; base-uri 'none'; frame-ancestors 'none'");
+    let csp = format!(
+        "default-src 'none'; style-src 'self'; img-src 'self' data: https://image.tmdb.org {extra}; form-action 'self' {provider}; base-uri 'none'; frame-ancestors 'none'"
+    );
     if let Ok(v) = csp.parse() {
         h.insert(header::CONTENT_SECURITY_POLICY, v);
     }

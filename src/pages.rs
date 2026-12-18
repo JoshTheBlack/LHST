@@ -15,6 +15,7 @@ use axum::{
     http::{StatusCode, header},
     response::{Html, IntoResponse, Redirect, Response},
 };
+use base64::{Engine, engine::general_purpose::STANDARD};
 use maud::{DOCTYPE, Html as Markup, html};
 use serde::Deserialize;
 use std::{collections::BTreeMap, sync::Arc};
@@ -198,7 +199,7 @@ pub async fn home(State(app): AppState, user: User, Query(f): Query<Find>) -> Re
 }
 
 async fn upcoming(app: &App, t: &Tracker) -> Markup {
-    let today = chrono::Utc::now().date_naive().to_string();
+    let today = jiff::Timestamp::now().strftime("%Y-%m-%d").to_string();
     let rows = match app.tracker_rows(&t.source).await {
         Ok(r) => r,
         Err(f) => {
@@ -229,7 +230,7 @@ async fn upcoming(app: &App, t: &Tracker) -> Markup {
 }
 
 fn pretty(date: &str) -> String {
-    date.get(..10).and_then(|d| d.parse::<chrono::NaiveDate>().ok()).map_or(date.into(), |d| d.format("%b %-d").to_string())
+    date.get(..10).and_then(|d| d.parse::<jiff::civil::Date>().ok()).map_or(date.into(), |d| d.strftime("%b %-d").to_string())
 }
 
 fn kind_of(path: &str) -> Res<Kind> {
@@ -523,9 +524,11 @@ async fn preview_page(app: &App, user: &User, t: &Tracker, e: &NewEntry, fields:
         Some(Content::One(v)) => v.as_str(),
         _ => "",
     };
-    let platform = one("Studio/Platform");
     let television = one("Category") == "Television";
-    let has_logo = television && matches!(app.logo(platform).await, Ok(Logo::Png { .. }));
+    let logo = match app.entry_logo(e).await {
+        Logo::Png { bytes, .. } => Some(format!("data:image/png;base64,{}", STANDARD.encode(bytes))),
+        _ => None,
+    };
     let show = |c: &Content| match c {
         Content::One(v) => v.trim().to_string(),
         Content::Many(v) => v.join(", "),
@@ -545,8 +548,7 @@ async fn preview_page(app: &App, user: &User, t: &Tracker, e: &NewEntry, fields:
                 @else { div .cover.blank { "No artwork" } }
                 div .inside {
                     h2 {
-                        @if !television { span .icon { "🎬" } }
-                        @else if has_logo { img .icon src={ "/logo/" (url::form_urlencoded::byte_serialize(platform.as_bytes()).collect::<String>().replace('+', "%20")) } alt=(platform); }
+                        @if let Some(l) = &logo { img .icon src=(l) alt=(one("Studio/Platform")); } @else if !television { span .icon { "🎬" } }
                         (one("Title"))
                     }
                     @if let Some(r) = e.values.get("Air Dates") { p { (show(r)) } }

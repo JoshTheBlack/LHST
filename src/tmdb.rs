@@ -4,7 +4,7 @@ use crate::{
     App,
     error::{Fail, Res},
 };
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use utoipa::ToSchema;
@@ -53,7 +53,7 @@ pub fn s(v: &Value) -> Option<String> {
     v.as_str().filter(|s| !s.is_empty()).map(Into::into)
 }
 
-pub fn day(v: &Value) -> Option<NaiveDate> {
+pub fn day(v: &Value) -> Option<Date> {
     v.as_str()?.get(..10)?.parse().ok()
 }
 

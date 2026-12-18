@@ -33,7 +33,7 @@ const LOGIN_LIFE: i64 = 10 * 60;
 pub const KEY_OWNER_LIMIT: i64 = 30 * 86400;
 
 pub fn now() -> i64 {
-    chrono::Utc::now().timestamp()
+    jiff::Timestamp::now().as_second()
 }
 
 #[derive(Clone)]

@@ -6,12 +6,12 @@ use crate::{
     crypto,
     db::{int, text},
     error::{Fail, Res},
-    logos::Logo,
+    logos::{self, Logo},
     notion::{Field, Row},
     tmdb::{self, Kind, day, is_image_path, list, s},
     vals,
 };
-use chrono::{Datelike, Days, NaiveDate};
+use jiff::{ToSpan, civil::Date};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -88,7 +88,7 @@ pub struct NewEntry {
 }
 
 impl NewEntry {
-    fn start(&self) -> Option<NaiveDate> {
+    fn start(&self) -> Option<Date> {
         match self.values.get("Air Dates") {
             Some(Content::Range { start, .. }) => start.parse().ok(),
             _ => None,
@@ -99,7 +99,7 @@ impl NewEntry {
     pub fn mismatches(&self, t: &Tracker) -> Vec<String> {
         let Some(start) = self.start() else { return vec![] };
         let (quarter, year) = quarter_year(start, t.year);
-        let day = DAYS[start.weekday().num_days_from_monday() as usize];
+        let day = DAYS[start.weekday().to_monday_zero_offset() as usize];
         [("Quarter", quarter.as_str()), ("Year", year.as_str()), ("Week Day", day)]
             .into_iter()
             .filter_map(|(f, want)| match self.values.get(f) {
@@ -119,38 +119,46 @@ pub struct Added {
     pub url: String,
 }
 
+/// The tracker's catch-all platform. Its logo differs from title to title, so it is never kept.
+const OTHER: &str = "Other";
+
 const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
+fn plus(d: Date, days: usize) -> Date {
+    // Stops at the calendar's end instead of failing, since TMDB's dates are outside our control.
+    d.saturating_add((days as i64).min(4000).days())
+}
+
 struct Schedule {
-    start: NaiveDate,
-    end: NaiveDate,
+    start: Date,
+    end: Date,
     week_day: String,
     initial: String,
     note: Option<&'static str>,
 }
 
 /// `dates` holds one entry per episode, in order, with `None` for episodes TMDB has no date for.
-fn schedule(dates: &[Option<NaiveDate>]) -> Option<Schedule> {
+fn schedule(dates: &[Option<Date>]) -> Option<Schedule> {
     let start = (*dates.first()?)?;
     let first = dates.iter().filter(|d| **d == Some(start)).count();
     if first == dates.len() && first > 1 {
         // The tracker shows a full-season drop as one week.
-        return Some(Schedule { start, end: start + Days::new(7), week_day: "Binge".into(), initial: "Binge".into(), note: None });
+        return Some(Schedule { start, end: plus(start, 7), week_day: "Binge".into(), initial: "Binge".into(), note: None });
     }
     let last = dates.last().copied().flatten();
     Some(Schedule {
         start,
-        end: last.unwrap_or(start + Days::new(7 * (dates.len() - first) as u64)),
-        week_day: DAYS[start.weekday().num_days_from_monday() as usize].into(),
+        end: last.unwrap_or(plus(start, 7 * (dates.len() - first))),
+        week_day: DAYS[start.weekday().to_monday_zero_offset() as usize].into(),
         initial: format!("{first}ep"),
         note: last.is_none().then_some("TMDB doesn't have every episode date yet. The end date assumes one episode a week."),
     })
 }
 
 /// Shows that began the year before are filed under Q1 of the tracker's year.
-fn quarter_year(start: NaiveDate, tracker_year: i64) -> (String, String) {
+fn quarter_year(start: Date, tracker_year: i64) -> (String, String) {
     let y = start.year() as i64;
-    if y < tracker_year { ("Q1".into(), format!("{y}-{tracker_year}")) } else { (format!("Q{}", start.month0() / 3 + 1), y.to_string()) }
+    if y < tracker_year { ("Q1".into(), format!("{y}-{tracker_year}")) } else { (format!("Q{}", (start.month() + 2) / 3), y.to_string()) }
 }
 
 fn episodes(n: u64) -> String {
@@ -165,33 +173,38 @@ fn names(v: &Value) -> Vec<&str> {
     list(v).iter().filter_map(|n| n["name"].as_str()).collect()
 }
 
+/// How TMDB's company names begin, and the tracker's name for each. Sub-brands come before the studios that own them.
+const STUDIOS: &[(&str, &str)] = &[
+    ("Marvel Studios", "Disney (MCU)"),
+    ("Lucasfilm", "Disney (Star Wars)"),
+    ("Pixar", "Disney (Pixar)"),
+    ("DC Studios", "Warner (DCU)"),
+    ("Walt Disney", "Walt Disney Studios"),
+    ("20th Century", "20th Century Studios"),
+    ("A24", "A24"),
+    ("Focus Features", "Focus Features"),
+    ("Lionsgate", "Lionsgate"),
+    ("Amazon MGM", "MGM"),
+    ("Metro-Goldwyn-Mayer", "MGM"),
+    ("Paramount", "Paramount"),
+    ("Columbia Pictures", "Sony Pictures"),
+    ("Sony Pictures", "Sony Pictures"),
+    ("TOHO", "Toho Studios"),
+    ("Warner Bros. Pictures Animation", "Warner Bros. Animation"),
+    ("Warner Bros.", "Warner Brothers Studios"),
+    ("New Line", "Warner Brothers Studios"),
+    ("Universal", "Universal Pictures"),
+];
+
+pub fn is_studio(platform: &str) -> bool {
+    STUDIOS.iter().any(|(_, p)| *p == platform)
+}
+
 fn platform(kind: Kind, d: &Value) -> &'static str {
     let makers = names(&d["production_companies"]);
     let made_by = |part: &str| makers.iter().any(|m| m.starts_with(part));
     if kind == Kind::Movie {
-        // Sub-brands come before the studios that own them.
-        let studios = [
-            ("Marvel Studios", "Disney (MCU)"),
-            ("Lucasfilm", "Disney (Star Wars)"),
-            ("Pixar", "Disney (Pixar)"),
-            ("DC Studios", "Warner (DCU)"),
-            ("Walt Disney", "Walt Disney Studios"),
-            ("20th Century", "20th Century Studios"),
-            ("A24", "A24"),
-            ("Focus Features", "Focus Features"),
-            ("Lionsgate", "Lionsgate"),
-            ("Amazon MGM", "MGM"),
-            ("Metro-Goldwyn-Mayer", "MGM"),
-            ("Paramount", "Paramount"),
-            ("Columbia Pictures", "Sony Pictures"),
-            ("Sony Pictures", "Sony Pictures"),
-            ("TOHO", "Toho Studios"),
-            ("Warner Bros. Pictures Animation", "Warner Bros. Animation"),
-            ("Warner Bros.", "Warner Brothers Studios"),
-            ("New Line", "Warner Brothers Studios"),
-            ("Universal", "Universal Pictures"),
-        ];
-        return studios.iter().find(|(m, _)| made_by(m)).map_or("Other", |(_, p)| p);
+        return STUDIOS.iter().find(|(m, _)| made_by(m)).map_or("Other", |(_, p)| p);
     }
     for n in names(&d["networks"]) {
         return match n {
@@ -245,9 +258,17 @@ fn trailer(sources: &[&Value]) -> Option<String> {
     Some(format!("https://youtu.be/{key}"))
 }
 
-/// The TMDB path of a network logo, for platforms the app has no logo for.
-pub fn network_logo(d: &Value) -> Option<String> {
-    list(&d["networks"]).iter().find_map(|n| s(&n["logo_path"])).filter(|p| is_image_path(p))
+/// TMDB path of the logo for a platform: the movie's studio, or the show's network.
+fn maker_logo(kind: Kind, d: &Value, platform: &str) -> Option<String> {
+    let path = |n: &Value| s(&n["logo_path"]).filter(|p| is_image_path(p));
+    if kind == Kind::Tv {
+        return list(&d["networks"]).iter().find_map(path);
+    }
+    let studios = list(&d["production_companies"]);
+    // In the table's order, so a Marvel film gets Marvel's logo and not a co-producer's.
+    let ours = STUDIOS.iter().filter(|(_, p)| *p == platform).find_map(|(m, _)| studios.iter().filter(|n| n["name"].as_str().is_some_and(|n| n.starts_with(m))).find_map(path));
+    // A studio the tracker has no name for can still show its own logo.
+    ours.or_else(|| studios.iter().find_map(path).filter(|_| platform == OTHER))
 }
 
 impl App {
@@ -267,7 +288,7 @@ impl App {
 
     /// The tracker for a title: the one asked for, else the one for the year it starts. The second
     /// value is that year when it has no tracker yet. Undated titles go to the main tracker.
-    pub async fn tracker_for(&self, asked: Option<&str>, start: Option<NaiveDate>) -> Res<(Tracker, Option<i64>)> {
+    pub async fn tracker_for(&self, asked: Option<&str>, start: Option<Date>) -> Res<(Tracker, Option<i64>)> {
         let main = self.tracker(asked).await?;
         let Some(year) = start.map(|d| d.year() as i64).filter(|_| asked.is_none_or(str::is_empty)) else {
             return Ok((main, None));
@@ -378,7 +399,7 @@ impl App {
             if cinema.is_none() {
                 note("Category", "TMDB lists no US cinema release. If this goes straight to streaming, consider DTS Movie.");
             }
-            range = cinema.or_else(|| day(&d["release_date"])).map(|start| (start, start + Days::new(7)));
+            range = cinema.or_else(|| day(&d["release_date"])).map(|start| (start, plus(start, 7)));
         }
         let (t, missing_year) = self.tracker_for(asked, range.map(|r| r.0)).await?;
         let fields = self.fields(&t.source).await?;
@@ -485,7 +506,7 @@ impl App {
             return Err(Fail::new(409, "This is being added right now. Give it a moment, then check the tracker."));
         }
         let made = async {
-            let icon = self.icon(e, &one("Category"), &one("Studio/Platform")).await?;
+            let icon = self.icon(e, &one("Category")).await?;
             let mut body = json!({"parent": {"type": "data_source_id", "data_source_id": t.source}, "properties": props, "icon": icon});
             if let Some(c) = &e.cover {
                 body["cover"] = json!({"type": "external", "external": {"url": c}});
@@ -511,25 +532,47 @@ impl App {
         }
     }
 
-    async fn icon(&self, e: &NewEntry, category: &str, platform: &str) -> Res<Value> {
-        let emoji = |x: &str| json!({"type": "emoji", "emoji": x});
-        // Every movie in the tracker uses this icon, whatever its studio.
-        if category != "Television" {
-            return Ok(emoji("🎬"));
-        }
-        let network = match self.logo(platform).await? {
-            Logo::None => network_logo(&self.title(e.kind, e.tmdb_id).await?),
-            _ => None,
+    /// The logo an entry will get. A missing one is never worth losing the entry over.
+    pub async fn entry_logo(&self, e: &NewEntry) -> Logo {
+        let one = |f: &str| match e.values.get(f) {
+            Some(Content::One(v)) => v.trim(),
+            _ => "",
         };
-        // A missing logo is not worth losing the entry over.
-        let logo = self.logo_or_draw(platform, network.as_deref()).await.unwrap_or_else(|f| {
+        // The form's category decides, because a person may file a TMDB movie as television or the reverse.
+        let (platform, kind) = (one("Studio/Platform"), if one("Category") == "Television" { Kind::Tv } else { Kind::Movie });
+        let find = async {
+            let slot = logos::slot(kind, platform);
+            let found = self.logo(&slot).await?;
+            if platform.is_empty() || !matches!(found, Logo::None) {
+                return Ok(found);
+            }
+            let mut maker = if kind == e.kind { maker_logo(kind, &self.title(kind, e.tmdb_id).await?, platform) } else { None };
+            if maker.is_none() && kind == Kind::Movie {
+                maker = self.studio_logo(platform).await?;
+            }
+            self.draw_logo(&slot, maker.as_deref(), platform != OTHER).await
+        };
+        find.await.unwrap_or_else(|f: Fail| {
             f.log();
             Logo::None
-        });
-        Ok(match logo {
+        })
+    }
+
+    /// Looks a studio up by name, for films where TMDB credits only a co-producer.
+    async fn studio_logo(&self, platform: &str) -> Res<Option<String>> {
+        let Some((name, _)) = STUDIOS.iter().find(|(_, p)| *p == platform) else { return Ok(None) };
+        let found = self.tmdb("search/company", &[("query", name)]).await?;
+        let mut named: Vec<_> = list(&found["results"]).iter().filter(|c| c["name"].as_str().is_some_and(|n| n.starts_with(name))).collect();
+        // The shortest name is the studio itself, ahead of its regional and television arms.
+        named.sort_by_key(|c| c["name"].as_str().map_or(0, str::len));
+        Ok(named.into_iter().find_map(|c| s(&c["logo_path"])).filter(|p| is_image_path(p)))
+    }
+
+    async fn icon(&self, e: &NewEntry, category: &str) -> Res<Value> {
+        Ok(match self.entry_logo(e).await {
             Logo::Emoji { id, .. } => json!({"type": "custom_emoji", "custom_emoji": {"id": id}}),
             Logo::Png { bytes, .. } => json!({"type": "file_upload", "file_upload": {"id": self.upload_png("logo.png", bytes).await?}}),
-            Logo::None => emoji("📺"),
+            Logo::None => json!({"type": "emoji", "emoji": if category == "Television" { "📺" } else { "🎬" }}),
         })
     }
 
@@ -568,7 +611,7 @@ fn property(f: &Field, value: &Content, new_options: bool) -> Res<Option<Value>>
             if start.is_empty() {
                 return if end.is_some() { Err(Fail::bad(format!("“{}” needs a start date.", f.name))) } else { Ok(None) };
             }
-            let parse = |v: &str| v.parse::<NaiveDate>().map_err(|_| Fail::bad(format!("“{}” has an invalid date.", f.name)));
+            let parse = |v: &str| v.parse::<Date>().map_err(|_| Fail::bad(format!("“{}” has an invalid date.", f.name)));
             let (start, end) = (parse(start)?, end.map(parse).transpose()?);
             if end.is_some_and(|e| e < start) {
                 return Err(Fail::bad(format!("“{}” ends before it starts.", f.name)));
@@ -601,7 +644,7 @@ fn property(f: &Field, value: &Content, new_options: bool) -> Res<Option<Value>>
 mod tests {
     use super::*;
 
-    fn d(v: &str) -> NaiveDate {
+    fn d(v: &str) -> Date {
         v.parse().unwrap()
     }
     fn field(kind: &str, options: &[&str]) -> Field {
@@ -610,7 +653,7 @@ mod tests {
 
     #[test]
     fn weekly_show_ends_on_its_last_episode() {
-        let dates: Vec<_> = (0..15).map(|w| Some(d("2026-01-08") + Days::new(7 * w))).collect();
+        let dates: Vec<_> = (0..15).map(|w| Some(plus(d("2026-01-08"), 7 * w))).collect();
         let s = schedule(&dates).unwrap();
         assert_eq!((s.start, s.end), (d("2026-01-08"), d("2026-04-16")));
         assert_eq!((s.week_day.as_str(), s.initial.as_str()), ("Thu", "1ep"));
@@ -654,6 +697,14 @@ mod tests {
         let v = json!({"networks": [{"name": "Hulu"}], "production_companies": [{"name": "FX Productions"}]});
         assert_eq!(platform(Kind::Tv, &v), "FX");
         assert_eq!(platform(Kind::Tv, &json!({"networks": [{"name": "Hulu"}]})), "Hulu");
+    }
+
+    #[test]
+    fn movies_use_their_own_studio() {
+        let v = json!({"production_companies": [{"name": "Some Partner", "logo_path": "/partner.png"}, {"name": "Marvel Studios", "logo_path": "/marvel.png"}]});
+        assert_eq!(maker_logo(Kind::Movie, &v, "Disney (MCU)").as_deref(), Some("/marvel.png"));
+        assert_eq!(maker_logo(Kind::Movie, &v, "A24"), None, "never another studio's logo under this name");
+        assert_eq!(maker_logo(Kind::Movie, &v, "Other").as_deref(), Some("/partner.png"));
     }
 
     #[test]

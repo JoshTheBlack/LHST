@@ -8,6 +8,8 @@ use crate::{
     error::{Fail, Res},
     logos::{self, Logo},
     pages::{csrf, page},
+    tmdb::Kind,
+    tracker::is_studio,
     vals,
 };
 use axum::{
@@ -21,7 +23,7 @@ use std::sync::Arc;
 type AppState = State<Arc<App>>;
 
 fn date(t: i64) -> String {
-    chrono::DateTime::from_timestamp(t, 0).filter(|_| t > 0).map_or("Never".into(), |d| d.format("%Y-%m-%d %H:%M UTC").to_string())
+    jiff::Timestamp::from_second(t).ok().filter(|_| t > 0).map_or("Never".into(), |d| d.strftime("%Y-%m-%d %H:%M UTC").to_string())
 }
 
 fn row_button(a: &Admin, to: &str, action: &str, id: &str, label: &str) -> Markup {
@@ -196,9 +198,16 @@ pub async fn logos(State(app): AppState, a: Admin) -> Res<Html<String>> {
     };
     let platforms = app.fields(&t.source).await?.into_iter().find(|f| f.name == "Studio/Platform").map(|f| f.options).unwrap_or_default();
     let mut all = vec![];
-    for p in platforms {
-        let l = app.logo(&p).await?;
-        all.push((p, l));
+    for kind in [Kind::Tv, Kind::Movie] {
+        let mut group = vec![];
+        // Paramount and MGM make films and also run streaming services, so they appear in both groups.
+        let both = ["Paramount", "MGM"];
+        for p in platforms.iter().filter(|p| is_studio(p) == (kind == Kind::Movie) || (kind == Kind::Tv && both.contains(&p.as_str()))) {
+            let slot = logos::slot(kind, p);
+            let l = app.logo(&slot).await?;
+            group.push((p, slot, l));
+        }
+        all.push((if kind == Kind::Tv { "Television" } else { "Movies" }, group));
     }
     Ok(page(
         &a.0,
@@ -206,13 +215,15 @@ pub async fn logos(State(app): AppState, a: Admin) -> Res<Html<String>> {
         "/admin/logos",
         html! {
             h1 { "Logos" }
-            p .soft { "These become the icons on TV rows. A logo you upload is kept until you reset it. Platforms without one get a logo from TMDB the first time they're used. Movies always use 🎬." }
+            p .soft { "These become the icons on tracker rows. A logo you upload is kept until you reset it. Anything without one gets a logo from TMDB the first time it's used: the streaming service for shows, and the studio for movies." }
+            @for (heading, group) in &all {
+            h2 .split { (heading) }
             div .logos {
-                @for (p, l) in &all {
+                @for (p, slot, l) in group {
                     @let mine = matches!(l, Logo::Png { custom: true, .. });
                     div .panel {
                         @match l {
-                            Logo::Png { .. } => { img src={ "/logo/" (url::form_urlencoded::byte_serialize(p.as_bytes()).collect::<String>().replace('+', "%20")) } alt="" width="72" height="72"; }
+                            Logo::Png { .. } => { img src={ "/logo/" (url::form_urlencoded::byte_serialize(slot.as_bytes()).collect::<String>().replace('+', "%20")) } alt="" width="72" height="72"; }
                             Logo::Emoji { .. } => { span .ph { "Notion emoji" } }
                             Logo::None => { span .ph { "None yet" } }
                         }
@@ -222,7 +233,7 @@ pub async fn logos(State(app): AppState, a: Admin) -> Res<Html<String>> {
                             summary { "Change" }
                             form method="post" enctype="multipart/form-data" {
                                 (csrf(&a.0))
-                                input type="hidden" name="platform" value=(p);
+                                input type="hidden" name="platform" value=(slot);
                                 input type="file" name="file" accept="image/png,image/jpeg,image/webp" aria-label={ "New logo for " (p) };
                                 button { "Upload" }
                                 @if mine { button .quiet name="reset" value="yes" { "Reset to original" } }
@@ -230,6 +241,7 @@ pub async fn logos(State(app): AppState, a: Admin) -> Res<Html<String>> {
                         }
                     }
                 }
+            }
             }
         },
     ))

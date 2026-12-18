@@ -149,6 +149,7 @@ dd { margin: 0; overflow-wrap: anywhere; white-space: pre-line; }
 .missing dd { color: #7d9b9d; }
 
 .logos { display: grid; grid-template-columns: repeat(auto-fill, minmax(165px, 1fr)); gap: .9rem; }
+.split { margin: 2rem 0 .9rem; }
 .logos .panel { margin: 0; display: grid; justify-items: center; align-content: start; text-align: center; gap: .4rem; padding: 1.1rem .8rem .6rem; }
 .logos details { width: 100%; margin: 0; font-size: .85rem; }
 .logos summary { margin-bottom: .4rem; }
