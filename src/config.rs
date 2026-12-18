@@ -2,6 +2,7 @@
 //! to its name, which is how Docker and Kubernetes hand over secrets without exposing them in
 //! the output of `docker inspect`.
 
+use crate::invite::{self, Provider};
 use url::Url;
 
 pub struct Config {
@@ -14,6 +15,7 @@ pub struct Config {
     pub oidc: Oidc,
     pub notion_token: Option<String>,
     pub tmdb_key: Option<String>,
+    pub invites: Option<invite::Settings>,
 }
 
 pub struct Oidc {
@@ -34,6 +36,36 @@ fn var(name: &str) -> Result<Option<String>, String> {
 
 fn required(name: &str) -> Result<String, String> {
     var(name)?.ok_or_else(|| format!("{name} is not set"))
+}
+
+/// Set only here and never in the app, so that someone who takes over an administrator's session
+/// can't point the key at a server of their own.
+fn invites(https: bool) -> Result<Option<invite::Settings>, String> {
+    let Some(name) = var("INVITE_PROVIDER")? else { return Ok(None) };
+    let provider = Provider::parse(&name).ok_or("INVITE_PROVIDER must be authentik or pocket-id")?;
+    let url = Url::parse(&required("INVITE_URL")?).map_err(|e| format!("INVITE_URL: {e}"))?;
+    if url.host_str().is_none() || !(url.scheme() == "https" || (url.scheme() == "http" && !https)) {
+        return Err("INVITE_URL must start with https://".into());
+    }
+    let plain = |name: &str, v: String| match v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        true => Ok(v),
+        false => Err(format!("{name} may only contain letters, digits, - and _")),
+    };
+    let (mut flow, mut flow_id, mut groups) = (String::new(), String::new(), vec![]);
+    if provider == Provider::Authentik {
+        flow = plain("INVITE_FLOW", required("INVITE_FLOW")?)?;
+        flow_id = plain("INVITE_FLOW_ID", required("INVITE_FLOW_ID")?)?;
+    } else {
+        // Pocket ID silently ignores groups it doesn't know, so an empty list is the one mistake caught here.
+        for g in required("INVITE_GROUP_IDS")?.split(',').map(str::trim).filter(|g| !g.is_empty()) {
+            groups.push(plain("INVITE_GROUP_IDS", g.into())?);
+        }
+    }
+    let days = var("INVITE_DAYS")?.map_or(Ok(3), |d| d.parse().map_err(|_| "INVITE_DAYS is not a number"))?;
+    if !(1..=30).contains(&days) {
+        return Err("INVITE_DAYS must be from 1 to 30".into());
+    }
+    Ok(Some(invite::Settings { provider, url, token: required("INVITE_TOKEN")?, days, flow, flow_id, groups }))
 }
 
 impl Config {
@@ -67,6 +99,7 @@ impl Config {
             admin_emails: var("ADMIN_EMAILS")?.unwrap_or_default().split(',').map(|e| e.trim().to_lowercase()).filter(|e| !e.is_empty()).collect(),
             notion_token: var("NOTION_TOKEN")?,
             tmdb_key: var("TMDB_API_KEY")?,
+            invites: invites(app_url.scheme() == "https")?,
             app_url,
             app_key,
             oidc,

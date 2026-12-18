@@ -6,6 +6,7 @@ use crate::{
     crypto,
     db::{Db, int, text},
     error::{Fail, Res},
+    invite::{Invited, Provider},
     logos::{self, Logo},
     pages::{csrf, page},
     tmdb::Kind,
@@ -47,7 +48,18 @@ pub async fn add_person(db: &Db, email: &str, admin: bool) -> Res<()> {
 }
 
 pub async fn people(State(app): AppState, a: Admin) -> Res<Html<String>> {
-    let rows = app.db().rows("SELECT id, email, name, role, ident, confirmed FROM users ORDER BY email", &[]).await?;
+    people_page(&app, &a, None).await
+}
+
+async fn people_page(app: &App, a: &Admin, said: Option<Markup>) -> Res<Html<String>> {
+    let rows = app
+        .db()
+        .rows(
+            "SELECT u.id, u.email, u.name, u.role, u.ident, u.confirmed, COALESCE(i.expires, 0) AS invited FROM users u LEFT JOIN invites i ON i.user_id = u.id ORDER BY u.email",
+            &[],
+        )
+        .await?;
+    let invites = app.cfg.invites.is_some();
     Ok(page(
         &a.0,
         "People",
@@ -55,24 +67,44 @@ pub async fn people(State(app): AppState, a: Admin) -> Res<Html<String>> {
         html! {
             h1 { "People" }
             p .soft { "Someone can use the app only if they're listed here and your sign-in provider lets them in. Removing them signs them out straight away and turns off their API keys." }
+            @if let Some(m) = said { (m) }
             form .inline.panel method="post" {
                 (csrf(&a.0))
                 label .field { span { "Email address" } input type="email" name="email" required maxlength="180"; }
-                label .field { span { "Role" } select name="role" { option value="editor" { "Editor: adds shows" } option value="admin" { "Administrator: manages the app too" } } }
+                label .field { span { "Role" } select name="role" { option value="editor" { "Editor: adds titles" } option value="admin" { "Administrator: manages the app too" } } }
+                @if invites {
+                    label .field { span { "Invitation" } select name="invite" {
+                        option value="link" { "Give me a link to send" }
+                        option value="email" { "Email it to them" }
+                        option value="none" { "None: they can already sign in" }
+                    } }
+                }
                 button .main name="do" value="add" { "Add person" }
             }
             ul .list.panel {
                 @for r in &rows {
                     @let id = text(r, "id");
+                    @let new = text(r, "ident").starts_with("new:");
+                    @let until = int(r, "invited");
                     li .row {
                         span .what {
                             strong { (text(r, "name")) }
-                            small { (text(r, "email")) " · " @if text(r, "ident").starts_with("new:") { "hasn't signed in yet" } @else { "last confirmed " (date(int(r, "confirmed"))) } }
+                            small {
+                                (text(r, "email")) " · "
+                                @if !new { "last confirmed " (date(int(r, "confirmed"))) }
+                                @else if until > now() { "invited until " (date(until)) }
+                                @else if until > 0 { "invitation expired" }
+                                @else { "hasn't signed in yet" }
+                            }
                         }
                         span .tag { @if text(r, "role") == "admin" { "Administrator" } @else { "Editor" } }
                         @if id != a.0.id {
-                            (row_button(&a, "/admin/people", "role", &id, if text(r, "role") == "admin" { "Make editor" } else { "Make administrator" }))
-                            (row_button(&a, "/admin/people", "remove", &id, "Remove"))
+                            @if new && invites {
+                                (row_button(a, "/admin/people", "invite", &id, if until > 0 { "New invitation" } else { "Invite" }))
+                                @if until > now() { (row_button(a, "/admin/people", "cancel", &id, "Cancel invitation")) }
+                            }
+                            (row_button(a, "/admin/people", "role", &id, if text(r, "role") == "admin" { "Make editor" } else { "Make administrator" }))
+                            (row_button(a, "/admin/people", "remove", &id, "Remove"))
                         } @else { span .soft { "You" } }
                     }
                 }
@@ -81,33 +113,85 @@ pub async fn people(State(app): AppState, a: Admin) -> Res<Html<String>> {
     ))
 }
 
-pub async fn change_people(State(app): AppState, s: Submitted) -> Res<Redirect> {
-    let s = s.admin()?;
-    let (db, id) = (app.db(), s.form.get("id"));
+fn invitation(app: &App, email: &str, i: &Invited) -> Markup {
+    html! {
+        div .notice role="status" {
+            @if let Some(w) = &i.warning { p { strong { (w) } } }
+            @if i.emailed { p { "The invitation is being emailed to " (email) ". If it doesn't arrive, send them this link:" } }
+            @else { p { "Send this link to " (email) ":" } }
+            code .secret { (i.link) }
+            p .soft {
+                "It works once, until " (date(i.expires)) ", and won't be shown again. Whoever opens it gets this person's access, so send it privately. "
+                @if app.cfg.invites.as_ref().is_some_and(|s| s.provider == Provider::PocketId) { "They must sign up with exactly this email address. " }
+                "Afterwards they sign in at " (app.cfg.link("/")) "."
+            }
+        }
+    }
+}
+
+pub async fn change_people(State(app): AppState, s: Submitted) -> Res<Response> {
+    let Submitted { user, form } = s.admin()?;
+    let a = Admin(user);
+    let (db, id) = (app.db(), form.get("id"));
     // Blocking changes to yourself also guarantees that at least one administrator always remains.
-    if id == s.user.id {
+    if id == a.0.id {
         return Err(Fail::bad("You can't change your own access. Ask another administrator."));
     }
     let who = db.row("SELECT email, role FROM users WHERE id = ?", vals![id]).await?;
-    match (s.form.get("do"), who) {
+    let mut said = None;
+    match (form.get("do"), who) {
         ("add", _) => {
-            add_person(&db, s.form.get("email"), s.form.get("role") == "admin").await?;
-            app.record(&s.user.name, &format!("Added {} to the app", s.form.get("email"))).await;
+            let email = form.get("email").trim().to_lowercase();
+            add_person(&db, &email, form.get("role") == "admin").await?;
+            app.record(&a.0.name, &format!("Added {email} to the app")).await;
+            if app.cfg.invites.is_some() && matches!(form.get("invite"), "link" | "email") {
+                let id = db.row("SELECT id FROM users WHERE email = ?", vals![&email]).await?.map(|r| text(&r, "id")).unwrap_or_default();
+                said = Some(match app.invite(&id, form.get("invite") == "email").await {
+                    Ok(i) => {
+                        app.record(&a.0.name, &format!("Invited {email}")).await;
+                        invitation(&app, &email, &i)
+                    }
+                    Err(f) => {
+                        f.log();
+                        html! { p .notice.bad role="alert" { (email) " was added, but not invited. " (f.message) " You can try again with the Invite button." } }
+                    }
+                });
+            }
+        }
+        ("invite", Some(w)) => {
+            let i = app.invite(id, false).await?;
+            app.record(&a.0.name, &format!("Invited {}", text(&w, "email"))).await;
+            said = Some(invitation(&app, &text(&w, "email"), &i));
+        }
+        ("cancel", Some(w)) => {
+            app.cancel_invite(id).await?;
+            app.record(&a.0.name, &format!("Cancelled the invitation for {}", text(&w, "email"))).await;
         }
         ("role", Some(w)) => {
             let role = if text(&w, "role") == "admin" { "editor" } else { "admin" };
             db.run("UPDATE users SET role = ? WHERE id = ?", vals![role, id]).await?;
-            app.record(&s.user.name, &format!("Changed {} to {role}", text(&w, "email"))).await;
+            app.record(&a.0.name, &format!("Changed {} to {role}", text(&w, "email"))).await;
         }
         ("remove", Some(w)) => {
             db.run("DELETE FROM sessions WHERE user_id = ?", vals![id]).await?;
             db.run("DELETE FROM api_keys WHERE user_id = ?", vals![id]).await?;
             db.run("DELETE FROM users WHERE id = ?", vals![id]).await?;
-            app.record(&s.user.name, &format!("Removed {}", text(&w, "email"))).await;
+            app.record(&a.0.name, &format!("Removed {}", text(&w, "email"))).await;
+            // Removing access comes first, so a provider that is down can't prevent it.
+            if let Err(f) = app.cancel_invite(id).await {
+                f.log();
+                said = Some(html! { p .notice.bad role="alert" {
+                    (text(&w, "email")) " was removed and can't use the app, but their invitation couldn't be cancelled. Until it expires, it can still create an account at your sign-in provider. Cancel it there if that matters."
+                } });
+            }
         }
         _ => return Err(Fail::bad("That person is no longer on the list.")),
     }
-    Ok(Redirect::to("/admin/people"))
+    // Only an answer that must be shown once is worth skipping the redirect for.
+    match said {
+        Some(m) => Ok(people_page(&app, &a, Some(m)).await?.into_response()),
+        None => Ok(Redirect::to("/admin/people").into_response()),
+    }
 }
 
 // ---- Trackers ----

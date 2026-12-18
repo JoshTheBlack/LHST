@@ -5,6 +5,7 @@ mod config;
 mod crypto;
 mod db;
 mod error;
+mod invite;
 mod logos;
 mod notion;
 mod pages;
@@ -46,6 +47,7 @@ pub struct App {
     db: RwLock<Db>,
     provider: Mutex<Option<auth::Provider>>,
     recheck: Mutex<()>,
+    inviting: Mutex<()>,
     rows: Mutex<HashMap<String, (Instant, Vec<notion::Row>)>>,
     emoji: Mutex<Option<(Instant, Vec<Emoji>)>>,
     usage: SyncMutex<HashMap<String, (i64, u32)>>,
@@ -196,6 +198,7 @@ async fn run() -> Result<(), String> {
         db: RwLock::new(db),
         provider: Default::default(),
         recheck: Default::default(),
+        inviting: Default::default(),
         rows: Default::default(),
         emoji: Default::default(),
         usage: Default::default(),

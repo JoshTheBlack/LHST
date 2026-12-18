@@ -3,9 +3,12 @@
 Usage: python tests/signin.py <app address> <sql command...>
 The app must use OIDC_ISSUER=http://host.docker.internal:47913, OIDC_CLIENT_ID=app,
 OIDC_CLIENT_SECRET=s3cret and ADMIN_EMAILS=admin@example.com with an empty database.
+To test invitations too, set INVITES=authentik or INVITES=pocket-id here, and give the app the same
+INVITE_PROVIDER with INVITE_URL=http://host.docker.internal:47913, INVITE_TOKEN=inv1te, INVITE_FLOW=join,
+INVITE_FLOW_ID=f10w and INVITE_GROUP_IDS=gr0up.
 The SQL command receives one statement as its last argument; it is used to age sessions.
 """
-import base64, hashlib, json, re, subprocess, sys, threading, time, uuid
+import base64, hashlib, json, os, re, subprocess, sys, threading, time, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -16,6 +19,8 @@ APP, SQL = sys.argv[1], sys.argv[2:]
 ISS = "http://host.docker.internal:47913"
 KEY, ROGUE = (rsa.generate_private_key(65537, 2048) for _ in range(2))
 codes, people, tokens, refreshes = {}, {}, {}, {}
+INVITES = os.environ.get("INVITES")
+invites, mailed, broken = {}, [], set()
 EVENT = {"http://schemas.openid.net/event/backchannel-logout": {}}
 
 
@@ -36,7 +41,27 @@ class Provider(BaseHTTPRequestHandler):
         sub = tokens.get(self.headers.get("Authorization", "")[7:])
         self.reply(200, {"sub": sub}) if sub and people[sub]["active"] else self.reply(401, {})
 
+    def invite(self, body=None):
+        """Stands in for the invitation calls of Authentik and Pocket ID."""
+        ak = INVITES == "authentik"
+        if (self.headers.get("Authorization") != "Bearer inv1te") if ak else (self.headers.get("X-API-Key") != "inv1te"): return self.reply(403, {})
+        root = "/api/v3/stages/invitation/invitations/" if ak else "/api/admin/signup-tokens"
+        if not self.path.startswith(root): return self.reply(404, {})
+        rest = self.path[len(root):].strip("/")
+        if self.command in broken or (rest.endswith("send_email") and "mail" in broken): return self.reply(500, {"detail": "secret detail"})
+        if self.command == "DELETE":
+            return self.reply(204, {}) if invites.pop(rest, None) else self.reply(404, {})
+        if rest.endswith("/send_email"):
+            mailed.append(body["email_addresses"]); return self.reply(204, {})
+        i = uuid.uuid4().hex; invites[i] = body
+        if ak: return self.reply(201, {"pk": i})
+        if "email" in body: mailed.append([body["email"]])
+        self.reply(201, {"id": i, "token": "T" + i})
+
+    def do_DELETE(self): self.invite()
+
     def do_POST(self):
+        if self.path.startswith("/api/"): return self.invite(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
         f = {k: v[0] for k, v in parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode()).items()}
         if self.headers.get("Authorization") != "Basic " + base64.b64encode(b"app:s3cret").decode(): return self.reply(401, {})
         if f["grant_type"] == "refresh_token":
@@ -169,6 +194,46 @@ new = a.get(APP + "/logo/Netflix").content; check("custom logo replaces the orig
 check("logo upload needs a token", a.post(APP + "/admin/logos", data={"platform": "Netflix"}, files={"file": ("x.png", png)}).status_code == 403)
 a.post(APP + "/admin/logos", data={"csrf": t, "platform": "Netflix", "reset": "yes"}, files={"file": ("", b"")})
 check("reset restores the original", a.get(APP + "/logo/Netflix").content == old)
+# Invitations
+def person(email):
+    row = next((x for x in a.get(APP + "/admin/people").text.split("<li") if email + " " in x), "")
+    return row, (re.findall(r'name="id" value="(\w+)"', row) or [""])[0]
+add = lambda email, how: post(a, "/admin/people", csrf=t, do="add", email=email, role="editor", invite=how)
+if not INVITES:
+    r = add("g0@example.com", "link")
+    check("without a provider, adding still works", r.status_code == 303 and "hasn" in person("g0@example.com")[0])
+    check("without a provider, no invite button", 'value="invite"' not in person("g0@example.com")[0])
+    check("without a provider, inviting is refused", post(a, "/admin/people", csrf=t, do="invite", id=person("g0@example.com")[1]).status_code == 400)
+else:
+    ak = INVITES == "authentik"
+    link = lambda i: ISS + (f"/if/flow/join/?itoken={i}" if ak else f"/st/T{i}")
+    r = add("G1@Example.com", "link"); one = next(iter(invites), "")
+    check("adding someone shows their link", r.status_code == 200 and link(one) in r.text and not mailed)
+    check("the key never reaches the page", "inv1te" not in r.text and r.headers["Cache-Control"] == "no-store")
+    b = invites[one]
+    check("invitation is limited", (b["single_use"] and b["flow"] == "f10w" and b["fixed_data"] == {"email": "g1@example.com", "username": "g1@example.com"}) if ak else (b["usageLimit"] == 1 and b["userGroupIds"] == ["gr0up"] and b["ttl"] == "72h"))
+    row, who = person("g1@example.com")
+    check("the link is shown once", "invited until" in row and one not in a.get(APP + "/admin/people").text)
+    kept = subprocess.run([*SQL, "SELECT remote FROM invites"], check=True, capture_output=True).stdout.decode()
+    check("the stored invitation is sealed", len(kept) > 40 and one not in kept)
+    r = post(a, "/admin/people", csrf=t, do="invite", id=who); two = next(iter(invites), "")
+    check("a new invitation replaces the old one", len(invites) == 1 and two != one and link(two) in r.text)
+    check("cancelling works", post(a, "/admin/people", csrf=t, do="cancel", id=who).status_code == 303 and not invites and "invited until" not in person("g1@example.com")[0])
+    r = add("g2@example.com", "email"); check("invitations can be emailed", mailed == [["g2@example.com"]] and "being emailed" in r.text)
+    broken.add("DELETE"); r = post(a, "/admin/people", csrf=t, do="remove", id=person("g2@example.com")[1]); broken.clear()
+    check("a broken provider can't stop a removal", "couldn" in r.text and not person("g2@example.com")[1])
+    broken.add("POST"); r = add("g3@example.com", "link"); broken.clear()
+    check("a failed invitation still adds the person", "not invited" in r.text and "secret detail" not in r.text and person("g3@example.com")[1])
+    if ak:
+        broken.add("mail"); r = add("g4@example.com", "email"); broken.clear()
+        check("a failed email still gives the link", "be emailed" in r.text and "itoken=" in r.text)
+    n = len(invites); r = add("g5@example.com", "none"); check("inviting is optional", r.status_code == 303 and len(invites) == n)
+    post(a, "/admin/people", csrf=t, do="invite", id=who); g, r = login("g1"); check("an invited person gets in", inside(g))
+    check("people who signed in can't be invited", post(a, "/admin/people", csrf=t, do="invite", id=who).status_code == 400)
+    n = len(invites); tg = token(g, "/")
+    check("editors can't invite", post(g, "/admin/people", csrf=tg, do="add", email="x@example.com", role="admin", invite="link").status_code == 403 and len(invites) == n)
+    check("inviting needs a token", post(a, "/admin/people", do="invite", id=person("g3@example.com")[1]).status_code == 403 and len(invites) == n)
+
 cookies = dict(a.cookies); r = post(a, "/logout", csrf=t)
 check("sign-out ends the session", r.headers["Location"].startswith(ISS + "/end") and requests.get(APP + "/", cookies=cookies, allow_redirects=False).status_code == 303)
 

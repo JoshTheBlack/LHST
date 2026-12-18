@@ -51,6 +51,9 @@ section.panel { margin-top: 0; }
 .empty { color: var(--soft); padding: 1.5rem 0; }
 .notice { border: 1px solid var(--line-strong); border-left: 3px solid var(--warm); border-radius: var(--radius); padding: .75rem 1rem; background: var(--panel); max-width: none; }
 .notice.bad { border-left-color: #e58a78; }
+div.notice { margin-bottom: 1.25rem; }
+div.notice > :last-child { margin-bottom: 0; }
+.notice .secret { margin: 0 0 1rem; }
 .secret { display: block; user-select: all; overflow-wrap: anywhere; font: .95rem ui-monospace, Consolas, monospace; }
 
 button, .button {

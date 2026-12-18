@@ -74,6 +74,7 @@ const TABLES: &[Table] = &[
     ("trackers", &[("id", Key), ("name", Key), ("data_source", Key), ("year", Int), ("main", Int)], "PRIMARY KEY (id), UNIQUE (data_source)"),
     ("entries", &[("id", Key), ("data_source", Key), ("item", Key), ("page_id", Key), ("user_id", Key), ("created", Int)], "PRIMARY KEY (id)"),
     ("logos", &[("platform", Key), ("kind", Key), ("png", Text)], "PRIMARY KEY (platform)"),
+    ("invites", &[("user_id", Key), ("remote", Text), ("expires", Int)], "PRIMARY KEY (user_id)"),
     ("activity", &[("id", Key), ("happened", Int), ("who", Key), ("what", Text)], "PRIMARY KEY (id)"),
 ];
 

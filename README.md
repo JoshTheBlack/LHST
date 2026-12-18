@@ -20,6 +20,14 @@ Search TMDB, check the details, and add a show or movie to the Lorehounds' Notio
 3. Start it with `docker compose up -d` behind a reverse proxy that handles HTTPS. It listens on port 8080.
 4. Sign in as one of the `ADMIN_EMAILS`, then connect a tracker under **Trackers**.
 
+## Invitations
+
+Administrators can invite people who have no account with the sign-in provider yet. This is optional and works with Authentik and Pocket ID; see the `INVITE_` settings in `.env.example`. With any other provider, create the account there first.
+
+- Give the app a key that can create invitations and nothing more. It stays on the server.
+- The provider decides what a new account may do, so check that its other applications are closed to guests.
+- In Authentik, the enrollment flow should only create new external users, add them to one group, and refuse addresses that already have an account.
+
 ## API
 
 Create a key under **API keys** and send it as `Authorization: Bearer <key>`. The API is described at `/api/openapi.json`, which is generated from the code.
