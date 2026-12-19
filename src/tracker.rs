@@ -235,7 +235,29 @@ pub fn is_studio(platform: &str) -> bool {
 
 /// TMDB's records for the television options that have no logo of their own in the app. Going by
 /// number matters: TMDB has several companies called TNT, and the first is Russian.
-const NETWORKS: &[(&str, u32)] = &[("BBC", 4), ("Bravo", 74), ("Max", 3186), ("MGM", 6219), ("PBS", 14), ("Peacock", 3353), ("Showtime", 67), ("Syfy", 77), ("TNT", 41)];
+const NETWORKS: &[(&str, u32)] = &[
+    ("ABC", 2),
+    ("Amazon", 1024),
+    ("AMC+", 4661),
+    ("AppleTV", 2552),
+    ("Crunchyroll", 1112),
+    ("Disney+", 2739),
+    ("FX", 88),
+    ("HBO Max", 3186),
+    ("Hulu", 453),
+    ("Netflix", 213),
+    ("Paramount", 4330),
+    ("Starz", 318),
+    ("BBC", 4),
+    ("Bravo", 74),
+    ("Max", 3186),
+    ("MGM", 6219),
+    ("PBS", 14),
+    ("Peacock", 3353),
+    ("Showtime", 67),
+    ("Syfy", 77),
+    ("TNT", 41),
+];
 
 /// Whether a TMDB company or network is the one an option is named after, ignoring endings such as "Pictures".
 fn same_maker(name: &str, option: &str) -> bool {

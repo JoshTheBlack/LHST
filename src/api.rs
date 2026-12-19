@@ -1,22 +1,28 @@
 //! JSON API for scripts and agents. The OpenAPI description is generated from these functions, so
-//! it cannot drift from what the server does. Administration is deliberately left out: a leaked
-//! key must not be able to add people or change secrets.
+//! it cannot drift from what the server does. Everything the pages can do is here too, but people,
+//! keys, settings, storage and activity need a key made with full access, so an everyday key that
+//! leaks can't add people or change secrets.
 
 use crate::{
     App,
-    auth::KeyUser,
+    admin::{Invitation, STILL_INVITED},
+    auth::{FullKey, KeyUser, now},
+    db::{int, text},
     error::Fail,
+    invite::Invited,
+    logos::Logo,
     notion::Row,
     tmdb::{Hit, Kind, Season},
     tracker::{Added, Draft, NewEntry, Tracker},
 };
 use axum::{
     Json,
+    body::Bytes,
     extract::{
         Path, Query, State,
-        rejection::{JsonRejection, QueryRejection},
+        rejection::{BytesRejection, JsonRejection, QueryRejection},
     },
-    http::StatusCode,
+    http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
@@ -49,6 +55,11 @@ impl From<QueryRejection> for ApiFail {
         Self(Fail::new(r.status().as_u16(), r.body_text()))
     }
 }
+impl From<BytesRejection> for ApiFail {
+    fn from(r: BytesRejection) -> Self {
+        Self(Fail::new(r.status().as_u16(), "The upload was too large or incomplete. The limit is 3 MB."))
+    }
+}
 impl IntoResponse for ApiFail {
     fn into_response(self) -> Response {
         self.0.log();
@@ -57,6 +68,8 @@ impl IntoResponse for ApiFail {
 }
 
 type Reply<T> = Result<Json<T>, ApiFail>;
+type Done = Result<StatusCode, ApiFail>;
+type Body<T> = Result<Json<T>, JsonRejection>;
 type AppState = State<Arc<App>>;
 type Q<T> = Result<Query<T>, QueryRejection>;
 
@@ -64,7 +77,7 @@ type Q<T> = Result<Query<T>, QueryRejection>;
 #[openapi(
     info(
         title = "Lorehounds Show Tracker",
-        description = "Search TMDB, get suggested tracker values, and add shows and movies to the Notion tracker. Send an API key as `Authorization: Bearer <key>`."
+        description = "Search TMDB, get suggested tracker values, add shows and movies to the Notion tracker, and manage the app. Send an API key as `Authorization: Bearer <key>`. Endpoints marked “Full access” need a key made with full access, owned by an administrator."
     ),
     security(("key" = [])),
     modifiers(&KeyScheme)
@@ -81,18 +94,33 @@ impl Modify for KeyScheme {
 pub fn router() -> (axum::Router<Arc<App>>, utoipa::openapi::OpenApi) {
     OpenApiRouter::with_openapi(Doc::openapi())
         .routes(routes!(me))
-        .routes(routes!(trackers))
+        .routes(routes!(trackers, connect_tracker))
         .routes(routes!(search))
         .routes(routes!(seasons))
         .routes(routes!(draft))
         .routes(routes!(rows, add))
         .routes(routes!(undo))
+        .routes(routes!(disconnect_tracker))
+        .routes(routes!(main_tracker))
+        .routes(routes!(find_year, set_up_year))
+        .routes(routes!(logos, fetch_logos))
+        .routes(routes!(logo, upload_logo, remove_logo))
+        .routes(routes!(people, add_person))
+        .routes(routes!(change_person, remove_person))
+        .routes(routes!(invite_person, cancel_invitation))
+        .routes(routes!(keys, create_key))
+        .routes(routes!(revoke_key))
+        .routes(routes!(settings))
+        .routes(routes!(change_setting))
+        .routes(routes!(move_storage))
+        .routes(routes!(activity))
         .split_for_parts()
 }
 
 #[derive(Serialize, ToSchema)]
 pub struct Me {
     name: String,
+    /// Whether this key can use the endpoints marked “Full access”.
     admin: bool,
     version: &'static str,
     /// Storage engine in use.
@@ -185,4 +213,441 @@ async fn add(State(app): AppState, KeyUser(u): KeyUser, body: Result<Json<NewEnt
 async fn undo(State(app): AppState, KeyUser(u): KeyUser, Path(page_id): Path<String>) -> Result<StatusCode, ApiFail> {
     app.undo(&u, &page_id).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+fn found(yes: bool) -> Done {
+    if yes { Ok(StatusCode::NO_CONTENT) } else { Err(Fail::new(404, "There is nothing with that ID.").into()) }
+}
+
+/// Times as text, because a bare number doesn't say what it counts. Zero means it never happened.
+fn when(t: i64) -> Option<String> {
+    jiff::Timestamp::from_second(t).ok().filter(|_| t > 0).map(|t| t.to_string())
+}
+
+// ---- Trackers ----
+
+#[derive(Deserialize, ToSchema)]
+pub struct NewTracker {
+    /// The tracker's address in Notion.
+    link: String,
+    year: i64,
+}
+
+/// Connect a tracker that already exists in Notion.
+#[utoipa::path(post, path = "/api/v1/trackers", request_body = NewTracker, responses((status = 200, description = "All connected trackers", body = Vec<Tracker>), (status = 400, body = Problem)))]
+async fn connect_tracker(State(app): AppState, KeyUser(u): KeyUser, body: Body<NewTracker>) -> Reply<Vec<Tracker>> {
+    let Json(b) = body?;
+    app.connect_link(&u, b.link.trim(), b.year).await?;
+    Ok(Json(app.trackers().await?))
+}
+
+/// Disconnect a tracker from this app. Nothing in Notion changes.
+#[utoipa::path(delete, path = "/api/v1/trackers/{id}", params(("id" = String, Path)), responses((status = 204), (status = 404, body = Problem)))]
+async fn disconnect_tracker(State(app): AppState, KeyUser(u): KeyUser, Path(id): Path<String>) -> Done {
+    found(app.disconnect(&u, &id).await?)
+}
+
+/// Make this the tracker that undated titles go to.
+#[utoipa::path(post, path = "/api/v1/trackers/{id}/main", params(("id" = String, Path)), responses((status = 204), (status = 404, body = Problem)))]
+async fn main_tracker(State(app): AppState, _u: KeyUser, Path(id): Path<String>) -> Done {
+    app.make_main(&id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct NewYear {
+    /// The tracker to duplicate in Notion. A person has to do that, because Notion's API can't copy views.
+    copy_from: Tracker,
+    /// Copies found so far. Empty until one is made and connected to the app's Notion connection.
+    copies: Vec<YearCopy>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct YearCopy {
+    source: String,
+    name: String,
+    /// What setting up renames it to.
+    becomes: String,
+    /// Copied rows that setting up moves to Notion's trash. The originals aren't touched.
+    clears: usize,
+    /// Other rows, which are left alone.
+    keeps: usize,
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct ChosenCopy {
+    /// The `source` of one of the copies found.
+    source: String,
+}
+
+/// Find the copy of last year's tracker to use for a new year. Nothing is changed.
+#[utoipa::path(get, path = "/api/v1/years/{year}", params(("year" = i64, Path)), responses((status = 200, body = NewYear), (status = 400, description = "Already set up", body = Problem)))]
+async fn find_year(State(app): AppState, _u: KeyUser, Path(year): Path<i64>) -> Reply<NewYear> {
+    let from = app.previous(year).await?;
+    let copies = app.find_copies(&from).await?;
+    let copies = copies.into_iter().map(|c| YearCopy { becomes: crate::year::renamed(&c.name, &from, year), clears: c.old.len(), keeps: c.kept, source: c.source, name: c.name });
+    Ok(Json(NewYear { copies: copies.collect(), copy_from: from }))
+}
+
+/// Set up a new year from a copy: clear its copied rows, rename it and connect it. This can take a minute.
+#[utoipa::path(
+    post, path = "/api/v1/years/{year}", params(("year" = i64, Path)), request_body = ChosenCopy,
+    responses((status = 200, description = "All connected trackers", body = Vec<Tracker>), (status = 400, body = Problem))
+)]
+async fn set_up_year(State(app): AppState, KeyUser(u): KeyUser, Path(year): Path<i64>, body: Body<ChosenCopy>) -> Reply<Vec<Tracker>> {
+    let Json(b) = body?;
+    crate::year::set_up(&app, &u, year, &b.source).await?;
+    Ok(Json(app.trackers().await?))
+}
+
+// ---- Logos ----
+
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum LogoFrom {
+    /// Uploaded by someone, and kept until it's removed.
+    Custom,
+    /// Made from TMDB's image.
+    Tmdb,
+    /// A custom emoji in the Notion workspace.
+    Emoji,
+    None,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct LogoInfo {
+    /// The name to use in the other logo endpoints. Film studios start with `movie:`.
+    slot: String,
+    platform: String,
+    kind: Kind,
+    from: LogoFrom,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct Fetched {
+    fetched: usize,
+    /// Platforms TMDB had nothing suitable for.
+    not_found: Vec<String>,
+}
+
+/// Every platform and studio on the trackers, and where its logo comes from.
+#[utoipa::path(get, path = "/api/v1/logos", responses((status = 200, body = Vec<LogoInfo>), (status = 401, body = Problem)))]
+async fn logos(State(app): AppState, _u: KeyUser) -> Reply<Vec<LogoInfo>> {
+    let cards = app.logo_cards().await?.into_iter().map(|c| LogoInfo {
+        from: match c.logo {
+            Logo::Png { custom: true, .. } => LogoFrom::Custom,
+            Logo::Png { .. } => LogoFrom::Tmdb,
+            Logo::Emoji { .. } => LogoFrom::Emoji,
+            Logo::None => LogoFrom::None,
+        },
+        slot: c.slot,
+        platform: c.platform,
+        kind: c.kind,
+    });
+    Ok(Json(cards.collect()))
+}
+
+/// Fetch a logo from TMDB for everything that has none.
+#[utoipa::path(post, path = "/api/v1/logos", responses((status = 200, body = Fetched), (status = 401, body = Problem)))]
+async fn fetch_logos(State(app): AppState, KeyUser(u): KeyUser) -> Reply<Fetched> {
+    let (fetched, not_found) = app.fetch_logos(&u).await?;
+    Ok(Json(Fetched { fetched, not_found }))
+}
+
+/// A logo as a PNG image.
+#[utoipa::path(get, path = "/api/v1/logos/{slot}", params(("slot" = String, Path)), responses((status = 200, body = Vec<u8>, content_type = "image/png"), (status = 404, body = Problem)))]
+async fn logo(State(app): AppState, _u: KeyUser, Path(slot): Path<String>) -> Result<Response, ApiFail> {
+    match app.logo(&slot).await? {
+        Logo::Png { bytes, .. } => Ok(([(header::CONTENT_TYPE, "image/png")], bytes).into_response()),
+        _ => Err(Fail::new(404, "There is no image for that one.").into()),
+    }
+}
+
+/// Replace a logo. Send the image itself as the body: PNG, JPEG or WebP, up to 3 MB. It is kept until it's removed.
+#[utoipa::path(
+    put, path = "/api/v1/logos/{slot}", params(("slot" = String, Path)), request_body(content = Vec<u8>, content_type = "application/octet-stream"),
+    responses((status = 204), (status = 400, body = Problem), (status = 413, body = Problem))
+)]
+async fn upload_logo(State(app): AppState, KeyUser(u): KeyUser, Path(slot): Path<String>, body: Result<Bytes, BytesRejection>) -> Done {
+    app.change_logo(&u, &slot, Some(&body?)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Remove a logo. The next use fetches one from TMDB.
+#[utoipa::path(delete, path = "/api/v1/logos/{slot}", params(("slot" = String, Path)), responses((status = 204), (status = 401, body = Problem)))]
+async fn remove_logo(State(app): AppState, KeyUser(u): KeyUser, Path(slot): Path<String>) -> Done {
+    app.change_logo(&u, &slot, None).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---- People ----
+
+#[derive(Serialize, ToSchema)]
+pub struct Person {
+    id: String,
+    email: String,
+    name: String,
+    admin: bool,
+    signed_in_before: bool,
+    /// When the sign-in provider last confirmed them.
+    last_confirmed: Option<String>,
+    /// When their invitation stops working, or stopped.
+    invited_until: Option<String>,
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct NewPerson {
+    email: String,
+    #[serde(default)]
+    admin: bool,
+    /// Left out, nobody is invited.
+    #[serde(default)]
+    invite: Invitation,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct InvitationLink {
+    /// Works once, and can't be shown again. Whoever opens it gets this person's access.
+    link: String,
+    expires: Option<String>,
+    emailed: bool,
+    warning: Option<String>,
+}
+impl From<Invited> for InvitationLink {
+    fn from(i: Invited) -> Self {
+        Self { link: i.link, expires: when(i.expires), emailed: i.emailed, warning: i.warning }
+    }
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct AddedPerson {
+    id: String,
+    invitation: Option<InvitationLink>,
+    /// Why the invitation failed, if it did. The person has still been added.
+    problem: Option<String>,
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct Role {
+    admin: bool,
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct HowToInvite {
+    /// Email the link to them too.
+    email: bool,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct Removed {
+    /// Set if something still needs doing by hand.
+    warning: Option<String>,
+}
+
+/// Everyone who can use the app. Full access.
+#[utoipa::path(get, path = "/api/v1/people", responses((status = 200, body = Vec<Person>), (status = 403, body = Problem)))]
+async fn people(State(app): AppState, _u: FullKey) -> Reply<Vec<Person>> {
+    let rows = app
+        .db()
+        .rows(
+            "SELECT u.id, u.email, u.name, u.role, u.ident, u.confirmed, COALESCE(i.expires, 0) AS invited FROM users u LEFT JOIN invites i ON i.user_id = u.id ORDER BY u.email",
+            &[],
+        )
+        .await?;
+    let person = |r| Person {
+        id: text(r, "id"),
+        email: text(r, "email"),
+        name: text(r, "name"),
+        admin: text(r, "role") == "admin",
+        signed_in_before: !text(r, "ident").starts_with("new:"),
+        last_confirmed: when(int(r, "confirmed")),
+        invited_until: when(int(r, "invited")),
+    };
+    Ok(Json(rows.iter().map(person).collect()))
+}
+
+/// Add someone, and invite them if asked. Full access.
+#[utoipa::path(post, path = "/api/v1/people", request_body = NewPerson, responses((status = 200, body = AddedPerson), (status = 400, body = Problem), (status = 403, body = Problem)))]
+async fn add_person(State(app): AppState, FullKey(u): FullKey, body: Body<NewPerson>) -> Reply<AddedPerson> {
+    let Json(b) = body?;
+    let (id, invited) = app.new_person(&u, &b.email, b.admin, b.invite).await?;
+    let (invitation, problem) = match invited {
+        None => (None, None),
+        Some(Ok(i)) => (Some(i.into()), None),
+        Some(Err(f)) => {
+            f.log();
+            (None, Some(f.message))
+        }
+    };
+    Ok(Json(AddedPerson { id, invitation, problem }))
+}
+
+/// Make someone an administrator or an editor. Full access.
+#[utoipa::path(patch, path = "/api/v1/people/{id}", params(("id" = String, Path)), request_body = Role, responses((status = 204), (status = 400, body = Problem), (status = 403, body = Problem)))]
+async fn change_person(State(app): AppState, FullKey(u): FullKey, Path(id): Path<String>, body: Body<Role>) -> Done {
+    let Json(b) = body?;
+    app.change_role(&u, &id, Some(b.admin)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Remove someone. They are signed out at once and their API keys stop working. Full access.
+#[utoipa::path(delete, path = "/api/v1/people/{id}", params(("id" = String, Path)), responses((status = 200, body = Removed), (status = 400, body = Problem), (status = 403, body = Problem)))]
+async fn remove_person(State(app): AppState, FullKey(u): FullKey, Path(id): Path<String>) -> Reply<Removed> {
+    let (email, cancelled) = app.remove_person(&u, &id).await?;
+    Ok(Json(Removed { warning: (!cancelled).then(|| format!("{email} {STILL_INVITED}")) }))
+}
+
+/// Invite someone who hasn't signed in yet. Any earlier link for them stops working. Full access.
+#[utoipa::path(post, path = "/api/v1/people/{id}/invitation", params(("id" = String, Path)), request_body = HowToInvite, responses((status = 200, body = InvitationLink), (status = 400, body = Problem), (status = 403, body = Problem)))]
+async fn invite_person(State(app): AppState, FullKey(u): FullKey, Path(id): Path<String>, body: Body<HowToInvite>) -> Reply<InvitationLink> {
+    let Json(b) = body?;
+    Ok(Json(app.invite_person(&u, &id, b.email).await?.1.into()))
+}
+
+/// Cancel someone's invitation. Full access.
+#[utoipa::path(delete, path = "/api/v1/people/{id}/invitation", params(("id" = String, Path)), responses((status = 204), (status = 400, body = Problem), (status = 403, body = Problem)))]
+async fn cancel_invitation(State(app): AppState, FullKey(u): FullKey, Path(id): Path<String>) -> Done {
+    app.uninvite_person(&u, &id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---- API keys ----
+
+#[derive(Serialize, ToSchema)]
+pub struct KeyInfo {
+    id: String,
+    name: String,
+    owner: String,
+    full_access: bool,
+    created: Option<String>,
+    expires: Option<String>,
+    expired: bool,
+    last_used: Option<String>,
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct NewKey {
+    /// What the key is for.
+    name: String,
+    /// 30, 90 or 365.
+    days: i64,
+    #[serde(default)]
+    full_access: bool,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct CreatedKey {
+    /// Can't be shown again.
+    key: String,
+}
+
+/// All API keys, without the keys themselves. Full access.
+#[utoipa::path(get, path = "/api/v1/keys", responses((status = 200, body = Vec<KeyInfo>), (status = 403, body = Problem)))]
+async fn keys(State(app): AppState, _u: FullKey) -> Reply<Vec<KeyInfo>> {
+    let rows = app
+        .db()
+        .rows("SELECT k.id, k.name, k.created, k.expires, k.used, k.access, u.name AS owner FROM api_keys k JOIN users u ON u.id = k.user_id ORDER BY k.created DESC", &[])
+        .await?;
+    let key = |r| KeyInfo {
+        id: text(r, "id"),
+        name: text(r, "name"),
+        owner: text(r, "owner"),
+        full_access: text(r, "access") == "full",
+        created: when(int(r, "created")),
+        expires: when(int(r, "expires")),
+        expired: int(r, "expires") < now(),
+        last_used: when(int(r, "used")),
+    };
+    Ok(Json(rows.iter().map(key).collect()))
+}
+
+/// Create a key that works as the owner of this one. Full access.
+#[utoipa::path(post, path = "/api/v1/keys", request_body = NewKey, responses((status = 200, body = CreatedKey), (status = 400, body = Problem), (status = 403, body = Problem)))]
+async fn create_key(State(app): AppState, FullKey(u): FullKey, body: Body<NewKey>) -> Reply<CreatedKey> {
+    let Json(b) = body?;
+    Ok(Json(CreatedKey { key: app.new_key(&u, &b.name, b.days, b.full_access).await? }))
+}
+
+/// Revoke a key. Full access.
+#[utoipa::path(delete, path = "/api/v1/keys/{id}", params(("id" = String, Path)), responses((status = 204), (status = 403, body = Problem), (status = 404, body = Problem)))]
+async fn revoke_key(State(app): AppState, FullKey(u): FullKey, Path(id): Path<String>) -> Done {
+    found(app.revoke_key(&u, &id).await?)
+}
+
+// ---- Settings, storage and activity ----
+
+#[derive(Serialize, ToSchema)]
+pub struct SettingInfo {
+    name: &'static str,
+    saved: bool,
+    /// Set by the server's configuration, so it can't be changed here.
+    pinned: bool,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct Settings {
+    /// Values are never shown.
+    keys: Vec<SettingInfo>,
+    /// Storage engine in use.
+    database: &'static str,
+    database_pinned: bool,
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct Secret {
+    value: String,
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct Move {
+    /// Address of an empty MySQL, MariaDB or PostgreSQL database. Leave out to move back to a local file.
+    url: Option<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct MovedTo {
+    copied: u64,
+    database: &'static str,
+    /// False when DATABASE_URL is set. Change it and restart the app to start using the copy.
+    switched: bool,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct Event {
+    happened: Option<String>,
+    who: String,
+    what: String,
+}
+
+/// Which secrets are set, and where the app keeps its data. Full access.
+#[utoipa::path(get, path = "/api/v1/settings", responses((status = 200, body = Settings), (status = 403, body = Problem)))]
+async fn settings(State(app): AppState, _u: FullKey) -> Reply<Settings> {
+    let mut keys = vec![];
+    for name in ["notion_token", "tmdb_key"] {
+        keys.push(SettingInfo { name, saved: app.setting(name).await?.is_some(), pinned: app.pinned(name).is_some() });
+    }
+    Ok(Json(Settings { keys, database: app.db().engine, database_pinned: app.cfg.database_url.is_some() }))
+}
+
+/// Replace `notion_token` or `tmdb_key`. Full access.
+#[utoipa::path(put, path = "/api/v1/settings/{name}", params(("name" = String, Path)), request_body = Secret, responses((status = 204), (status = 400, body = Problem), (status = 403, body = Problem), (status = 404, body = Problem)))]
+async fn change_setting(State(app): AppState, FullKey(u): FullKey, Path(name): Path<String>, body: Body<Secret>) -> Done {
+    let Json(b) = body?;
+    app.change_setting(&u, &name, b.value.trim()).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Copy everything to another database and start using it. The old one is left as it was. Full access.
+#[utoipa::path(post, path = "/api/v1/storage", request_body = Move, responses((status = 200, body = MovedTo), (status = 400, body = Problem), (status = 403, body = Problem)))]
+async fn move_storage(State(app): AppState, FullKey(u): FullKey, body: Body<Move>) -> Reply<MovedTo> {
+    let Json(b) = body?;
+    let m = app.move_storage(&u, b.url.as_deref().map(str::trim)).await?;
+    Ok(Json(MovedTo { copied: m.copied, database: m.engine, switched: m.switched }))
+}
+
+/// The latest 200 actions, newest first. Full access.
+#[utoipa::path(get, path = "/api/v1/activity", responses((status = 200, body = Vec<Event>), (status = 403, body = Problem)))]
+async fn activity(State(app): AppState, _u: FullKey) -> Reply<Vec<Event>> {
+    let rows = app.db().rows("SELECT happened, who, what FROM activity ORDER BY happened DESC LIMIT 200", &[]).await?;
+    Ok(Json(rows.iter().map(|r| Event { happened: when(int(r, "happened")), who: text(r, "who"), what: text(r, "what") }).collect()))
 }

@@ -159,13 +159,52 @@ check("another person's token refused", post(a, "/admin/people", csrf=token(e, "
 check("SQL text is only text", post(a, "/admin/people", csrf=t, do="remove", id="' OR '1'='1").status_code == 400 and inside(e))
 
 # API keys
-html = post(a, "/admin/keys", csrf=t, do="add", name="test", days="30").text
+html = post(a, "/admin/keys", csrf=t, do="add", name="test", days="30", access="full").text
 key = re.search(r"lhst_[\w-]+", html).group(0); H = {"Authorization": "Bearer " + key}
 check("key works", requests.get(APP + "/api/v1/me", headers=H).json()["admin"] is True)
 check("key is shown once", key not in a.get(APP + "/admin/keys").text)
 check("key can't open pages", requests.get(APP + "/admin/people", headers=H, allow_redirects=False).status_code == 303)
 check("cookie can't use the API", a.get(APP + "/api/v1/me").status_code == 401)
 check("wrong key refused", requests.get(APP + "/api/v1/me", headers={"Authorization": "Bearer lhst_x"}).status_code == 401)
+
+# The API does what the pages do
+def api(m, path, h=H, **k): return requests.request(m, APP + "/api/v1/" + path, headers=h, **k)
+check("a short key name is required", api("POST", "keys", json={"name": " ", "days": 30}).status_code == 400 and api("POST", "keys", json={"name": "x", "days": 9999}).status_code == 400)
+L = {"Authorization": "Bearer " + api("POST", "keys", json={"name": "everyday", "days": 30}).json()["key"]}
+check("keys are standard unless asked", api("GET", "me", L).json()["admin"] is False and [k["full_access"] for k in api("GET", "keys").json() if k["name"] == "everyday"] == [False])
+check("listing never shows keys", "lhst_" not in api("GET", "keys").text)
+png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
+guarded = [("GET", "people", None), ("POST", "people", {"email": "z@example.com", "admin": True}), ("PATCH", "people/x", {"admin": True}), ("DELETE", "people/x", None), ("POST", "people/x/invitation", {"email": False}),
+           ("DELETE", "people/x/invitation", None), ("GET", "keys", None), ("POST", "keys", {"name": "x", "days": 30, "full_access": True}), ("DELETE", "keys/x", None), ("GET", "settings", None),
+           ("PUT", "settings/tmdb_key", {"value": "x"}), ("POST", "storage", {"url": "postgres://x"}), ("GET", "activity", None)]
+for m, p, b in guarded: check(f"standard key refused: {m} {p}", api(m, p, L, json=b).status_code == 403)
+spec = requests.get(APP + "/api/openapi.json").json()["paths"]
+for path, methods in spec.items():
+    for m in methods: check(f"closed without a key: {m} {path}", requests.request(m, APP + re.sub(r"\{\w+\}", "1", path)).status_code == 401)
+before = a.get(APP + "/logo/Hulu").content
+r = api("PUT", "logos/Hulu", L, data=png); check("a standard key can replace a logo", r.status_code == 204 and a.get(APP + "/logo/Hulu").content != before and api("GET", "logos/Hulu", L).content == a.get(APP + "/logo/Hulu").content)
+check("uploads are checked", api("PUT", "logos/Hulu", L, data=b"<svg onload=alert(1)>").status_code == 400 and api("PUT", "logos/Hulu", L, data=b"").status_code == 400 and api("PUT", "logos/Hulu", L, data=b"x" * (4 << 20)).status_code == 413)
+check("the API can remove a logo", api("DELETE", "logos/Hulu", L).status_code == 204 and a.get(APP + "/logo/Hulu").content == before)
+check("unknown trackers are refused", api("DELETE", "trackers/x", L).status_code == 404 and api("POST", "trackers/x/main", L).status_code == 404 and api("POST", "trackers", L, json={"link": "x", "year": 1}).status_code == 400)
+who = api("POST", "people", json={"email": "Via@Example.com"}).json(); row = lambda i: next((p for p in api("GET", "people").json() if p["id"] == i), None)
+check("the API can add people", who["invitation"] is None and row(who["id"])["email"] == "via@example.com" and not row(who["id"])["admin"])
+check("the API can change roles", api("PATCH", "people/" + who["id"], json={"admin": True}).status_code == 204 and row(who["id"])["admin"])
+me = next(p["id"] for p in api("GET", "people").json() if p["email"] == "admin@example.com")
+check("a key can't lock its owner out", api("DELETE", "people/" + me).status_code == 400 and api("PATCH", "people/" + me, json={"admin": False}).status_code == 400)
+check("the API can remove people", api("DELETE", "people/" + who["id"]).json() == {"warning": None} and row(who["id"]) is None)
+check("secrets are never listed", set(api("GET", "settings").json()["keys"][0]) == {"name", "saved", "pinned"} and api("PUT", "settings/app_key", json={"value": "x"}).status_code == 404)
+check("a caller can't choose a file", api("POST", "storage", json={"url": "sqlite:///data/x.db"}).status_code == 400)
+check("API changes are logged", any("via@example.com" in x["what"] for x in api("GET", "activity").json()))
+if INVITES:
+    r = api("POST", "people", json={"email": "link@example.com", "invite": "link"}).json()
+    check("the API can invite", r["invitation"]["link"].startswith(ISS) and not r["invitation"]["emailed"] and row(r["id"])["invited_until"])
+    check("the API can email and cancel an invitation", api("POST", f"people/{r['id']}/invitation", json={"email": True}).json()["emailed"] and api("DELETE", f"people/{r['id']}/invitation").status_code == 204 and not invites)
+    api("DELETE", "people/" + r["id"]); mailed.clear()
+subprocess.run([*SQL, "UPDATE users SET role = 'editor' WHERE email = 'admin@example.com'"], check=True, capture_output=True)
+check("a full key stops being full with its owner", api("GET", "people").status_code == 403)
+subprocess.run([*SQL, "UPDATE users SET role = 'admin' WHERE email = 'admin@example.com'"], check=True, capture_output=True)
+for k in api("GET", "keys").json():
+    if k["name"] == "everyday": check("the API can revoke a key", api("DELETE", "keys/" + k["id"]).status_code == 204 and api("GET", "me", L).status_code == 401)
 
 # The provider ends sessions
 full = {"sub": "ed", "sid": "e1"}
@@ -199,10 +238,10 @@ s, r = login("ed"); check("removed person stays out", r.status_code == 403)
 png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
 old = a.get(APP + "/logo/Netflix").content
 r = a.post(APP + "/admin/logos", data={"csrf": t, "platform": "Netflix"}, files={"file": ("x.png", png)}, allow_redirects=False)
-new = a.get(APP + "/logo/Netflix").content; check("custom logo replaces the original", r.status_code == 303 and new != old and new[:4] == b"\x89PNG")
+new = a.get(APP + "/logo/Netflix").content; check("custom logo is used", r.status_code == 303 and new != old and new[:4] == b"\x89PNG")
 check("logo upload needs a token", a.post(APP + "/admin/logos", data={"platform": "Netflix"}, files={"file": ("x.png", png)}).status_code == 403)
 a.post(APP + "/admin/logos", data={"csrf": t, "platform": "Netflix", "reset": "yes"}, files={"file": ("", b"")})
-check("reset restores the original", a.get(APP + "/logo/Netflix").content == old)
+check("removing a custom logo works", a.get(APP + "/logo/Netflix").content == old)
 # Invitations
 def person(email):
     row = next((x for x in a.get(APP + "/admin/people").text.split("<li") if email + " " in x), "")

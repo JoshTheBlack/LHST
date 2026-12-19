@@ -30,7 +30,13 @@ Administrators can invite people who have no account with the sign-in provider y
 
 ## API
 
-Create a key under **API keys** and send it as `Authorization: Bearer <key>`. The API is described at `/api/openapi.json`, which is generated from the code.
+Create a key under **API keys** and send it as `Authorization: Bearer <key>`. The API is described at `/api/openapi.json`, which is generated from the code, and can do everything the pages can.
+
+- A standard key covers titles, trackers, setting up a new year, and logos.
+- A full key also covers people, invitations, keys, settings, storage and activity. Anyone holding one can add administrators, so keep it short-lived.
+- Either kind works as the person who made it, and stops working if they are removed.
+
+To replace a logo: `curl -X PUT -H "Authorization: Bearer $KEY" --data-binary @logo.png https://<your address>/api/v1/logos/Netflix`
 
 ## Develop
 
@@ -40,4 +46,6 @@ This product uses the TMDB API but is not endorsed or certified by TMDB.
 
 ## License
 
-The code is available under the MIT license. That does not cover the Lorehounds' artwork or the streaming platforms' logos in `assets/`, which belong to their owners.
+The code is available under the MIT license. That does not cover the Lorehounds' artwork in `assets/`, which belongs to them.
+
+Streaming and studio logos aren't part of this project. The app fetches them from TMDB, or you can upload your own.

@@ -14,20 +14,6 @@ use std::io::Cursor;
 
 const SIZE: u32 = 256;
 
-macro_rules! bundled {
-    ($($platform:literal => $file:literal),* $(,)?) => {
-        fn bundled(platform: &str) -> Option<&'static [u8]> {
-            match platform { $($platform => Some(include_bytes!(concat!("../assets/logos/", $file))),)* _ => None }
-        }
-    };
-}
-// The images the tracker already uses, so new rows look the same as existing ones.
-bundled! {
-    "ABC" => "abc.png", "Amazon" => "prime.png", "AMC+" => "amc.png", "AppleTV" => "apple-tv.png", "Crunchyroll" => "crunchyroll.png",
-    "Disney+" => "disney.png", "Disney (MCU)" => "disney.png", "Disney (Star Wars)" => "disney.png", "FX" => "fx.png",
-    "HBO Max" => "hbo-max.png", "Hulu" => "hulu.png", "Netflix" => "netflix.png", "Paramount" => "paramount.png", "Starz" => "starz.png",
-}
-
 /// Movies show the studio and television shows the streaming service, so "Paramount" needs one of each.
 const MOVIE: &str = "movie:";
 
@@ -125,9 +111,6 @@ impl App {
     pub async fn logo(&self, platform: &str) -> Res<Logo> {
         if let Some(bytes) = self.stored_logo(platform, "custom").await? {
             return Ok(Logo::Png { bytes, custom: true });
-        }
-        if let Some(b) = bundled(platform) {
-            return Ok(Logo::Png { bytes: b.to_vec(), custom: false });
         }
         if let Some((id, url)) = self.workspace_emoji(platform).await {
             return Ok(Logo::Emoji { id, url });
@@ -260,9 +243,11 @@ mod tests {
         let dark_back = read(&tile(&png(600, 200, [255; 4])).unwrap()).unwrap();
         assert_eq!(dark_back.get_pixel(128, 40).0, [0, 0, 0, 255]);
         assert_eq!((dark_back.get_pixel(128, 10).0, dark_back.get_pixel(0, 0)[3], dark_back.get_pixel(12, 12)[3]), ([255; 4], 0, 0), "white border, clear corners");
-        let theirs = read(bundled("Netflix").unwrap()).unwrap();
-        let differs = dark_back.enumerate_pixels().filter(|(x, y, p)| p[3].abs_diff(theirs.get_pixel(*x, *y)[3]) > 128).count();
-        assert!(differs < 120, "the outline differs from the tracker's logos in {differs} places");
+        // Where the left edge starts on a few rows of the tracker's own icons, so a change to the corner is noticed.
+        for (y, edge) in [(9, 31), (15, 22), (21, 16), (27, 11), (33, 8), (39, 6), (60, 4)] {
+            let ours = (0..SIZE).find(|x| dark_back.get_pixel(*x, y)[3] > 128).unwrap();
+            assert!(ours.abs_diff(edge) <= 1, "row {y} starts at {ours}, not {edge}");
+        }
     }
 
     #[test]

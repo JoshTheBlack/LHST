@@ -33,14 +33,14 @@ pub struct Next {
     next: String,
 }
 
-struct Copy {
-    source: String,
+pub struct Copy {
+    pub source: String,
     database: String,
-    name: String,
+    pub name: String,
     /// Rows that came across from the old tracker.
-    old: Vec<Row>,
+    pub old: Vec<Row>,
     /// Rows that are in the copy for any other reason. These are never touched.
-    kept: usize,
+    pub kept: usize,
 }
 
 fn time(v: &str) -> Option<Timestamp> {
@@ -56,7 +56,10 @@ fn is_copied(r: &Row, copy_made: Timestamp, originals: &[Row]) -> bool {
 
 impl App {
     /// The tracker that a new year's copy should be made from.
-    async fn previous(&self, year: i64) -> Res<Tracker> {
+    pub async fn previous(&self, year: i64) -> Res<Tracker> {
+        if !(2000..=2100).contains(&year) {
+            return Err(Fail::new(404, "There's nothing at this address."));
+        }
         let all = self.trackers().await?;
         if all.iter().any(|t| t.year == year) {
             return Err(Fail::bad(format!("The {year} tracker is already set up.")));
@@ -65,7 +68,7 @@ impl App {
     }
 
     /// Databases made after the old tracker, with the same fields, that aren't connected yet.
-    async fn find_copies(&self, from: &Tracker) -> Res<Vec<Copy>> {
+    pub async fn find_copies(&self, from: &Tracker) -> Res<Vec<Copy>> {
         let original = self.notion_get(&format!("data_sources/{}", from.source)).await?;
         let made = s(&original["created_time"]).and_then(|t| time(&t)).ok_or_else(|| Fail::new(502, "Notion sent an answer the app could not read."))?;
         let mut names: Vec<String> = self.fields(&from.source).await?.into_iter().map(|f| f.name).collect();
@@ -103,9 +106,6 @@ pub async fn page(State(app): State<Arc<App>>, user: User, Path(year): Path<i64>
 }
 
 async fn show(app: &App, user: &User, year: i64, next: &str, problem: Option<&str>) -> Res<Html<String>> {
-    if !(2000..=2100).contains(&year) {
-        return Err(Fail::new(404, "There's nothing at this address."));
-    }
     let from = app.previous(year).await?;
     let copies = app.find_copies(&from).await?;
     let original = app.notion_get(&format!("data_sources/{}", from.source)).await?;
@@ -149,7 +149,7 @@ async fn show(app: &App, user: &User, year: i64, next: &str, problem: Option<&st
     ))
 }
 
-fn renamed(name: &str, from: &Tracker, year: i64) -> String {
+pub fn renamed(name: &str, from: &Tracker, year: i64) -> String {
     // Notion adds "(1)" to the name of a copy.
     let base = name.trim();
     let base = base.strip_suffix(')').and_then(|b| b.rsplit_once(" (")).filter(|(_, n)| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit())).map_or(base, |(b, _)| b);
@@ -178,7 +178,7 @@ pub async fn change(State(app): State<Arc<App>>, Path(year): Path<i64>, s: Submi
     }
 }
 
-async fn set_up(app: &Arc<App>, user: &User, year: i64, source: &str) -> Res<()> {
+pub async fn set_up(app: &Arc<App>, user: &User, year: i64, source: &str) -> Res<()> {
     let from = app.previous(year).await?;
     // Worked out afresh rather than trusted from the form, so only a genuine copy can ever be cleared.
     let copy = app.find_copies(&from).await?.into_iter().find(|c| c.source == source).ok_or_else(|| Fail::bad("That copy is no longer there. Check again."))?;

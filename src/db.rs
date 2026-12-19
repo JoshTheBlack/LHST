@@ -70,13 +70,21 @@ const TABLES: &[Table] = &[
         "PRIMARY KEY (id), UNIQUE (email), UNIQUE (ident)",
     ),
     ("sessions", &[("id", Key), ("user_id", Key), ("ident", Key), ("sid", Key), ("csrf", Key), ("tokens", Text), ("checked", Int), ("expires", Int)], "PRIMARY KEY (id)"),
-    ("api_keys", &[("id", Key), ("user_id", Key), ("name", Key), ("hash", Key), ("created", Int), ("expires", Int), ("used", Int)], "PRIMARY KEY (id), UNIQUE (hash)"),
+    (
+        "api_keys",
+        &[("id", Key), ("user_id", Key), ("name", Key), ("hash", Key), ("created", Int), ("expires", Int), ("used", Int), ("access", Key)],
+        "PRIMARY KEY (id), UNIQUE (hash)",
+    ),
     ("trackers", &[("id", Key), ("name", Key), ("data_source", Key), ("year", Int), ("main", Int)], "PRIMARY KEY (id), UNIQUE (data_source)"),
     ("entries", &[("id", Key), ("data_source", Key), ("item", Key), ("page_id", Key), ("user_id", Key), ("created", Int)], "PRIMARY KEY (id)"),
     ("logos", &[("platform", Key), ("kind", Key), ("png", Text)], "PRIMARY KEY (platform)"),
     ("invites", &[("user_id", Key), ("remote", Text), ("expires", Int)], "PRIMARY KEY (user_id)"),
     ("activity", &[("id", Key), ("happened", Int), ("who", Key), ("what", Text)], "PRIMARY KEY (id)"),
 ];
+
+/// Columns that databases made by earlier versions don't have yet, with the value for existing rows.
+/// Keys made before access levels existed get the lesser one.
+const ADDED: &[(&str, &str, &str)] = &[("api_keys", "access", "standard")];
 
 fn bind<'q>(mut q: sqlx::query::Query<'q, Any, sqlx::any::AnyArguments>, args: &[Val]) -> sqlx::query::Query<'q, Any, sqlx::any::AnyArguments> {
     for a in args {
@@ -144,6 +152,12 @@ impl Db {
                 .collect();
             let sql = format!("CREATE TABLE IF NOT EXISTS {name} ({}, {keys})", columns.join(", "));
             sqlx::query(AssertSqlSafe(sql)).execute(&self.pool).await?;
+        }
+        for (table, column, value) in ADDED {
+            // Asking for the column is the one check that works the same on every engine.
+            if sqlx::query(AssertSqlSafe(format!("SELECT {column} FROM {table} WHERE 1 = 0"))).fetch_all(&self.pool).await.is_err() {
+                sqlx::query(AssertSqlSafe(format!("ALTER TABLE {table} ADD COLUMN {column} VARCHAR(191) NOT NULL DEFAULT '{value}'"))).execute(&self.pool).await?;
+            }
         }
         Ok(())
     }

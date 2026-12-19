@@ -269,13 +269,15 @@ impl App {
         let row = self
             .db()
             .row(
-                "SELECT k.id AS kid, u.id, u.email, u.name, u.role FROM api_keys k JOIN users u ON u.id = k.user_id WHERE k.hash = ? AND k.expires > ? AND u.confirmed > ?",
+                "SELECT k.id AS kid, k.access, u.id, u.email, u.name, u.role FROM api_keys k JOIN users u ON u.id = k.user_id WHERE k.hash = ? AND k.expires > ? AND u.confirmed > ?",
                 vals![hash(key), now(), now() - KEY_OWNER_LIMIT],
             )
             .await?;
         let Some(row) = row else { return Ok(None) };
         self.db().run("UPDATE api_keys SET used = ? WHERE id = ?", vals![now(), text(&row, "kid")]).await?;
-        Ok(Some(User { id: text(&row, "id"), email: text(&row, "email"), name: text(&row, "name"), admin: text(&row, "role") == "admin", csrf: String::new() }))
+        // Both must hold, so a full key is cut down at once if its owner stops being an administrator.
+        let admin = text(&row, "role") == "admin" && text(&row, "access") == "full";
+        Ok(Some(User { id: text(&row, "id"), email: text(&row, "email"), name: text(&row, "name"), admin, csrf: String::new() }))
     }
 
     /// The `__Host-` prefix makes browsers refuse the cookie unless it is secure and bound to this exact host.
@@ -364,6 +366,17 @@ impl FromRequestParts<Arc<App>> for KeyUser {
         let u = app.key_user(&parts.headers).await?.ok_or_else(|| Fail::new(401, "A valid API key is required."))?;
         app.allow(&u.id)?;
         Ok(KeyUser(u))
+    }
+}
+
+/// A key made with full access, whose owner is an administrator.
+pub struct FullKey(pub User);
+
+impl FromRequestParts<Arc<App>> for FullKey {
+    type Rejection = crate::api::ApiFail;
+    async fn from_request_parts(parts: &mut Parts, app: &Arc<App>) -> Result<Self, Self::Rejection> {
+        let KeyUser(u) = KeyUser::from_request_parts(parts, app).await?;
+        if u.admin { Ok(FullKey(u)) } else { Err(Fail::new(403, "This needs an API key with full access, owned by an administrator.").into()) }
     }
 }
 

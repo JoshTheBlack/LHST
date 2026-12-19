@@ -19,13 +19,230 @@ use axum::{
     http::HeaderMap,
     response::{Html, IntoResponse, Redirect, Response},
 };
+use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use maud::{Html as Markup, html};
+use serde::Deserialize;
 use std::sync::Arc;
+use utoipa::ToSchema;
 
 type AppState = State<Arc<App>>;
 
 fn date(t: i64) -> String {
     jiff::Timestamp::from_second(t).ok().filter(|_| t > 0).map_or("Never".into(), |d| d.strftime("%Y-%m-%d %H:%M UTC").to_string())
+}
+
+// ---- What can be changed ----
+//
+// The pages and the API both go through these, so a rule can't hold in one and be missing in the other.
+
+/// Whether a new person is invited, and how.
+#[derive(Clone, Copy, Default, PartialEq, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Invitation {
+    #[default]
+    None,
+    /// Only return the link.
+    Link,
+    /// Email the link to them as well.
+    Email,
+}
+
+pub struct Moved {
+    pub copied: u64,
+    pub engine: &'static str,
+    /// False when the server's configuration decides which database is used.
+    pub switched: bool,
+}
+
+impl App {
+    /// The email and role of someone else on the list. Blocking changes to yourself also
+    /// guarantees that at least one administrator always remains.
+    async fn other_person(&self, by: &User, id: &str) -> Res<(String, String)> {
+        if id == by.id {
+            return Err(Fail::bad("You can't change your own access. Ask another administrator."));
+        }
+        let r = self.db().row("SELECT email, role FROM users WHERE id = ?", vals![id]).await?;
+        r.map(|r| (text(&r, "email"), text(&r, "role"))).ok_or_else(|| Fail::bad("That person is no longer on the list."))
+    }
+
+    /// Returns the new person's ID, and their invitation if one was asked for. A failed
+    /// invitation is reported separately because the person has still been added.
+    pub async fn new_person(&self, by: &User, email: &str, admin: bool, invite: Invitation) -> Res<(String, Option<Res<Invited>>)> {
+        let (db, email) = (self.db(), email.trim().to_lowercase());
+        add_person(&db, &email, admin).await?;
+        self.record(&by.name, &format!("Added {email} to the app")).await;
+        let id = db.row("SELECT id FROM users WHERE email = ?", vals![&email]).await?.map(|r| text(&r, "id")).unwrap_or_default();
+        let invited = match invite {
+            Invitation::None => None,
+            how => Some(self.invite_person(by, &id, how == Invitation::Email).await.map(|(_, i)| i)),
+        };
+        Ok((id, invited))
+    }
+
+    pub async fn invite_person(&self, by: &User, id: &str, send: bool) -> Res<(String, Invited)> {
+        let (email, _) = self.other_person(by, id).await?;
+        let i = self.invite(id, send).await?;
+        self.record(&by.name, &format!("Invited {email}")).await;
+        Ok((email, i))
+    }
+
+    pub async fn uninvite_person(&self, by: &User, id: &str) -> Res<()> {
+        let (email, _) = self.other_person(by, id).await?;
+        self.cancel_invite(id).await?;
+        self.record(&by.name, &format!("Cancelled the invitation for {email}")).await;
+        Ok(())
+    }
+
+    /// Switches between the two roles when `admin` is not given.
+    pub async fn change_role(&self, by: &User, id: &str, admin: Option<bool>) -> Res<()> {
+        let (email, now) = self.other_person(by, id).await?;
+        let role = if admin.unwrap_or(now != "admin") { "admin" } else { "editor" };
+        self.db().run("UPDATE users SET role = ? WHERE id = ?", vals![role, id]).await?;
+        self.record(&by.name, &format!("Changed {email} to {role}")).await;
+        Ok(())
+    }
+
+    /// Returns the person's email, and whether any invitation they had is now cancelled.
+    pub async fn remove_person(&self, by: &User, id: &str) -> Res<(String, bool)> {
+        let (email, _) = self.other_person(by, id).await?;
+        let db = self.db();
+        db.run("DELETE FROM sessions WHERE user_id = ?", vals![id]).await?;
+        db.run("DELETE FROM api_keys WHERE user_id = ?", vals![id]).await?;
+        db.run("DELETE FROM users WHERE id = ?", vals![id]).await?;
+        self.record(&by.name, &format!("Removed {email}")).await;
+        // Removing access comes first, so a provider that is down can't prevent it.
+        let cancelled = self.cancel_invite(id).await;
+        if let Err(f) = &cancelled {
+            f.log();
+        }
+        Ok((email, cancelled.is_ok()))
+    }
+
+    pub async fn connect_link(&self, by: &User, link: &str, year: i64) -> Res<()> {
+        if !(2000..=2100).contains(&year) {
+            return Err(Fail::bad("Please enter the tracker's year."));
+        }
+        let (name, source) = self.find_database(link).await?;
+        connect(self, by, &name, &source, year).await
+    }
+
+    pub async fn make_main(&self, id: &str) -> Res<()> {
+        // Checked first, because an unknown ID would otherwise leave no main tracker at all.
+        if !self.trackers().await?.iter().any(|t| t.id == id) {
+            return Err(Fail::new(404, "That tracker is no longer connected."));
+        }
+        self.db().run("UPDATE trackers SET main = 0", &[]).await?;
+        self.db().run("UPDATE trackers SET main = 1 WHERE id = ?", vals![id]).await?;
+        Ok(())
+    }
+
+    /// False if there was no such tracker.
+    pub async fn disconnect(&self, by: &User, id: &str) -> Res<bool> {
+        let gone = self.db().run("DELETE FROM trackers WHERE id = ?", vals![id]).await? > 0;
+        if gone {
+            self.record(&by.name, "Disconnected a tracker").await;
+        }
+        Ok(gone)
+    }
+
+    /// Keeps an uploaded logo, or forgets the stored one when no image is given, so the next use fetches it again.
+    pub async fn change_logo(&self, by: &User, slot: &str, image: Option<&[u8]>) -> Res<()> {
+        if slot.is_empty() || slot.len() > 100 {
+            return Err(Fail::bad("That isn't a name a logo can have."));
+        }
+        match image {
+            None => {
+                self.db().run("DELETE FROM logos WHERE platform = ?", vals![slot]).await?;
+                self.record(&by.name, &format!("Removed the custom {slot} logo")).await;
+            }
+            Some([]) => return Err(Fail::bad("Choose an image first.")),
+            Some(file) => {
+                self.save_logo(slot, "custom", &logos::custom(file)?).await?;
+                self.record(&by.name, &format!("Changed the {slot} logo")).await;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn fetch_logos(&self, by: &User) -> Res<(usize, Vec<String>)> {
+        let (got, failed) = self.fetch_missing_logos().await?;
+        if got > 0 {
+            self.record(&by.name, &format!("Fetched {got} logos from TMDB")).await;
+        }
+        Ok((got, failed))
+    }
+
+    /// Returns the key itself, which is not kept and can't be shown again.
+    pub async fn new_key(&self, by: &User, name: &str, days: i64, full: bool) -> Res<String> {
+        let name: String = name.trim().chars().take(80).collect();
+        if name.is_empty() {
+            return Err(Fail::bad("Say what the key is for."));
+        }
+        if ![30, 90, 365].contains(&days) {
+            return Err(Fail::bad("A key can last 30, 90 or 365 days."));
+        }
+        let (key, access) = (format!("lhst_{}", crypto::token()), if full { "full" } else { "standard" });
+        self.db()
+            .run(
+                "INSERT INTO api_keys (id, user_id, name, hash, created, expires, used, access) VALUES (?, ?, ?, ?, ?, ?, 0, ?)",
+                vals![crypto::id(), &by.id, &name, crypto::hash(&key), now(), now() + days * 86400, access],
+            )
+            .await?;
+        self.record(&by.name, &format!("Created the API key “{name}” with {access} access")).await;
+        Ok(key)
+    }
+
+    /// False if there was no such key.
+    pub async fn revoke_key(&self, by: &User, id: &str) -> Res<bool> {
+        let gone = self.db().run("DELETE FROM api_keys WHERE id = ?", vals![id]).await? > 0;
+        if gone {
+            self.record(&by.name, "Revoked an API key").await;
+        }
+        Ok(gone)
+    }
+
+    pub async fn change_setting(&self, by: &User, name: &str, value: &str) -> Res<()> {
+        let (name, label) = match name {
+            "notion_token" => ("notion_token", "Notion"),
+            "tmdb_key" => ("tmdb_key", "TMDB"),
+            _ => return Err(Fail::new(404, "There is no such setting.")),
+        };
+        if self.pinned(name).is_some() || value.is_empty() || value.len() > 500 || !value.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(Fail::bad("That key can't be saved."));
+        }
+        self.save_setting(name, value).await?;
+        self.record(&by.name, &format!("Changed the {label} key")).await;
+        Ok(())
+    }
+
+    /// Copies everything to another database and starts using it. Without an address, that is a new local file.
+    pub async fn move_storage(&self, by: &User, url: Option<&str>) -> Res<Moved> {
+        let pinned = self.cfg.database_url.is_some();
+        let local;
+        let url = match url {
+            // A path chosen by a caller could point at any file the app can reach.
+            Some(u) if u.starts_with("sqlite") => return Err(Fail::bad("Enter a MySQL, MariaDB or PostgreSQL address.")),
+            Some(u) => u,
+            None if pinned => return Err(Fail::bad("The database is set by the server's configuration.")),
+            None => {
+                local = format!("sqlite://{}/app-{}.db?mode=rwc", self.cfg.data_dir, now());
+                &local
+            }
+        };
+        let target = Db::connect(url).await?;
+        let (copied, engine) = (self.db().copy_to(&target).await?, target.engine);
+        if !pinned {
+            // Saved before switching, so a restart never goes back to the old database by surprise.
+            let path = pointer(&self.cfg.data_dir);
+            let sealed = self.vault.seal("database", url);
+            std::fs::write(format!("{path}.new"), sealed).and_then(|_| std::fs::rename(format!("{path}.new"), &path)).map_err(|e| {
+                Fail::new(500, "Everything was copied, but the new address couldn't be saved, so nothing has switched. Check that the data folder is writable.").detail(e)
+            })?;
+            self.use_db(target);
+        }
+        self.record(&by.name, &format!("Copied {copied} records to {engine}")).await;
+        Ok(Moved { copied, engine, switched: !pinned })
+    }
 }
 
 fn row_button(user: &User, to: &str, action: &str, id: &str, label: &str) -> Markup {
@@ -133,61 +350,38 @@ fn invitation(app: &App, email: &str, i: &Invited) -> Markup {
 
 pub async fn change_people(State(app): AppState, s: Submitted) -> Res<Response> {
     let Submitted { user, form } = s.admin()?;
-    let a = Admin(user);
-    let (db, id) = (app.db(), form.get("id"));
-    // Blocking changes to yourself also guarantees that at least one administrator always remains.
-    if id == a.0.id {
-        return Err(Fail::bad("You can't change your own access. Ask another administrator."));
-    }
-    let who = db.row("SELECT email, role FROM users WHERE id = ?", vals![id]).await?;
+    let (a, id) = (Admin(user), form.get("id"));
     let mut said = None;
-    match (form.get("do"), who) {
-        ("add", _) => {
+    match form.get("do") {
+        "add" => {
             let email = form.get("email").trim().to_lowercase();
-            add_person(&db, &email, form.get("role") == "admin").await?;
-            app.record(&a.0.name, &format!("Added {email} to the app")).await;
-            if app.cfg.invites.is_some() && matches!(form.get("invite"), "link" | "email") {
-                let id = db.row("SELECT id FROM users WHERE email = ?", vals![&email]).await?.map(|r| text(&r, "id")).unwrap_or_default();
-                said = Some(match app.invite(&id, form.get("invite") == "email").await {
-                    Ok(i) => {
-                        app.record(&a.0.name, &format!("Invited {email}")).await;
-                        invitation(&app, &email, &i)
-                    }
-                    Err(f) => {
-                        f.log();
-                        html! { p .notice.bad role="alert" { (email) " was added, but not invited. " (f.message) " You can try again with the buttons next to their name." } }
-                    }
-                });
+            let how = match form.get("invite") {
+                _ if app.cfg.invites.is_none() => Invitation::None,
+                "link" => Invitation::Link,
+                "email" => Invitation::Email,
+                _ => Invitation::None,
+            };
+            said = app.new_person(&a.0, &email, form.get("role") == "admin", how).await?.1.map(|r| match r {
+                Ok(i) => invitation(&app, &email, &i),
+                Err(f) => {
+                    f.log();
+                    html! { p .notice.bad role="alert" { (email) " was added, but not invited. " (f.message) " You can try again with the buttons next to their name." } }
+                }
+            });
+        }
+        how @ ("invite" | "email") => {
+            let (email, i) = app.invite_person(&a.0, id, how == "email").await?;
+            said = Some(invitation(&app, &email, &i));
+        }
+        "cancel" => app.uninvite_person(&a.0, id).await?,
+        "role" => app.change_role(&a.0, id, None).await?,
+        "remove" => {
+            let (email, cancelled) = app.remove_person(&a.0, id).await?;
+            if !cancelled {
+                said = Some(html! { p .notice.bad role="alert" { (email) " " (STILL_INVITED) } });
             }
         }
-        (how @ ("invite" | "email"), Some(w)) => {
-            let i = app.invite(id, how == "email").await?;
-            app.record(&a.0.name, &format!("Invited {}", text(&w, "email"))).await;
-            said = Some(invitation(&app, &text(&w, "email"), &i));
-        }
-        ("cancel", Some(w)) => {
-            app.cancel_invite(id).await?;
-            app.record(&a.0.name, &format!("Cancelled the invitation for {}", text(&w, "email"))).await;
-        }
-        ("role", Some(w)) => {
-            let role = if text(&w, "role") == "admin" { "editor" } else { "admin" };
-            db.run("UPDATE users SET role = ? WHERE id = ?", vals![role, id]).await?;
-            app.record(&a.0.name, &format!("Changed {} to {role}", text(&w, "email"))).await;
-        }
-        ("remove", Some(w)) => {
-            db.run("DELETE FROM sessions WHERE user_id = ?", vals![id]).await?;
-            db.run("DELETE FROM api_keys WHERE user_id = ?", vals![id]).await?;
-            db.run("DELETE FROM users WHERE id = ?", vals![id]).await?;
-            app.record(&a.0.name, &format!("Removed {}", text(&w, "email"))).await;
-            // Removing access comes first, so a provider that is down can't prevent it.
-            if let Err(f) = app.cancel_invite(id).await {
-                f.log();
-                said = Some(html! { p .notice.bad role="alert" {
-                    (text(&w, "email")) " was removed and can't use the app, but their invitation couldn't be cancelled. Until it expires, it can still create an account at your sign-in provider. Cancel it there if that matters."
-                } });
-            }
-        }
-        _ => return Err(Fail::bad("That person is no longer on the list.")),
+        _ => return Err(Fail::bad("The form was not understood.")),
     }
     // Only an answer that must be shown once is worth skipping the redirect for.
     match said {
@@ -195,6 +389,8 @@ pub async fn change_people(State(app): AppState, s: Submitted) -> Res<Response> 
         None => Ok(Redirect::to("/admin/people").into_response()),
     }
 }
+
+pub const STILL_INVITED: &str = "was removed and can't use the app, but their invitation couldn't be cancelled. Until it expires, it can still create an account at your sign-in provider. Cancel it there if that matters.";
 
 // ---- Trackers ----
 
@@ -255,20 +451,12 @@ pub async fn connect(app: &App, user: &User, name: &str, source: &str, year: i64
 }
 
 pub async fn change_trackers(State(app): AppState, s: Submitted) -> Res<Redirect> {
-    let (db, id) = (app.db(), s.form.get("id"));
+    let id = s.form.get("id");
     match s.form.get("do") {
-        "add" => {
-            let year: i64 = s.form.get("year").parse().ok().filter(|y| (2000..=2100).contains(y)).ok_or_else(|| Fail::bad("Please enter the tracker's year."))?;
-            let (name, source) = app.find_database(s.form.get("link")).await?;
-            connect(&app, &s.user, &name, &source, year).await?;
-        }
-        "main" => {
-            db.run("UPDATE trackers SET main = 0", &[]).await?;
-            db.run("UPDATE trackers SET main = 1 WHERE id = ?", vals![id]).await?;
-        }
+        "add" => app.connect_link(&s.user, s.form.get("link"), s.form.get("year").parse().unwrap_or(0)).await?,
+        "main" => app.make_main(id).await?,
         "remove" => {
-            db.run("DELETE FROM trackers WHERE id = ?", vals![id]).await?;
-            app.record(&s.user.name, "Disconnected a tracker").await;
+            app.disconnect(&s.user, id).await?;
         }
         _ => return Err(Fail::bad("The form was not understood.")),
     }
@@ -282,10 +470,7 @@ pub async fn logos(State(app): AppState, user: User) -> Res<Html<String>> {
 }
 
 pub async fn fetch_logos(State(app): AppState, s: Submitted) -> Res<Html<String>> {
-    let (got, failed) = app.fetch_missing_logos().await?;
-    if got > 0 {
-        app.record(&s.user.name, &format!("Fetched {got} logos from TMDB")).await;
-    }
+    let (got, failed) = app.fetch_logos(&s.user).await?;
     let mut said = format!("Fetched {got} {}.", if got == 1 { "logo" } else { "logos" });
     if !failed.is_empty() {
         said += &format!(" Nothing suitable was found for {}. You can upload those yourself.", failed.join(", "));
@@ -304,7 +489,7 @@ async fn logos_page(app: &App, user: &User, said: Option<&str>) -> Res<Html<Stri
         "/admin/logos",
         html! {
             h1 { "Logos" }
-            p .soft { "These become the icons on tracker rows. A logo you upload is kept until you reset it. Anything without one gets a logo from TMDB the first time it's used: the streaming service for shows, and the studio for movies." }
+            p .soft { "These become the icons on tracker rows. A logo you upload is kept until you remove it. Anything without one gets a logo from TMDB the first time it's used: the streaming service for shows, and the studio for movies." }
             p .soft { "The list is every Studio/Platform option in your Notion trackers. Add an option there and it appears here." }
             @if let Some(t) = said { p .notice role="status" { (t) } }
             @if cards.iter().any(logos::Card::missing) {
@@ -317,7 +502,8 @@ async fn logos_page(app: &App, user: &User, said: Option<&str>) -> Res<Html<Stri
                     @let mine = matches!(l, Logo::Png { custom: true, .. });
                     div .panel {
                         @match l {
-                            Logo::Png { .. } => { img src={ "/logo/" (url::form_urlencoded::byte_serialize(slot.as_bytes()).collect::<String>().replace('+', "%20")) } alt="" width="72" height="72"; }
+                            // The address changes with the picture, so a new logo shows at once instead of when the browser's copy expires.
+                            Logo::Png { bytes, .. } => { img src={ "/logo/" (url::form_urlencoded::byte_serialize(slot.as_bytes()).collect::<String>().replace('+', "%20")) "?v=" (crypto::hash(&B64.encode(bytes)).get(..10).unwrap_or_default()) } alt="" width="72" height="72"; }
                             Logo::Emoji { .. } => { span .ph { "Notion emoji" } }
                             Logo::None => { span .ph { @if p == OTHER { "Varies" } @else { "None yet" } } }
                         }
@@ -330,7 +516,7 @@ async fn logos_page(app: &App, user: &User, said: Option<&str>) -> Res<Html<Stri
                                 input type="hidden" name="platform" value=(slot);
                                 input type="file" name="file" accept="image/png,image/jpeg,image/webp" aria-label={ "New logo for " (p) };
                                 button { "Upload" }
-                                @if mine { button .quiet name="reset" value="yes" { "Reset to original" } }
+                                @if mine { button .quiet name="reset" value="yes" { "Remove custom logo" } }
                             }
                         }
                     }
@@ -354,18 +540,7 @@ pub async fn change_logo(State(app): AppState, user: User, headers: HeaderMap, m
         }
     }
     check_csrf(&app, &headers, &user, &token)?;
-    if platform.is_empty() || platform.len() > 100 {
-        return Err(Fail::bad("The form was not understood."));
-    }
-    if reset {
-        app.db().run("DELETE FROM logos WHERE platform = ?", vals![&platform]).await?;
-        app.record(&user.name, &format!("Reset the {platform} logo")).await;
-    } else if file.is_empty() {
-        return Err(Fail::bad("Choose an image first."));
-    } else {
-        app.save_logo(&platform, "custom", &logos::custom(&file)?).await?;
-        app.record(&user.name, &format!("Changed the {platform} logo")).await;
-    }
+    app.change_logo(&user, &platform, (!reset).then_some(&file)).await?;
     Ok(Redirect::to("/admin/logos"))
 }
 
@@ -376,15 +551,17 @@ pub async fn keys(State(app): AppState, a: Admin) -> Res<Html<String>> {
 }
 
 async fn keys_page(app: &App, a: &Admin, fresh: Option<&str>) -> Res<Html<String>> {
-    let rows =
-        app.db().rows("SELECT k.id, k.name, k.created, k.expires, k.used, u.name AS owner FROM api_keys k JOIN users u ON u.id = k.user_id ORDER BY k.created DESC", &[]).await?;
+    let rows = app
+        .db()
+        .rows("SELECT k.id, k.name, k.created, k.expires, k.used, k.access, u.name AS owner FROM api_keys k JOIN users u ON u.id = k.user_id ORDER BY k.created DESC", &[])
+        .await?;
     Ok(page(
         &a.0,
         "API keys",
         "/admin/keys",
         html! {
             h1 { "API keys" }
-            p .soft { "For scripts and assistants. A key can search, and add or undo rows, as you. It can't manage people, keys or settings. The API describes itself at " a href="/api/openapi.json" { "/api/openapi.json" } "." }
+            p .soft { "For scripts and assistants. A key works as you, and can do anything you can do here if you give it full access. The API describes itself at " a href="/api/openapi.json" { "/api/openapi.json" } "." }
             @if let Some(k) = fresh {
                 div .notice role="status" { p { "Copy this key now. It won't be shown again." } code .secret { (k) } }
             }
@@ -392,14 +569,19 @@ async fn keys_page(app: &App, a: &Admin, fresh: Option<&str>) -> Res<Html<String
                 (csrf(&a.0))
                 label .field { span { "What is it for?" } input name="name" required maxlength="80"; }
                 label .field.short { span { "Works for" } select name="days" { option value="30" { "30 days" } option value="90" { "90 days" } option value="365" { "1 year" } } }
+                label .field { span { "Access" } select name="access" {
+                    option value="standard" { "Standard: titles, trackers and logos" }
+                    option value="full" { "Full: also people, keys and settings" }
+                } }
                 button .main name="do" value="add" { "Create key" }
             }
-            p .soft { "A key also stops working if its owner goes " (KEY_OWNER_LIMIT / 86400) " days without signing in." }
+            p .soft { "A key also stops working if its owner goes " (KEY_OWNER_LIMIT / 86400) " days without signing in. Anyone holding a full key can add administrators, so keep those short-lived and revoke them when you're done." }
             @if !rows.is_empty() {
                 ul .list.panel {
                     @for r in &rows {
                         li .row {
                             span .what { strong { (text(r, "name")) } small { (text(r, "owner")) " · last used " (date(int(r, "used"))) } }
+                            @if text(r, "access") == "full" { span .tag { "Full access" } }
                             span .tag { @if int(r, "expires") < now() { "Expired" } @else { "Until " (date(int(r, "expires")).get(..10).unwrap_or_default()) } }
                             (row_button(&a.0, "/admin/keys", "revoke", &text(r, "id"), "Revoke"))
                         }
@@ -413,23 +595,10 @@ async fn keys_page(app: &App, a: &Admin, fresh: Option<&str>) -> Res<Html<String
 pub async fn change_keys(State(app): AppState, s: Submitted) -> Res<Response> {
     let s = s.admin()?;
     if s.form.get("do") == "revoke" {
-        app.db().run("DELETE FROM api_keys WHERE id = ?", vals![s.form.get("id")]).await?;
-        app.record(&s.user.name, "Revoked an API key").await;
+        app.revoke_key(&s.user, s.form.get("id")).await?;
         return Ok(Redirect::to("/admin/keys").into_response());
     }
-    let name: String = s.form.get("name").chars().take(80).collect();
-    let days: i64 = s.form.get("days").parse().ok().filter(|d| [30, 90, 365].contains(d)).unwrap_or(30);
-    if name.is_empty() {
-        return Err(Fail::bad("Say what the key is for."));
-    }
-    let key = format!("lhst_{}", crypto::token());
-    app.db()
-        .run(
-            "INSERT INTO api_keys (id, user_id, name, hash, created, expires, used) VALUES (?, ?, ?, ?, ?, ?, 0)",
-            vals![crypto::id(), &s.user.id, &name, crypto::hash(&key), now(), now() + days * 86400],
-        )
-        .await?;
-    app.record(&s.user.name, &format!("Created the API key “{name}”")).await;
+    let key = app.new_key(&s.user, s.form.get("name"), s.form.get("days").parse().unwrap_or(0), s.form.get("access") == "full").await?;
     Ok(keys_page(&app, &Admin(s.user), Some(&key)).await?.into_response())
 }
 
@@ -494,46 +663,16 @@ pub async fn settings(State(app): AppState, a: Admin) -> Res<Html<String>> {
 
 pub async fn change_settings(State(app): AppState, s: Submitted) -> Res<Response> {
     let s = s.admin()?;
-    match s.form.get("do") {
+    let url = match s.form.get("do") {
         name @ ("notion_token" | "tmdb_key") => {
-            let value = s.form.get("value");
-            let name = if name == "tmdb_key" { "tmdb_key" } else { "notion_token" };
-            if app.pinned(name).is_some() || value.is_empty() || !value.bytes().all(|b| b.is_ascii_graphic()) {
-                return Err(Fail::bad("That key can't be saved."));
-            }
-            app.save_setting(name, value).await?;
-            app.record(&s.user.name, &format!("Changed the {} key", if name == "tmdb_key" { "TMDB" } else { "Notion" })).await;
+            app.change_setting(&s.user, name, s.form.get("value")).await?;
+            return Ok(Redirect::to("/admin/settings").into_response());
         }
-        "move" => {
-            let url = s.form.get("url");
-            if url.starts_with("sqlite") {
-                return Err(Fail::bad("Enter a MySQL, MariaDB or PostgreSQL address."));
-            }
-            return move_to(&app, &s, url).await;
-        }
-        "local" if app.cfg.database_url.is_none() => {
-            let url = format!("sqlite://{}/app-{}.db?mode=rwc", app.cfg.data_dir, now());
-            return move_to(&app, &s, &url).await;
-        }
+        "move" => Some(s.form.get("url")),
+        "local" => None,
         _ => return Err(Fail::bad("The form was not understood.")),
-    }
-    Ok(Redirect::to("/admin/settings").into_response())
-}
-
-async fn move_to(app: &App, s: &Submitted, url: &str) -> Res<Response> {
-    let target = Db::connect(url).await?;
-    let copied = app.db().copy_to(&target).await?;
-    let pinned = app.cfg.database_url.is_some();
-    if !pinned {
-        // Saved before switching, so a restart never goes back to the old database by surprise.
-        let path = pointer(&app.cfg.data_dir);
-        let sealed = app.vault.seal("database", url);
-        std::fs::write(format!("{path}.new"), sealed).and_then(|_| std::fs::rename(format!("{path}.new"), &path)).map_err(|e| {
-            Fail::new(500, "Everything was copied, but the new address couldn't be saved, so nothing has switched. Check that the data folder is writable.").detail(e)
-        })?;
-        app.use_db(target.clone());
-    }
-    app.record(&s.user.name, &format!("Copied {copied} records to {}", target.engine)).await;
+    };
+    let Moved { copied, engine, switched } = app.move_storage(&s.user, url).await?;
     Ok(page(
         &s.user,
         "Storage",
@@ -541,8 +680,8 @@ async fn move_to(app: &App, s: &Submitted, url: &str) -> Res<Response> {
         html! {
             h1 { "Everything was copied" }
             div .panel {
-                p { (copied) " records are now in " (target.engine) "." }
-                @if pinned { p { "To start using it, set DATABASE_URL to the new address and restart the app. Changes made before then stay in the old database." } }
+                p { (copied) " records are now in " (engine) "." }
+                @if !switched { p { "To start using it, set DATABASE_URL to the new address and restart the app. Changes made before then stay in the old database." } }
                 @else { p { "The app is using it now." } }
                 a .button href="/admin/settings" { "Back to settings" }
             }
