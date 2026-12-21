@@ -9,12 +9,13 @@ use crate::{
     auth::{FullKey, KeyUser, now},
     board::{Group, View},
     db::{int, text},
+    edit::{Change, Suggestions},
     error::Fail,
     invite::Invited,
     logos::Logo,
     notion::{Entry, Row},
     tmdb::{Hit, Kind, Season},
-    tracker::{Added, Draft, NewEntry, Tracker},
+    tracker::{Added, Draft, NewEntry, Tracker, Values},
 };
 use axum::{
     Json,
@@ -100,7 +101,8 @@ pub fn router() -> (axum::Router<Arc<App>>, utoipa::openapi::OpenApi) {
         .routes(routes!(seasons))
         .routes(routes!(draft))
         .routes(routes!(rows, add))
-        .routes(routes!(entry, remove))
+        .routes(routes!(entry, edit, remove))
+        .routes(routes!(suggestions))
         .routes(routes!(views))
         .routes(routes!(view))
         .routes(routes!(disconnect_tracker))
@@ -263,7 +265,47 @@ async fn view(State(app): AppState, _u: KeyUser, Path((id, view)): Path<(String,
 async fn entry(State(app): AppState, _u: KeyUser, Path(page_id): Path<String>) -> Reply<TitlePage> {
     let (entry, _) = app.title_page(&page_id).await?;
     let videos = app.page_videos(&entry.row.page_id).await?;
-    Ok(Json(TitlePage { entry, videos }))
+    Ok(Json(TitlePage { entry, videos: videos.into_iter().map(|(_, url)| url).collect() }))
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct Edits {
+    /// Only the fields to change, keyed by name, in the same form as when adding. An empty text clears one.
+    #[serde(default)]
+    values: Values,
+    /// Fields allowed to gain a dropdown option the tracker does not have yet.
+    #[serde(default)]
+    new_options: Vec<String>,
+    /// An https image address, or an empty text to have no artwork. Leave out to keep what's there.
+    #[serde(default)]
+    cover: Option<String>,
+    /// The videos the page should have, replacing any others. Leave out to keep what's there.
+    #[serde(default)]
+    videos: Option<Vec<String>>,
+}
+
+/// Change a title's fields, artwork or videos. Whatever is left out stays as it is.
+#[utoipa::path(
+    patch, path = "/api/v1/entries/{page_id}", params(("page_id" = String, Path)), request_body = Edits,
+    responses((status = 204), (status = 400, body = Problem), (status = 404, body = Problem))
+)]
+async fn edit(State(app): AppState, KeyUser(u): KeyUser, Path(page_id): Path<String>, body: Body<Edits>) -> Done {
+    let Json(b) = body?;
+    let (e, t) = app.title_page(&page_id).await?;
+    let fields = app.fields(&t.source).await?;
+    let mut c = Change { values: b.values, new_options: b.new_options, cover: b.cover, ..Default::default() };
+    if let Some(wanted) = b.videos {
+        app.exact_videos(&e, wanted, &mut c).await?;
+    }
+    app.change_title(&u, &e, &t, &fields, c).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Artwork and videos TMDB has for a title that is already on a tracker.
+#[utoipa::path(get, path = "/api/v1/entries/{page_id}/suggestions", params(("page_id" = String, Path)), responses((status = 200, body = Suggestions), (status = 404, body = Problem)))]
+async fn suggestions(State(app): AppState, _u: KeyUser, Path(page_id): Path<String>) -> Reply<Suggestions> {
+    let (e, _) = app.title_page(&page_id).await?;
+    Ok(Json(app.suggestions(&e).await?))
 }
 
 // ---- Trackers ----

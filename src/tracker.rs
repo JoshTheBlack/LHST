@@ -121,22 +121,27 @@ impl NewEntry {
         }
     }
 
-    /// Calculated fields that no longer agree with the start date, usually because only the date was edited.
     pub fn mismatches(&self, t: &Tracker) -> Vec<String> {
-        let Some(start) = self.start() else { return vec![] };
-        let (quarter, year) = quarter_year(start, t.year);
-        let day = DAYS[start.weekday().to_monday_zero_offset() as usize];
-        [("Quarter", quarter.as_str()), ("Year", year.as_str()), ("Week Day", day)]
-            .into_iter()
-            .filter_map(|(f, want)| match self.values.get(f) {
-                // Binge and TBD are choices about the schedule, not weekdays that could be wrong.
-                Some(Content::One(v)) if v != want && !v.is_empty() && !(f == "Week Day" && !DAYS.contains(&v.as_str())) => {
-                    Some(format!("{f} says {v}, but the start date suggests {want}."))
-                }
-                _ => None,
-            })
-            .collect()
+        mismatches(&self.values, t)
     }
+}
+
+/// Calculated fields that no longer agree with the start date, usually because only the date was edited.
+pub fn mismatches(values: &Values, t: &Tracker) -> Vec<String> {
+    let Some(Content::Range { start, .. }) = values.get("Air Dates") else { return vec![] };
+    let Ok(start) = start.parse::<Date>() else { return vec![] };
+    let (quarter, year) = quarter_year(start, t.year);
+    let day = DAYS[start.weekday().to_monday_zero_offset() as usize];
+    [("Quarter", quarter.as_str()), ("Year", year.as_str()), ("Week Day", day)]
+        .into_iter()
+        .filter_map(|(f, want)| match values.get(f) {
+            // Binge and TBD are choices about the schedule, not weekdays that could be wrong.
+            Some(Content::One(v)) if v != want && !v.is_empty() && !(f == "Week Day" && !DAYS.contains(&v.as_str())) => {
+                Some(format!("{f} says {v}, but the start date suggests {want}."))
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 #[derive(Serialize, ToSchema)]
@@ -335,7 +340,7 @@ fn named_season(name: &str) -> Option<u32> {
 /// Trailers and teasers to choose from. Within each group the oldest comes first: compared with
 /// what the Lorehounds picked for 2026, the first trailer beat later ones, which are often
 /// "final" trailers and TV spots.
-fn videos(season: Option<u32>, of_season: &Value, of_title: &Value) -> Vec<Video> {
+pub fn videos(season: Option<u32>, of_season: &Value, of_title: &Value) -> Vec<Video> {
     let mut found: Vec<(_, Video)> = vec![];
     for (v, own) in list(&of_season["results"]).iter().map(|v| (v, true)).chain(list(&of_title["results"]).iter().map(|v| (v, false))) {
         let Some(key) = v["key"].as_str().filter(|k| is_video_key(k)) else { continue };
@@ -384,7 +389,7 @@ pub fn youtube_key(link: &str) -> Option<String> {
 }
 
 /// The Notion block that plays a video on the page. Notion only has a player for some sites.
-fn video_block(link: &str) -> Value {
+pub fn video_block(link: &str) -> Value {
     let host = url::Url::parse(link).ok().and_then(|u| u.host_str().map(|h| h.trim_start_matches("www.").to_string()));
     if youtube_key(link).is_some() || host.as_deref() == Some("vimeo.com") {
         json!({"type": "video", "video": {"type": "external", "external": {"url": link}}})
@@ -751,7 +756,12 @@ impl App {
     }
 
     async fn icon(&self, e: &NewEntry, category: &str) -> Res<Value> {
-        Ok(match self.entry_logo(e).await {
+        self.icon_from(self.entry_logo(e).await, category).await
+    }
+
+    /// The icon in Notion's format. Pictures are uploaded to Notion first.
+    pub async fn icon_from(&self, logo: Logo, category: &str) -> Res<Value> {
+        Ok(match logo {
             Logo::Emoji { id, .. } => json!({"type": "custom_emoji", "custom_emoji": {"id": id}}),
             Logo::Png { bytes, .. } => json!({"type": "file_upload", "file_upload": {"id": self.upload_png("logo.png", bytes).await?}}),
             Logo::None => json!({"type": "emoji", "emoji": if category == "Television" { "📺" } else { "🎬" }}),
@@ -803,7 +813,19 @@ pub fn web_link(v: &str, https_only: bool) -> Res<()> {
     if ok && v.len() <= 2000 { Ok(()) } else { Err(Fail::bad(format!("“{}” is not a valid web address.", v.chars().take(80).collect::<String>()))) }
 }
 
-fn property(f: &Field, value: &Content, new_options: bool) -> Res<Option<Value>> {
+/// What empties a field in Notion.
+pub fn cleared(f: &Field) -> Res<Value> {
+    let kind = f.kind.as_str();
+    Ok(match kind {
+        "title" => return Err(Fail::bad("Please enter a title.")),
+        "rich_text" | "multi_select" => json!({kind: []}),
+        "checkbox" => json!({"checkbox": false}),
+        _ => json!({kind: null}),
+    })
+}
+
+/// A value checked against its field and converted to Notion's format, or nothing when it's empty.
+pub fn property(f: &Field, value: &Content, new_options: bool) -> Res<Option<Value>> {
     let wrong = || Fail::bad(format!("“{}” has a value of the wrong kind.", f.name));
     let option = |v: &str| {
         let allowed = f.options.iter().any(|o| o == v) || (new_options && v.chars().count() <= 100 && !v.contains(','));

@@ -42,6 +42,8 @@ pub struct User {
     pub email: String,
     pub name: String,
     pub admin: bool,
+    /// May change things. False for any role this app doesn't know, so a new kind of account starts out unable to.
+    pub editor: bool,
     /// Empty for API keys, which browsers never send on their own and so need no CSRF token.
     pub csrf: String,
 }
@@ -259,7 +261,8 @@ impl App {
                 }
             }
         }
-        Ok(Some(User { id: text(&row, "id"), email: text(&row, "email"), name: text(&row, "name"), admin: text(&row, "role") == "admin", csrf: text(&row, "csrf") }))
+        let role = text(&row, "role");
+        Ok(Some(User { id: text(&row, "id"), email: text(&row, "email"), name: text(&row, "name"), admin: role == "admin", editor: can_edit(&role), csrf: text(&row, "csrf") }))
     }
 
     async fn key_user(&self, headers: &HeaderMap) -> Res<Option<User>> {
@@ -277,7 +280,7 @@ impl App {
         self.db().run("UPDATE api_keys SET used = ? WHERE id = ?", vals![now(), text(&row, "kid")]).await?;
         // Both must hold, so a full key is cut down at once if its owner stops being an administrator.
         let admin = text(&row, "role") == "admin" && text(&row, "access") == "full";
-        Ok(Some(User { id: text(&row, "id"), email: text(&row, "email"), name: text(&row, "name"), admin, csrf: String::new() }))
+        Ok(Some(User { id: text(&row, "id"), email: text(&row, "email"), name: text(&row, "name"), admin, editor: can_edit(&text(&row, "role")), csrf: String::new() }))
     }
 
     /// The `__Host-` prefix makes browsers refuse the cookie unless it is secure and bound to this exact host.
@@ -309,6 +312,10 @@ impl App {
             .await?;
         Ok(self.set_cookie(self.session_cookie(), &cookie, SESSION_LIFE))
     }
+}
+
+fn can_edit(role: &str) -> bool {
+    matches!(role, "admin" | "editor")
 }
 
 fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -365,6 +372,9 @@ impl FromRequestParts<Arc<App>> for KeyUser {
     async fn from_request_parts(parts: &mut Parts, app: &Arc<App>) -> Result<Self, Self::Rejection> {
         let u = app.key_user(&parts.headers).await?.ok_or_else(|| Fail::new(401, "A valid API key is required."))?;
         app.allow(&u.id)?;
+        if parts.method != "GET" && !u.editor {
+            return Err(only_editors().into());
+        }
         Ok(KeyUser(u))
     }
 }
@@ -399,12 +409,17 @@ pub fn check_csrf(app: &App, headers: &HeaderMap, user: &User, sent: &str) -> Re
     Ok(())
 }
 
-pub struct Submitted {
+pub fn only_editors() -> Fail {
+    Fail::new(403, "Only editors and administrators can change things.")
+}
+
+/// A form from this site's own page, whoever sent it.
+pub struct Posted {
     pub user: User,
     pub form: Fields,
 }
 
-impl FromRequest<Arc<App>> for Submitted {
+impl FromRequest<Arc<App>> for Posted {
     type Rejection = Response;
     async fn from_request(req: Request, app: &Arc<App>) -> Result<Self, Response> {
         let (mut parts, body) = req.into_parts();
@@ -413,7 +428,21 @@ impl FromRequest<Arc<App>> for Submitted {
         let Form(list): Form<Vec<(String, String)>> = Form::from_request(Request::from_parts(parts, body), app).await.map_err(IntoResponse::into_response)?;
         let form = Fields(list);
         check_csrf(app, &headers, &user, form.get("csrf")).map_err(IntoResponse::into_response)?;
-        Ok(Submitted { user, form })
+        Ok(Posted { user, form })
+    }
+}
+
+/// A form that changes something, so it must come from someone allowed to.
+pub struct Submitted {
+    pub user: User,
+    pub form: Fields,
+}
+
+impl FromRequest<Arc<App>> for Submitted {
+    type Rejection = Response;
+    async fn from_request(req: Request, app: &Arc<App>) -> Result<Self, Response> {
+        let Posted { user, form } = Posted::from_request(req, app).await?;
+        if user.editor { Ok(Submitted { user, form }) } else { Err(only_editors().into_response()) }
     }
 }
 
@@ -555,7 +584,7 @@ pub async fn callback(State(app): State<Arc<App>>, Query(q): Query<Callback>, he
     Ok(r)
 }
 
-pub async fn logout(State(app): State<Arc<App>>, headers: HeaderMap, _s: Submitted) -> Res<Response> {
+pub async fn logout(State(app): State<Arc<App>>, headers: HeaderMap, _s: Posted) -> Res<Response> {
     let mut to = "/login".to_string();
     if let Some(c) = cookie(&headers, app.session_cookie()) {
         let id = hash(&c);

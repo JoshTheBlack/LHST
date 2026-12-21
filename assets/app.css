@@ -276,6 +276,20 @@ hr { border: 0; border-top: 1px solid var(--line); margin: 1.5rem 0; }
 @keyframes ring { from { stroke-dashoffset: 63; } }
 @keyframes arrive { from { transform: translateY(-.6rem); opacity: 0; } }
 
+/* Moving between pages fades instead of flashing, so saving feels like it happens in place. */
+@media (prefers-reduced-motion: no-preference) { @view-transition { navigation: auto; } }
+#logline { scroll-margin-top: 1.5rem; }
+.part { margin: 0; scroll-margin-top: 1.25rem; }
+.frame { position: relative; }
+.edit {
+  position: absolute; top: .7rem; right: .7rem; display: grid; place-content: center; width: 38px; height: 38px; border-radius: 99px;
+  background: rgb(1 37 43 / .88); border: 1px solid var(--line-strong); color: var(--ink); opacity: 0; transform: scale(.85); transition: opacity .16s, transform .16s, background .12s;
+}
+.edit svg { fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linejoin: round; stroke-linecap: round; }
+.frame:hover .edit, .edit:focus-visible, .always .edit { opacity: 1; transform: none; }
+.edit:hover { background: var(--silver); color: #07363c; }
+@media (hover: none) { .edit { opacity: 1; transform: none; } }
+
 @media (max-width: 680px) {
   .preview { grid-template-columns: minmax(0, 1fr); }
   .brand img { height: 42px; }

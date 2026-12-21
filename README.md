@@ -5,7 +5,7 @@ Search TMDB, check the details, and add a show or movie to the Lorehounds' Notio
 - Sign-in through any OpenID Connect provider, limited to people on the app's own list.
 - Every tracker field can be edited, with a preview before anything is sent.
 - Browse every view of the tracker without leaving the app. Views are read from Notion, so changes made there show up here.
-- Remove a title, which moves it to Notion's trash.
+- Edit a title's fields, artwork and trailers in place, or move it to Notion's trash.
 - Stores only people, keys, custom logos and activity. Shows live in Notion.
 - SQLite by default; MySQL, MariaDB and PostgreSQL are supported, with a copy-and-switch option in Settings.
 - Each title goes to the tracker for the year it starts, with guided setup when a new year's tracker is needed.

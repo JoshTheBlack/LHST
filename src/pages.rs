@@ -413,18 +413,17 @@ fn allow_image(mut r: Response, cover: Option<&str>) -> Response {
     r
 }
 
-fn thumbnail(link: &str) -> Markup {
+pub fn thumbnail(link: &str) -> Markup {
     html! {
         @if let Some(k) = youtube_key(link) { img src={ "https://i.ytimg.com/vi/" (k) "/mqdefault.jpg" } alt="" width="320" height="180" loading="lazy" referrerpolicy="no-referrer"; }
         @else { span .blank { "Video" } }
     }
 }
 
-/// Choosing which videos the row gets. The first one ticked also fills the Trailer field.
-fn video_picker(d: &Draft, chosen: &[String]) -> Markup {
-    let outside = chosen.iter().find(|c| !d.videos.iter().any(|v| v.url == **c)).map(String::as_str).unwrap_or_default();
+/// Videos to tick, the likeliest first.
+pub fn video_list(videos: &[Video], title: Kind, chosen: &[String]) -> Markup {
     // Ticked videos are always in view, even when they come from further down the list.
-    let (first, rest): (Vec<_>, Vec<_>) = d.videos.iter().enumerate().partition(|(i, v)| *i < FIRST_VIDEOS || chosen.contains(&v.url));
+    let (first, rest): (Vec<_>, Vec<_>) = videos.iter().enumerate().partition(|(i, v)| *i < FIRST_VIDEOS || chosen.contains(&v.url));
     let item = |v: &Video| {
         html! {
             li {
@@ -434,7 +433,7 @@ fn video_picker(d: &Draft, chosen: &[String]) -> Markup {
                     span .what {
                         strong { (v.name) }
                         small {
-                            @match (v.season, d.kind) {
+                            @match (v.season, title) {
                                 (Some(n), _) => { "Season " (n) " · " }
                                 (None, Kind::Tv) => { "Whole show · " }
                                 _ => {}
@@ -448,14 +447,22 @@ fn video_picker(d: &Draft, chosen: &[String]) -> Markup {
         }
     };
     html! {
+        @if !first.is_empty() { ul .list.videos { @for (_, v) in &first { (item(v)) } } }
+        @if !rest.is_empty() {
+            details { summary { "More videos (" (rest.len()) ")" } ul .list.videos { @for (_, v) in &rest { (item(v)) } } }
+        }
+    }
+}
+
+/// Choosing which videos a new row gets. The first one ticked also fills the Trailer field.
+fn video_picker(d: &Draft, chosen: &[String]) -> Markup {
+    let outside = chosen.iter().find(|c| !d.videos.iter().any(|v| v.url == **c)).map(String::as_str).unwrap_or_default();
+    html! {
         section .panel {
             h2 { "Trailers" small { (d.videos.len()) " to choose from" } }
             p .soft { "Ticked videos play on the title's Notion page, in this order. The first also goes in the Trailer field. Choose up to " (MAX_VIDEOS) "." }
             @if let Some(n) = d.notes.get("Trailer").filter(|_| chosen.len() == 1 && d.videos.first().is_some_and(|v| v.url == chosen[0])) { p .notice { (n) } }
-            @if !first.is_empty() { ul .list.videos { @for (_, v) in &first { (item(v)) } } }
-            @if !rest.is_empty() {
-                details { summary { "More videos (" (rest.len()) ")" } ul .list.videos { @for (_, v) in &rest { (item(v)) } } }
-            }
+            (video_list(&d.videos, d.kind, chosen))
             label .field { span { "Or link to another video" }
                 input type="url" name="video" value=(outside) placeholder="https://" pattern="https://.*" maxlength="500";
                 em .hint { "This is added to the ones ticked above." }
@@ -464,13 +471,13 @@ fn video_picker(d: &Draft, chosen: &[String]) -> Markup {
     }
 }
 
-fn editor(user: &User, trackers: &[Tracker], d: &Draft, edited: Option<&NewEntry>, problem: Option<&str>) -> Response {
-    let values = edited.map_or(&d.values, |e| &e.values);
-    let cover = edited.map_or(d.cover.as_deref(), |e| e.cover.as_deref());
+/// Choosing artwork. `keep` shows the present picture as a choice when it isn't one of TMDB's.
+pub fn art_picker(backdrops: &[String], cover: Option<&str>, keep: Option<&str>) -> Markup {
     let chosen = cover.and_then(|c| c.strip_prefix("https://image.tmdb.org/t/p/original")).unwrap_or_default();
-    let outside = cover.filter(|_| !d.backdrops.iter().any(|b| b == chosen)).unwrap_or_default();
+    let elsewhere = cover.filter(|_| !backdrops.iter().any(|b| b == chosen));
+    let keep = keep.filter(|_| elsewhere.is_some());
     // The chosen image is always in view, even when it comes from further down TMDB's list.
-    let (mut first, mut rest): (Vec<&String>, Vec<&String>) = (d.backdrops.iter().take(FIRST_IMAGES).collect(), d.backdrops.iter().skip(FIRST_IMAGES).collect());
+    let (mut first, mut rest): (Vec<&String>, Vec<&String>) = (backdrops.iter().take(FIRST_IMAGES).collect(), backdrops.iter().skip(FIRST_IMAGES).collect());
     if let Some(i) = rest.iter().position(|b| *b == chosen) {
         first.insert(0, rest.remove(i));
     }
@@ -482,6 +489,30 @@ fn editor(user: &User, trackers: &[Tracker], d: &Draft, edited: Option<&NewEntry
             }
         }
     };
+    html! {
+        div .arts {
+            @if let Some(k) = keep {
+                label .art { input type="radio" name="cover" value="keep" checked aria-label="Keep the present artwork"; img src=(k) alt="" width="300" height="169" referrerpolicy="no-referrer"; }
+            }
+            @for (i, b) in first.iter().enumerate() { (picture(b, i)) }
+            label .art.none { input type="radio" name="cover" value="" checked[elsewhere.is_some() == keep.is_none() || cover.is_none()]; span { "No artwork, or use the link below" } }
+        }
+        @if !rest.is_empty() {
+            details {
+                summary { "More artwork (" (rest.len()) ")" }
+                div .arts { @for (i, b) in rest.iter().enumerate() { (picture(b, i + first.len())) } }
+            }
+        }
+        label .field { span { "Or link to another image" }
+            input type="url" name="cover_url" value=(elsewhere.filter(|_| keep.is_none()).unwrap_or_default()) placeholder="https://" pattern="https://.*";
+            em .hint { "This replaces the choice above." }
+        }
+    }
+}
+
+fn editor(user: &User, trackers: &[Tracker], d: &Draft, edited: Option<&NewEntry>, problem: Option<&str>) -> Response {
+    let values = edited.map_or(&d.values, |e| &e.values);
+    let cover = edited.map_or(d.cover.as_deref(), |e| e.cover.as_deref());
     let here = format!("/add/{}/{}{}", d.kind.path(), d.tmdb_id, d.season.map_or(String::new(), |n| format!("/{n}")));
     let asked = edited.and_then(|e| e.tracker.as_deref()).unwrap_or_default();
     let has_trailer = d.fields.iter().any(|f| f.name == "Trailer");
@@ -511,20 +542,7 @@ fn editor(user: &User, trackers: &[Tracker], d: &Draft, edited: Option<&NewEntry
             button .hidden tabindex="-1" aria-hidden="true" { "Preview" }
             section .panel {
                 h2 { "Artwork" small { (d.backdrops.len()) " on TMDB" } }
-                div .arts {
-                    @for (i, b) in first.iter().enumerate() { (picture(b, i)) }
-                    label .art.none { input type="radio" name="cover" value="" checked[chosen.is_empty()]; span { "No artwork, or use the link below" } }
-                }
-                @if !rest.is_empty() {
-                    details {
-                        summary { "More artwork (" (rest.len()) ")" }
-                        div .arts { @for (i, b) in rest.iter().enumerate() { (picture(b, i + first.len())) } }
-                    }
-                }
-                label .field { span { "Or link to another image" }
-                    input type="url" name="cover_url" value=(outside) placeholder="https://" pattern="https://.*";
-                    em .hint { "This replaces the choice above." }
-                }
+                (art_picker(&d.backdrops, cover, None))
             }
             section .panel {
                 h2 { "Details" }
@@ -544,7 +562,7 @@ fn editor(user: &User, trackers: &[Tracker], d: &Draft, edited: Option<&NewEntry
             section .panel {
                 h2 { "Description and links" }
                 @for f in d.fields.iter().filter(|f| !small(f) && f.name != "Trailer") {
-                    (input(f, values, &d.notes))
+                    div id=[(f.name == "Logline").then_some("logline")] { (input(f, values, &d.notes)) }
                     @if f.name == "Logline" {
                         @let now = match values.get("Logline") { Some(Content::One(v)) => v.trim(), _ => "" };
                         p .picks { span { (now.chars().count()) " characters" } }
@@ -554,7 +572,7 @@ fn editor(user: &User, trackers: &[Tracker], d: &Draft, edited: Option<&NewEntry
                                     li .row {
                                         span .what { strong { (t.label) } small { (t.text.chars().count()) " characters" } p { (t.text) } }
                                         @if t.text == now { span .tag { "In use" } }
-                                        @else { button formaction="/review" name="use" value=(t.from) { "Use this" } }
+                                        @else { button formaction="/review#logline" name="use" value=(t.from) { "Use this" } }
                                     }
                                 }
                             }
@@ -565,10 +583,10 @@ fn editor(user: &User, trackers: &[Tracker], d: &Draft, edited: Option<&NewEntry
             div .actions { button .main { "Preview" } a .button href="/" { "Cancel" } }
         }
     };
-    allow_image(page(user, &d.heading, "", body).into_response(), Some(outside))
+    allow_image(page(user, &d.heading, "", body).into_response(), cover)
 }
 
-fn input(f: &Field, values: &Values, notes: &BTreeMap<String, String>) -> Markup {
+pub fn input(f: &Field, values: &Values, notes: &BTreeMap<String, String>) -> Markup {
     let name = format!("f:{}", f.name);
     let one = match values.get(&f.name) {
         Some(Content::One(v)) => v.as_str(),
@@ -618,8 +636,9 @@ fn input(f: &Field, values: &Values, notes: &BTreeMap<String, String>) -> Markup
     }
 }
 
-/// Rebuilds the entry from the form. Values are only sorted here; checking happens before saving.
-fn entry(f: &Fields) -> Res<NewEntry> {
+/// Field values from a form, and the names of fields given an option Notion doesn't have yet.
+/// Values are only sorted here; checking happens before saving.
+pub fn values(f: &Fields) -> Res<(Values, Vec<String>)> {
     let mut values = Values::new();
     let mut new_options = vec![];
     for (k, v) in &f.0 {
@@ -648,17 +667,27 @@ fn entry(f: &Fields) -> Res<NewEntry> {
             _ => {}
         }
     }
+    Ok((values, new_options))
+}
+
+/// The artwork chosen in a form: nothing to leave it alone, or an empty text for none.
+pub fn cover_of(f: &Fields) -> Res<Option<String>> {
+    Ok(match (f.get("cover_url"), f.get("cover")) {
+        ("", "keep") => None,
+        ("", "") => Some(String::new()),
+        ("", p) if is_image_path(p) => Some(tmdb::image(p, "original")),
+        ("", _) => return Err(Fail::bad("That artwork could not be used.")),
+        (u, _) => Some(u.into()),
+    })
+}
+
+fn entry(f: &Fields) -> Res<NewEntry> {
+    let (mut values, new_options) = values(f)?;
     let videos: Vec<String> = f.0.iter().filter(|(k, v)| k == "video" && !v.trim().is_empty()).map(|(_, v)| v.trim().to_string()).collect();
     if let Some(t) = values.get_mut("Trailer") {
         *t = Content::One(videos.first().cloned().unwrap_or_default());
     }
-    let typed = f.get("cover_url");
-    let cover = match (typed, f.get("cover")) {
-        ("", "") => None,
-        ("", p) if is_image_path(p) => Some(tmdb::image(p, "original")),
-        ("", _) => return Err(Fail::bad("That artwork could not be used.")),
-        (u, _) => Some(u.into()),
-    };
+    let cover = cover_of(f)?.filter(|c| !c.is_empty());
     Ok(NewEntry {
         tracker: Some(f.get("tracker").into()),
         kind: kind_of(f.get("kind"))?,

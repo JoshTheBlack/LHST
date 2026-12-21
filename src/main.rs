@@ -5,6 +5,7 @@ mod board;
 mod config;
 mod crypto;
 mod db;
+mod edit;
 mod error;
 mod invite;
 mod logos;
@@ -147,6 +148,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/logo/{platform}", get(pages::logo))
         .route("/tracker", get(board::show))
         .route("/title/{id}", get(board::title).post(board::remove))
+        .route("/title/{id}/edit", post(edit::save))
         .route("/admin/people", get(admin::people).post(admin::change_people))
         .route("/admin/trackers", get(admin::trackers).post(admin::change_trackers))
         .route("/admin/trackers/new/{year}", get(year::page).post(year::change))

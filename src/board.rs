@@ -6,12 +6,13 @@
 use crate::{
     App, Outside,
     auth::{Submitted, User},
+    edit,
     error::{Fail, Res},
     logos,
     notion::{Cell, Entry, Icon, Run, Tag, entry, runs},
     pages::{csrf, page as layout},
     tmdb::{Kind, list, s},
-    tracker::{Tracker, web_link, youtube_key},
+    tracker::{Tracker, Values, mismatches, web_link, youtube_key},
     vals,
 };
 use axum::{
@@ -327,7 +328,8 @@ impl App {
         }
     }
 
-    pub async fn page_videos(&self, page_id: &str) -> Res<Vec<String>> {
+    /// Block ID and address of every video on a page.
+    pub async fn page_videos(&self, page_id: &str) -> Res<Vec<(String, String)>> {
         Ok(videos(&self.blocks(page_id, 0, &mut PAGE_BUDGET.clone()).await?))
     }
 
@@ -341,7 +343,7 @@ impl App {
 
 enum Block {
     Text { tag: &'static str, runs: Vec<Run>, inner: Vec<Block> },
-    Video(String),
+    Video { id: String, url: String },
     Image(String),
     Link(String),
     Columns(Vec<Block>),
@@ -358,6 +360,7 @@ fn address(b: &Value) -> Option<String> {
 fn block(b: &Value, inner: Vec<Block>) -> Option<Block> {
     let kind = b["type"].as_str()?;
     let v = &b[kind];
+    let video = |url| Block::Video { id: s(&b["id"]).unwrap_or_default(), url };
     let tag = match kind {
         "paragraph" | "callout" | "toggle" => "p",
         "heading_1" | "heading_2" | "heading_3" | "heading_4" => "h3",
@@ -368,8 +371,8 @@ fn block(b: &Value, inner: Vec<Block>) -> Option<Block> {
         "column_list" => return Some(Block::Columns(inner)),
         "column" | "synced_block" => return Some(Block::Plain(inner)),
         "image" => return Some(address(v).map_or(Block::Unknown, Block::Image)),
-        "video" => return Some(address(v).map_or(Block::Unknown, Block::Video)),
-        "embed" if address(v).is_some_and(|u| player(&u).is_some()) => return address(v).map(Block::Video),
+        "video" => return Some(address(v).map_or(Block::Unknown, video)),
+        "embed" if address(v).is_some_and(|u| player(&u).is_some()) => return address(v).map(video),
         "embed" | "bookmark" | "link_preview" | "file" | "pdf" | "audio" => return Some(address(v).map_or(Block::Unknown, Block::Link)),
         _ => return Some(Block::Unknown),
     };
@@ -378,11 +381,12 @@ fn block(b: &Value, inner: Vec<Block>) -> Option<Block> {
     if runs.is_empty() && inner.is_empty() { None } else { Some(Block::Text { tag, runs, inner }) }
 }
 
-fn videos(blocks: &[Block]) -> Vec<String> {
+/// Block ID and address of every video.
+fn videos(blocks: &[Block]) -> Vec<(String, String)> {
     let mut out = vec![];
     for b in blocks {
         match b {
-            Block::Video(u) => out.push(u.clone()),
+            Block::Video { id, url } => out.push((id.clone(), url.clone())),
             Block::Text { inner, .. } | Block::Columns(inner) | Block::Plain(inner) => out.extend(videos(inner)),
             _ => {}
         }
@@ -435,7 +439,7 @@ fn long(v: &str) -> String {
 }
 
 /// A field as plain text.
-fn words(c: &Cell) -> String {
+pub fn words(c: &Cell) -> String {
     match c {
         Cell::Text(r) => r.iter().map(|r| r.text.as_str()).collect(),
         Cell::Tags(t) => t.iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join(", "),
@@ -646,6 +650,12 @@ pub struct Which {
     /// Set after a title was removed.
     #[serde(default)]
     removed: String,
+    /// The part of a title being edited: `art`, `videos` or `fields`.
+    #[serde(default)]
+    edit: String,
+    /// The part that was just saved.
+    #[serde(default)]
+    saved: String,
 }
 
 fn back_to(t: &Tracker, view: &str) -> String {
@@ -716,20 +726,21 @@ pub async fn show(State(app): State<Arc<App>>, user: User, Query(q): Query<Which
     Ok(hosts.attach(layout(&user, &v.name, "/tracker", body), false))
 }
 
-fn written(blocks: &[Block], hosts: &mut Hosts) -> Markup {
+/// `pencil` is the link for changing the videos, for people who may.
+fn written(blocks: &[Block], hosts: &mut Hosts, pencil: Option<&str>) -> Markup {
     let count = |n: &mut usize, b: &Block| {
         *n = if matches!(b, Block::Text { tag: "ol", .. }) { *n + 1 } else { 0 };
         Some(*n)
     };
-    html! { @for (b, n) in blocks.iter().zip(blocks.iter().scan(0, count)) { (one(b, n, hosts)) } }
+    html! { @for (b, n) in blocks.iter().zip(blocks.iter().scan(0, count)) { (one(b, n, hosts, pencil)) } }
 }
 
 /// `number` is a numbered list item's place in its list.
-fn one(b: &Block, number: usize, hosts: &mut Hosts) -> Markup {
+fn one(b: &Block, number: usize, hosts: &mut Hosts, pencil: Option<&str>) -> Markup {
     html! {
         @match b {
             Block::Text { tag, runs, inner } => {
-                @let (text, below) = (rich(runs, true), written(inner, hosts));
+                @let (text, below) = (rich(runs, true), written(inner, hosts, pencil));
                 @match *tag {
                     "h3" => { h3 { (text) } (below) }
                     "li" => { ul { li { (text) (below) } } }
@@ -738,56 +749,131 @@ fn one(b: &Block, number: usize, hosts: &mut Hosts) -> Markup {
                     _ => { p { (text) } (below) }
                 }
             }
-            Block::Video(u) => {
-                @if let Some(p) = player(u) {
-                    // YouTube won't play without knowing which site is asking, so this one frame may say.
-                    iframe .player src=(p) title="Video" loading="lazy" referrerpolicy="strict-origin-when-cross-origin" allow="fullscreen; encrypted-media; picture-in-picture"
-                        sandbox="allow-scripts allow-same-origin allow-popups allow-presentation" {}
-                } @else { p { a .button href=(u) target="_blank" rel="noopener noreferrer" { "Watch the video ↗" } } }
+            Block::Video { url, .. } => {
+                div .frame {
+                    @if let Some(p) = player(url) {
+                        // YouTube won't play without knowing which site is asking, so this one frame may say.
+                        iframe .player src=(p) title="Video" loading="lazy" referrerpolicy="strict-origin-when-cross-origin" allow="fullscreen; encrypted-media; picture-in-picture"
+                            sandbox="allow-scripts allow-same-origin allow-popups allow-presentation" {}
+                    } @else { p { a .button href=(url) target="_blank" rel="noopener noreferrer" { "Watch the video ↗" } } }
+                    @if let Some(l) = pencil { (edit_link(l, "Change the trailers")) }
+                }
             }
             Block::Image(u) => { @if let Some(u) = hosts.allow(u) { img .written src=(u) alt="" loading="lazy" referrerpolicy="no-referrer"; } }
             Block::Link(u) => { p { a href=(u) target="_blank" rel="noopener noreferrer" { (u.split('?').next().unwrap_or(u)) " ↗" } } }
-            Block::Columns(inner) => { div .columns { (written(inner, hosts)) } }
-            Block::Plain(inner) => { div { (written(inner, hosts)) } }
+            Block::Columns(inner) => { div .columns { (written(inner, hosts, pencil)) } }
+            Block::Plain(inner) => { div { (written(inner, hosts, pencil)) } }
             Block::Rule => { hr; }
             Block::Unknown => { p .soft { "Something here can only be seen in Notion." } }
         }
     }
 }
 
+fn edit_link(to: &str, label: &str) -> Markup {
+    html! { a .edit href=(to) aria-label=(label) title=(label) { svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" { path d="M4 20l1-4L16.5 4.5a2 2 0 0 1 3 3L8 19zM14.5 6.5l3 3" {} } } }
+}
+
+/// A title's address, remembering the view it was opened from.
+pub fn title_address(page_id: &str, view: &str) -> String {
+    let q: String = url::form_urlencoded::Serializer::new(String::new()).append_pair("v", view).finish();
+    format!("/title/{page_id}?{q}")
+}
+
+/// How a title is being shown.
+pub struct Mode<'a> {
+    /// The view it was opened from.
+    pub view: &'a str,
+    /// The part being edited, if any.
+    pub edit: &'a str,
+    pub saved: &'a str,
+    pub problem: Option<&'a str>,
+    /// What the edit boxes hold, when that isn't what's in Notion.
+    pub boxes: Option<&'a Values>,
+}
+
 pub async fn title(State(app): State<Arc<App>>, user: User, Path(id): Path<String>, Query(q): Query<Which>) -> Res<Response> {
-    let (e, t) = app.title_page(&id).await?;
+    let found = app.title_page(&id).await?;
+    title_view(&app, &user, found, Mode { view: &q.v, edit: if user.editor { &q.edit } else { "" }, saved: &q.saved, problem: None, boxes: None }).await
+}
+
+pub async fn title_view(app: &App, user: &User, (e, t): (Entry, Tracker), m: Mode<'_>) -> Res<Response> {
     let blocks = app.blocks(&e.row.page_id, 0, &mut PAGE_BUDGET.clone()).await?;
     let have = app.logo_names().await?;
     let mut hosts = Hosts::default();
     let cover = e.cover.as_deref().and_then(|c| hosts.allow(c));
+    let there = videos(&blocks);
+    let here = title_address(&e.row.page_id, m.view);
+    let to = |part: &str| format!("{here}&edit={part}#{part}");
+    let back = |part: &str| format!("{here}#{part}");
+    let suggested = if matches!(m.edit, "art" | "videos") {
+        hosts.0.insert("https://i.ytimg.com".into());
+        // Without TMDB, a link can still be pasted.
+        app.suggestions(&e).await.unwrap_or_else(|f| {
+            f.log();
+            edit::Suggestions::default()
+        })
+    } else {
+        edit::Suggestions::default()
+    };
+    let fields = if m.edit == "fields" || m.saved == "fields" { app.fields(&t.source).await? } else { vec![] };
+    let now = edit::current(&e, &fields);
+    let state = |part: &str| {
+        html! {
+            @if m.edit == part { @if let Some(p) = m.problem { p .notice.bad role="alert" { (p) } } }
+            @if m.saved == part && m.edit.is_empty() { p .notice.removed role="status" { (check()) "Saved to Notion." } }
+        }
+    };
+    let pencil = to("videos");
     let body = html! {
-        p .crumb { a href=(back_to(&t, &q.v)) { "← " (t.name) } }
+        p .crumb { a href=(back_to(&t, m.view)) { "← " (t.name) } }
         article {
-            @if let Some(c) = cover { img .banner src=(c) alt="" referrerpolicy="no-referrer"; }
+            section .part #art {
+                (state("art"))
+                @if m.edit == "art" { (edit::art_form(user, &e, &suggested, cover.as_deref(), m.view, &back("art"))) }
+                @else if let Some(c) = &cover {
+                    div .frame { img .banner src=(c) alt="" referrerpolicy="no-referrer"; @if user.editor { (edit_link(&to("art"), "Change the artwork")) } }
+                } @else if user.editor { p { a .button href=(to("art")) { "Add artwork" } } }
+            }
             div .heading {
                 h1 { (icon(&e, &have, &mut hosts)) (e.row.title) }
                 @if web_link(&e.row.url, true).is_ok() { a .button href=(e.row.url) target="_blank" rel="noopener noreferrer" { "Open in Notion ↗" } }
-                form .remove method="post" {
-                    (csrf(&user))
-                    input type="hidden" name="v" value=(q.v);
-                    // Ticking this hidden box is what slides the question open, so no script is needed.
-                    input .hidden #sure type="checkbox" autocomplete="off" aria-label="Remove this title";
-                    label .button.ask for="sure" { "Remove" }
-                    span .sure {
-                        span { "Move to Notion’s trash?" }
-                        button .yes aria-label={ "Yes, remove " (e.row.title) } title="Yes, remove it" { (check()) }
-                        label .button.quiet for="sure" { "Keep" }
+                @if user.editor {
+                    form .remove method="post" action={ "/title/" (e.row.page_id) } {
+                        (csrf(user))
+                        input type="hidden" name="v" value=(m.view);
+                        // Ticking this hidden box is what slides the question open, so no script is needed.
+                        input .hidden #sure type="checkbox" autocomplete="off" aria-label="Remove this title";
+                        label .button.ask for="sure" { "Remove" }
+                        span .sure {
+                            span { "Move to Notion’s trash?" }
+                            button .yes aria-label={ "Yes, remove " (e.row.title) } title="Yes, remove it" { (check()) }
+                            label .button.quiet for="sure" { "Keep" }
+                        }
                     }
                 }
             }
-            dl .panel {
-                @for (name, c) in e.cells.iter().filter(|(n, _)| n != "Title") { div { dt { (name) } dd { (cell(c, true)) } } }
+            section .part #fields {
+                (state("fields"))
+                @if m.edit == "fields" { (edit::fields_form(user, &e, &fields, &now, m.boxes.unwrap_or(&now), m.view, &back("fields"))) }
+                @else {
+                    @if m.saved == "fields" { @for w in mismatches(&now, &t) { p .notice { (w) } } }
+                    div .frame.always {
+                        dl .panel { @for (name, c) in e.cells.iter().filter(|(n, _)| n != "Title") { div { dt { (name) } dd { (cell(c, true)) } } } }
+                        @if user.editor { (edit_link(&to("fields"), "Edit the details")) }
+                    }
+                }
             }
-            (written(&blocks, &mut hosts))
+            section .part #videos {
+                (state("videos"))
+                @if m.edit == "videos" { (edit::video_form(user, &e, &suggested, &there, m.view, &back("videos"))) }
+                @else {
+                    (written(&blocks, &mut hosts, user.editor.then_some(pencil.as_str())))
+                    @if there.is_empty() && user.editor { p { a .button href=(pencil) { "Add a trailer" } } }
+                }
+            }
         }
     };
-    Ok(hosts.attach(layout(&user, &e.row.title, "/tracker", body), !videos(&blocks).is_empty()))
+    Ok(hosts.attach(layout(user, &e.row.title, "/tracker", body), !there.is_empty()))
 }
 
 pub async fn remove(State(app): State<Arc<App>>, Path(id): Path<String>, s: Submitted) -> Res<Redirect> {

@@ -3,7 +3,7 @@
 
 use crate::{
     App,
-    auth::{Admin, KEY_OWNER_LIMIT, Submitted, User, check_csrf, now},
+    auth::{Admin, KEY_OWNER_LIMIT, Submitted, User, check_csrf, now, only_editors},
     crypto,
     db::{Db, int, text},
     error::{Fail, Res},
@@ -540,6 +540,9 @@ pub async fn change_logo(State(app): AppState, user: User, headers: HeaderMap, m
         }
     }
     check_csrf(&app, &headers, &user, &token)?;
+    if !user.editor {
+        return Err(only_editors());
+    }
     app.change_logo(&user, &platform, (!reset).then_some(&file)).await?;
     Ok(Redirect::to("/admin/logos"))
 }
