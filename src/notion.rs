@@ -7,7 +7,7 @@ use crate::{
 };
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use utoipa::ToSchema;
 
 /// Notion changes behaviour between versions, so requests name the one this code was tested with.
@@ -42,6 +42,102 @@ impl Row {
         let same_imdb = !imdb.is_empty() && self.imdb.contains(&format!("/{imdb}"));
         (same_title || same_imdb) && (season.is_empty() || self.season == season)
     }
+}
+
+/// Part of a text that shares one style.
+#[derive(Clone, Serialize, ToSchema)]
+pub struct Run {
+    pub text: String,
+    pub bold: bool,
+    pub italic: bool,
+    pub link: Option<String>,
+}
+
+#[derive(Clone, Serialize, ToSchema)]
+pub struct Tag {
+    pub name: String,
+    pub color: String,
+}
+
+/// A field's value, in the form it is shown.
+#[derive(Clone, Serialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Cell {
+    Text(Vec<Run>),
+    Tags(Vec<Tag>),
+    Dates { start: String, end: Option<String> },
+    Link(String),
+    Plain(String),
+}
+
+#[derive(Clone, Serialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Icon {
+    Emoji(String),
+    /// Address of a picture. Ones uploaded to Notion stop working after an hour.
+    Image(String),
+}
+
+/// A row with everything Notion shows for it.
+#[derive(Clone, Serialize, ToSchema)]
+pub struct Entry {
+    #[serde(flatten)]
+    pub row: Row,
+    pub icon: Option<Icon>,
+    /// Address of the cover picture. Ones uploaded to Notion stop working after an hour.
+    pub cover: Option<String>,
+    /// Every field that has a value, as pairs of name and value.
+    pub cells: Vec<(String, Cell)>,
+}
+
+impl Entry {
+    pub fn cell(&self, name: &str) -> Option<&Cell> {
+        self.cells.iter().find(|(n, _)| n == name).map(|(_, c)| c)
+    }
+}
+
+pub fn runs(v: &Value) -> Vec<Run> {
+    let run = |t: &Value| {
+        let look = &t["annotations"];
+        Some(Run { text: s(&t["plain_text"])?, bold: look["bold"] == true, italic: look["italic"] == true, link: s(&t["href"]) })
+    };
+    list(v).iter().filter_map(run).collect()
+}
+
+/// The value of any kind of field, or nothing when it's empty.
+fn cell(p: &Value) -> Option<Cell> {
+    let kind = p["type"].as_str()?;
+    let v = &p[kind];
+    let tag = |t: &Value| Some(Tag { name: s(&t["name"])?, color: s(&t["color"]).unwrap_or_default() });
+    match kind {
+        "title" | "rich_text" => Some(runs(v)).filter(|r| !r.is_empty()).map(Cell::Text),
+        "select" | "status" => Some(Cell::Tags(vec![tag(v)?])),
+        "multi_select" => Some(list(v).iter().filter_map(tag).collect::<Vec<_>>()).filter(|t| !t.is_empty()).map(Cell::Tags),
+        "date" => Some(Cell::Dates { start: s(&v["start"])?, end: s(&v["end"]) }),
+        "url" => s(v).map(Cell::Link),
+        "checkbox" => (*v == true).then(|| Cell::Plain("Yes".into())),
+        // A formula holds a value of another kind.
+        "formula" => cell(v),
+        "people" => Some(list(v).iter().filter_map(|x| s(&x["name"])).collect::<Vec<_>>().join(", ")).filter(|t| !t.is_empty()).map(Cell::Plain),
+        _ => s(v).or_else(|| v.is_number().then(|| v.to_string())).map(Cell::Plain),
+    }
+}
+
+pub fn entry(r: &Value) -> Entry {
+    let picture = |v: &Value| s(&v["file"]["url"]).or_else(|| s(&v["external"]["url"]));
+    let icon = &r["icon"];
+    let mut cells: Vec<_> = r["properties"].as_object().into_iter().flatten().filter_map(|(n, p)| Some((n.clone(), cell(p)?))).collect();
+    cells.sort_by_key(|(n, _)| rank(n));
+    Entry {
+        row: row(r),
+        icon: s(&icon["emoji"]).map(Icon::Emoji).or_else(|| picture(icon).or_else(|| s(&icon["custom_emoji"]["url"])).map(Icon::Image)),
+        cover: picture(&r["cover"]),
+        cells,
+    }
+}
+
+fn rank(name: &str) -> usize {
+    ORDER.iter().position(|o| *o == name).unwrap_or(ORDER.len())
 }
 
 /// Notion shows fields in alphabetical order over the API, so this restores a sensible order for people.
@@ -147,16 +243,15 @@ impl App {
                 EDITABLE.contains(&kind.as_str()).then(|| Field { name: name.clone(), kind, options })
             })
             .collect();
-        out.sort_by_key(|f| (ORDER.iter().position(|o| *o == f.name).unwrap_or(ORDER.len()), f.name.clone()));
+        out.sort_by_key(|f| (rank(&f.name), f.name.clone()));
         Ok(out)
     }
 
     pub async fn tracker_rows(&self, source: &str) -> Res<Vec<Row>> {
-        if let Some((at, rows)) = self.rows.lock().await.get(source)
-            && at.elapsed() < Duration::from_secs(60)
-        {
-            return Ok(rows.clone());
-        }
+        Ok(self.entries(source).await?.iter().map(|e| e.row.clone()).collect())
+    }
+
+    pub async fn query_rows(&self, source: &str) -> Res<Vec<Entry>> {
         let (mut out, mut cursor) = (vec![], None::<String>);
         loop {
             let mut body = json!({"page_size": 100});
@@ -164,13 +259,12 @@ impl App {
                 body["start_cursor"] = json!(c);
             }
             let r = self.notion_post(&format!("data_sources/{source}/query"), &body).await?;
-            out.extend(list(&r["results"]).iter().map(row));
+            out.extend(list(&r["results"]).iter().map(entry));
             cursor = s(&r["next_cursor"]);
             if cursor.is_none() {
                 break;
             }
         }
-        self.rows.lock().await.insert(source.into(), (Instant::now(), out.clone()));
         Ok(out)
     }
 

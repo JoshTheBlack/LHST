@@ -2,7 +2,7 @@
 //! Nothing depends on JavaScript: each step is an ordinary form or link.
 
 use crate::{
-    App, ImageHost,
+    App, Outside,
     auth::{Fields, Submitted, User},
     crypto,
     error::{Fail, Res},
@@ -64,6 +64,7 @@ pub fn page(user: &User, title: &str, here: &str, body: Markup) -> Html<String> 
                 a .brand href="/" { img src="/assets/wordmark.png" alt="The Lorehounds Podcast" width="635" height="285"; }
                 nav aria-label="Main" {
                     (link("/", "Add a title"))
+                    (link("/tracker", "Browse"))
                     (link("/admin/trackers", "Trackers"))
                     (link("/admin/logos", "Logos"))
                     @if user.admin {
@@ -118,6 +119,10 @@ pub async fn asset(Path(file): Path<String>) -> Response {
         _ => return Fail::new(404, "There's nothing at this address.").into_response(),
     };
     ([(header::CONTENT_TYPE, kind), (header::CACHE_CONTROL, "public, max-age=86400")], bytes).into_response()
+}
+
+pub fn logo_link(slot: &str) -> String {
+    format!("/logo/{}", url::form_urlencoded::byte_serialize(slot.as_bytes()).collect::<String>().replace('+', "%20"))
 }
 
 pub async fn logo(State(app): AppState, _u: User, Path(platform): Path<String>) -> Res<Response> {
@@ -248,7 +253,7 @@ async fn overview(app: &App, user: &User, f: &Find) -> Res<Markup> {
                 div .panel.list {
                     div .row {
                         span .what role="status" {
-                            strong { (a.row.title) }
+                            strong { a href={ "/title/" (a.row.page_id) } { (a.row.title) } }
                             small { "Added" @if let Some(t) = trackers.iter().find(|t| t.source == a.source) { " to " (t.name) } @if !a.row.season.is_empty() { " · " (a.row.season) } }
                         }
                         @if crate::tracker::web_link(&a.row.url, true).is_ok() { a .button href=(a.row.url) target="_blank" rel="noopener noreferrer" { "Open in Notion ↗" } }
@@ -268,10 +273,10 @@ async fn overview(app: &App, user: &User, f: &Find) -> Res<Markup> {
 
 fn tracker_row(r: &Row) -> Markup {
     html! {
-        li { a href=(r.url) target="_blank" rel="noopener noreferrer" {
+        li { a href={ "/title/" (r.page_id) } {
             time .date datetime=(r.start) { @if r.start.is_empty() { "TBD" } @else { (pretty(&r.start)) } }
             span .what { strong { (r.title) } small { (r.platform) @if !r.season.is_empty() { " · " (r.season) } } }
-            span .go { "Open in Notion ↗" }
+            span .go { "View →" }
         } }
     }
 }
@@ -404,7 +409,7 @@ fn allow_image(mut r: Response, cover: Option<&str>) -> Response {
     if let Some(u) = cover.and_then(|c| url::Url::parse(c).ok()).filter(|u| u.scheme() == "https") {
         hosts = format!("{hosts} {}", u.origin().ascii_serialization());
     }
-    r.extensions_mut().insert(ImageHost(hosts));
+    r.extensions_mut().insert(Outside { images: hosts, players: false });
     r
 }
 
@@ -498,7 +503,7 @@ fn editor(user: &User, trackers: &[Tracker], d: &Draft, edited: Option<&NewEntry
         }
         @if let Some(p) = problem { p .notice.bad role="alert" { (p) } }
         @if let Some(r) = &d.existing {
-            p .notice { "This looks like it's already in the tracker: " a href=(r.url) target="_blank" rel="noopener noreferrer" { (r.title) " " (r.season) } "." }
+            p .notice { "This looks like it's already in the tracker: " a href={ "/title/" (r.page_id) } target="_blank" { (r.title) " " (r.season) } "." }
         }
         form method="post" action="/preview" {
             (entry_inputs(user, d.kind, d.tmdb_id, d.season))

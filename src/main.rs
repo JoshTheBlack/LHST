@@ -1,6 +1,7 @@
 mod admin;
 mod api;
 mod auth;
+mod board;
 mod config;
 mod crypto;
 mod db;
@@ -33,9 +34,14 @@ use std::{
 };
 use tokio::sync::Mutex;
 
-/// Attached to a response whose page shows images from outside TMDB. Holds the hosts they may come from.
-#[derive(Clone)]
-pub struct ImageHost(pub String);
+/// Attached to a response whose page shows things from other sites, which the browser otherwise refuses.
+#[derive(Clone, Default)]
+pub struct Outside {
+    /// Origins that pictures may come from, besides TMDB.
+    pub images: String,
+    /// Whether the page may hold YouTube and Vimeo players.
+    pub players: bool,
+}
 
 /// Name, ID and image address of a custom emoji in the Notion workspace.
 type Emoji = (String, String, String);
@@ -48,7 +54,8 @@ pub struct App {
     provider: Mutex<Option<auth::Provider>>,
     recheck: Mutex<()>,
     inviting: Mutex<()>,
-    rows: Mutex<HashMap<String, (Instant, Vec<notion::Row>)>>,
+    rows: Mutex<HashMap<String, board::Sheet>>,
+    layouts: Mutex<HashMap<String, Arc<board::Layout>>>,
     emoji: Mutex<Option<(Instant, Vec<Emoji>)>>,
     usage: SyncMutex<HashMap<String, (i64, u32)>>,
 }
@@ -98,13 +105,14 @@ impl App {
 
 async fn headers(State(app): State<Arc<App>>, req: Request, next: Next) -> Response {
     let mut r = next.run(req).await;
-    let extra = r.extensions().get::<ImageHost>().map(|h| h.0.clone()).unwrap_or_default();
+    let Outside { images, players } = r.extensions().get::<Outside>().cloned().unwrap_or_default();
+    let players = if players { "frame-src https://www.youtube-nocookie.com https://player.vimeo.com; " } else { "" };
     let h = r.headers_mut();
     // No script-src means no JavaScript at all can run, even if markup were somehow injected.
     // form-action includes the provider because signing out ends on its page.
     let provider = app.provider_origin().unwrap_or_default();
     let csp = format!(
-        "default-src 'none'; style-src 'self'; img-src 'self' data: https://image.tmdb.org {extra}; form-action 'self' {provider}; base-uri 'none'; frame-ancestors 'none'"
+        "default-src 'none'; style-src 'self'; img-src 'self' data: https://image.tmdb.org {images}; {players}form-action 'self' {provider}; base-uri 'none'; frame-ancestors 'none'"
     );
     if let Ok(v) = csp.parse() {
         h.insert(header::CONTENT_SECURITY_POLICY, v);
@@ -137,6 +145,8 @@ fn router(app: Arc<App>) -> Router {
         .route("/save", post(pages::save))
         .route("/undo", post(pages::undo))
         .route("/logo/{platform}", get(pages::logo))
+        .route("/tracker", get(board::show))
+        .route("/title/{id}", get(board::title).post(board::remove))
         .route("/admin/people", get(admin::people).post(admin::change_people))
         .route("/admin/trackers", get(admin::trackers).post(admin::change_trackers))
         .route("/admin/trackers/new/{year}", get(year::page).post(year::change))
@@ -200,6 +210,7 @@ async fn run() -> Result<(), String> {
         recheck: Default::default(),
         inviting: Default::default(),
         rows: Default::default(),
+        layouts: Default::default(),
         emoji: Default::default(),
         usage: Default::default(),
     });

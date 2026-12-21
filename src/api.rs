@@ -7,11 +7,12 @@ use crate::{
     App,
     admin::{Invitation, STILL_INVITED},
     auth::{FullKey, KeyUser, now},
+    board::{Group, View},
     db::{int, text},
     error::Fail,
     invite::Invited,
     logos::Logo,
-    notion::Row,
+    notion::{Entry, Row},
     tmdb::{Hit, Kind, Season},
     tracker::{Added, Draft, NewEntry, Tracker},
 };
@@ -99,7 +100,9 @@ pub fn router() -> (axum::Router<Arc<App>>, utoipa::openapi::OpenApi) {
         .routes(routes!(seasons))
         .routes(routes!(draft))
         .routes(routes!(rows, add))
-        .routes(routes!(undo))
+        .routes(routes!(entry, remove))
+        .routes(routes!(views))
+        .routes(routes!(view))
         .routes(routes!(disconnect_tracker))
         .routes(routes!(main_tracker))
         .routes(routes!(find_year, set_up_year))
@@ -208,10 +211,10 @@ async fn add(State(app): AppState, KeyUser(u): KeyUser, body: Result<Json<NewEnt
     Ok(Json(app.add(&u, &e).await?))
 }
 
-/// Move a row that this app added to Notion's trash.
+/// Remove a title from its tracker. It goes to Notion's trash, where it can be restored.
 #[utoipa::path(delete, path = "/api/v1/entries/{page_id}", params(("page_id" = String, Path)), responses((status = 204), (status = 404, body = Problem)))]
-async fn undo(State(app): AppState, KeyUser(u): KeyUser, Path(page_id): Path<String>) -> Result<StatusCode, ApiFail> {
-    app.undo(&u, &page_id).await?;
+async fn remove(State(app): AppState, KeyUser(u): KeyUser, Path(page_id): Path<String>) -> Done {
+    app.remove_title(&u, &page_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -222,6 +225,45 @@ fn found(yes: bool) -> Done {
 /// Times as text, because a bare number doesn't say what it counts. Zero means it never happened.
 fn when(t: i64) -> Option<String> {
     jiff::Timestamp::from_second(t).ok().filter(|_| t > 0).map(|t| t.to_string())
+}
+
+// ---- Views ----
+
+#[derive(Serialize, ToSchema)]
+pub struct ViewRows {
+    view: View,
+    /// In the view's order. A view without grouping has one group with no name.
+    groups: Vec<Group>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct TitlePage {
+    entry: Entry,
+    /// Videos on the page, in order.
+    videos: Vec<String>,
+}
+
+/// A tracker's views, as they are set up in Notion.
+#[utoipa::path(get, path = "/api/v1/trackers/{id}/views", params(("id" = String, Path)), responses((status = 200, body = Vec<View>), (status = 404, body = Problem)))]
+async fn views(State(app): AppState, _u: KeyUser, Path(id): Path<String>) -> Reply<Vec<View>> {
+    let t = app.tracker(Some(&id)).await?;
+    Ok(Json(app.layout(&t.source).await?.views.clone()))
+}
+
+/// The rows a view shows, with its filters, sorting and grouping applied. Can be a few minutes old.
+#[utoipa::path(get, path = "/api/v1/trackers/{id}/views/{view}", params(("id" = String, Path), ("view" = String, Path)), responses((status = 200, body = ViewRows), (status = 404, body = Problem)))]
+async fn view(State(app): AppState, _u: KeyUser, Path((id, view)): Path<(String, String)>) -> Reply<ViewRows> {
+    let t = app.tracker(Some(&id)).await?;
+    let (view, groups, _) = app.board(&t.source, Some(&view)).await?;
+    Ok(Json(ViewRows { view, groups }))
+}
+
+/// One title with all its fields and videos.
+#[utoipa::path(get, path = "/api/v1/entries/{page_id}", params(("page_id" = String, Path)), responses((status = 200, body = TitlePage), (status = 404, body = Problem)))]
+async fn entry(State(app): AppState, _u: KeyUser, Path(page_id): Path<String>) -> Reply<TitlePage> {
+    let (entry, _) = app.title_page(&page_id).await?;
+    let videos = app.page_videos(&entry.row.page_id).await?;
+    Ok(Json(TitlePage { entry, videos }))
 }
 
 // ---- Trackers ----

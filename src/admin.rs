@@ -9,7 +9,7 @@ use crate::{
     error::{Fail, Res},
     invite::{Invited, Provider},
     logos::{self, Logo},
-    pages::{csrf, page},
+    pages::{csrf, logo_link, page},
     tmdb::Kind,
     tracker::OTHER,
     vals,
@@ -503,7 +503,7 @@ async fn logos_page(app: &App, user: &User, said: Option<&str>) -> Res<Html<Stri
                     div .panel {
                         @match l {
                             // The address changes with the picture, so a new logo shows at once instead of when the browser's copy expires.
-                            Logo::Png { bytes, .. } => { img src={ "/logo/" (url::form_urlencoded::byte_serialize(slot.as_bytes()).collect::<String>().replace('+', "%20")) "?v=" (crypto::hash(&B64.encode(bytes)).get(..10).unwrap_or_default()) } alt="" width="72" height="72"; }
+                            Logo::Png { bytes, .. } => { img src={ (logo_link(slot)) "?v=" (crypto::hash(&B64.encode(bytes)).get(..10).unwrap_or_default()) } alt="" width="72" height="72"; }
                             Logo::Emoji { .. } => { span .ph { "Notion emoji" } }
                             Logo::None => { span .ph { @if p == OTHER { "Varies" } @else { "None yet" } } }
                         }

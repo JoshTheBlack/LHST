@@ -113,10 +113,11 @@ def age(seconds): subprocess.run([*SQL, f"UPDATE sessions SET checked = checked 
 srv = ThreadingHTTPServer(("127.0.0.1", 47913), Provider); threading.Thread(target=srv.serve_forever, daemon=True).start()
 
 # Nothing is open without signing in
-for path in ["/", "/admin/people", "/admin/settings", "/add/movie/1", "/logo/Netflix"]:
+for path in ["/", "/admin/people", "/admin/settings", "/add/movie/1", "/logo/Netflix", "/tracker", "/title/" + "a" * 32]:
     check("closed: " + path, requests.get(APP + path, allow_redirects=False).status_code == 303)
 for path in ["/api/v1/me", "/api/v1/entries", "/api/v1/search?q=x"]:
     check("closed: " + path, requests.get(APP + path).status_code == 401)
+check("removing a title is closed", requests.post(APP + "/title/" + "a" * 32, allow_redirects=False).status_code == 303)
 check("save is closed", requests.post(APP + "/save", data={}, allow_redirects=False).status_code == 303)
 
 # Forged and broken sign-ins
@@ -152,6 +153,9 @@ for p in ["keys", "settings", "activity"]: check("editor can't open " + p, e.get
 for p, d in [("keys", {"do": "add", "name": "x", "days": "30"}), ("settings", {"do": "tmdb_key", "value": "x"})]: check("editor can't change " + p, post(e, "/admin/" + p, csrf=te, **d).status_code == 403)
 check("editor can open trackers and logos", all(e.get(APP + "/admin/" + p).status_code == 200 for p in ["trackers", "logos"]))
 check("editor can change trackers", post(e, "/admin/trackers", csrf=te, do="remove", id="none").status_code == 303)
+check("removing a title needs a token", post(e, "/title/" + "a" * 32, v="x").status_code == 403 and post(e, "/title/" + "a" * 32, csrf="wrong").status_code == 403)
+check("only Notion IDs reach Notion", all(e.get(APP + "/title/" + p).status_code == 404 for p in ["x", "..%2Fusers", "a" * 31 + "%3F"]) and post(e, "/title/..%2Fusers", csrf=te).status_code == 404)
+check("browsing works without a tracker", e.get(APP + "/tracker").status_code == 200)
 check("tracker changes need a token", post(e, "/admin/trackers", do="remove", id="none").status_code == 403)
 check("trackers and logos are closed to strangers", all(requests.get(APP + p, allow_redirects=False).status_code == 303 for p in ["/admin/trackers", "/admin/logos", "/admin/trackers/new/2030"]) and requests.post(APP + "/admin/logos/fetch", allow_redirects=False).status_code == 303)
 check("editor can upload a logo", e.post(APP + "/admin/logos", data={"csrf": te, "platform": "Hulu", "reset": "yes"}, files={"file": ("", b"")}, allow_redirects=False).status_code == 303)
