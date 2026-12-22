@@ -363,6 +363,17 @@ impl FromRequestParts<Arc<App>> for Admin {
     }
 }
 
+/// Someone signed in who may change things.
+pub struct Editor(pub User);
+
+impl FromRequestParts<Arc<App>> for Editor {
+    type Rejection = Response;
+    async fn from_request_parts(parts: &mut Parts, app: &Arc<App>) -> Result<Self, Response> {
+        let u = User::from_request_parts(parts, app).await?;
+        if u.editor { Ok(Editor(u)) } else { Err(Fail::new(403, "Only editors and administrators can open this page.").into_response()) }
+    }
+}
+
 /// Someone calling the JSON API with a key. Cookies are ignored there on purpose: a browser sends
 /// cookies on its own, which would let other sites make requests in the person's name.
 pub struct KeyUser(pub User);

@@ -148,9 +148,9 @@ check("names are escaped", evil not in a.get(APP + "/admin/people").text and "&l
 check("editor can't open admin pages", e.get(APP + "/admin/people").status_code == 403)
 check("editor can't post admin forms", post(e, "/admin/people", csrf=token(e, "/"), do="add", email="y@example.com", role="admin").status_code == 403)
 te = token(e, "/"); nav = e.get(APP + "/").text
-check("editors see trackers and logos only", "/admin/trackers" in nav and "/admin/logos" in nav and not any("/admin/" + p in nav for p in ["people", "keys", "settings", "activity"]))
-for p in ["keys", "settings", "activity"]: check("editor can't open " + p, e.get(APP + "/admin/" + p).status_code == 403)
-for p, d in [("keys", {"do": "add", "name": "x", "days": "30"}), ("settings", {"do": "tmdb_key", "value": "x"})]: check("editor can't change " + p, post(e, "/admin/" + p, csrf=te, **d).status_code == 403)
+check("editors see only their pages", all("/admin/" + p in nav for p in ["trackers", "logos", "keys"]) and not any("/admin/" + p in nav for p in ["people", "settings", "activity"]))
+for p in ["people", "settings", "activity"]: check("editor can't open " + p, e.get(APP + "/admin/" + p).status_code == 403)
+for p, d in [("keys", {"do": "add", "name": "x", "days": "30", "access": "full"}), ("settings", {"do": "tmdb_key", "value": "x"})]: check("editor can't change " + p, post(e, "/admin/" + p, csrf=te, **d).status_code == 403)
 check("editor can open trackers and logos", all(e.get(APP + "/admin/" + p).status_code == 200 for p in ["trackers", "logos"]))
 check("editor can change trackers", post(e, "/admin/trackers", csrf=te, do="remove", id="none").status_code == 303)
 check("removing a title needs a token", post(e, "/title/" + "a" * 32, v="x").status_code == 403 and post(e, "/title/" + "a" * 32, csrf="wrong").status_code == 403)
@@ -161,6 +161,7 @@ role = lambda r: subprocess.run([*SQL, f"UPDATE users SET role = '{r}' WHERE ema
 role("viewer")
 check("viewers can look but not change", inside(e) and e.get(APP + "/tracker").status_code == 200)
 check("viewers can't change anything", all(post(e, p, csrf=te, part="art", do="remove", id="x").status_code == 403 for p in ["/title/" + "a" * 32, "/title/" + "a" * 32 + "/edit", "/save", "/undo", "/admin/trackers", "/admin/logos/fetch", "/admin/people"]))
+check("viewers can't have keys", e.get(APP + "/admin/keys").status_code == 403 and post(e, "/admin/keys", csrf=te, do="add", name="x", days="30").status_code == 403)
 check("viewers can't upload logos", e.post(APP + "/admin/logos", data={"csrf": te, "platform": "Hulu", "reset": "yes"}, files={"file": ("", b"")}, allow_redirects=False).status_code == 403)
 role("editor")
 check("tracker changes need a token", post(e, "/admin/trackers", do="remove", id="none").status_code == 403)
@@ -176,6 +177,15 @@ check("key works", requests.get(APP + "/api/v1/me", headers=H).json()["admin"] i
 check("key is shown once", key not in a.get(APP + "/admin/keys").text)
 check("key can't open pages", requests.get(APP + "/admin/people", headers=H, allow_redirects=False).status_code == 303)
 check("cookie can't use the API", a.get(APP + "/api/v1/me").status_code == 401)
+html = post(e, "/admin/keys", csrf=te, do="add", name="helper", days="30").text
+E = {"Authorization": "Bearer " + re.search(r"lhst_[\w-]+", html).group(0)}
+check("an editor's key works as them, without full access", requests.get(APP + "/api/v1/me", headers=E).json()["admin"] is False and requests.get(APP + "/api/v1/logos", headers=E).status_code == 200)
+check("an editor's key can't reach administration", all(requests.get(APP + "/api/v1/" + p, headers=E).status_code == 403 for p in ["people", "keys", "settings", "activity"]))
+mine, all_keys = e.get(APP + "/admin/keys").text, a.get(APP + "/admin/keys").text
+check("editors see only their own keys", "helper" in mine and "<strong>test<" not in mine and "helper" in all_keys and "<strong>test<" in all_keys)
+other = re.search(r'<strong>test<.*?name="id" value="(\w+)"', all_keys, re.S).group(1); own = re.search(r'<strong>helper<.*?name="id" value="(\w+)"', mine, re.S).group(1)
+post(e, "/admin/keys", csrf=te, do="revoke", id=other); check("editors can't revoke other people's keys", requests.get(APP + "/api/v1/me", headers=H).status_code == 200)
+post(e, "/admin/keys", csrf=te, do="revoke", id=own); check("editors can revoke their own", requests.get(APP + "/api/v1/me", headers=E).status_code == 401)
 check("wrong key refused", requests.get(APP + "/api/v1/me", headers={"Authorization": "Bearer lhst_x"}).status_code == 401)
 
 # The API does what the pages do

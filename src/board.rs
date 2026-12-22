@@ -426,7 +426,7 @@ impl Hosts {
     }
 }
 
-fn today() -> Date {
+pub fn today() -> Date {
     jiff::tz::TimeZone::UTC.to_datetime(jiff::Timestamp::now()).date()
 }
 

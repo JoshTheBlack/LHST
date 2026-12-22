@@ -32,10 +32,10 @@ Administrators can invite people who have no account with the sign-in provider y
 
 ## API
 
-Create a key under **API keys** and send it as `Authorization: Bearer <key>`. The API is described at `/api/openapi.json`, which is generated from the code, and can do everything the pages can.
+Editors and administrators can create a key under **API keys**. The page also gives a message to paste to an AI assistant, which can then add titles from a plain request. To use a key yourself, send it as `Authorization: Bearer <key>`. The API is described at `/api/openapi.json`, which is generated from the code, and can do everything the pages can.
 
 - A standard key covers titles, trackers, setting up a new year, and logos.
-- A full key also covers people, invitations, keys, settings, storage and activity. Anyone holding one can add administrators, so keep it short-lived.
+- A full key, which only administrators can create, also covers people, invitations, keys, settings, storage and activity. Anyone holding one can add administrators, so keep it short-lived.
 - Either kind works as the person who made it, and stops working if they are removed.
 
 To replace a logo: `curl -X PUT -H "Authorization: Bearer $KEY" --data-binary @logo.png https://<your address>/api/v1/logos/Netflix`

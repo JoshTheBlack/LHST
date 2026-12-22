@@ -67,9 +67,9 @@ pub fn page(user: &User, title: &str, here: &str, body: Markup) -> Html<String> 
                     (link("/tracker", "Browse"))
                     (link("/admin/trackers", "Trackers"))
                     (link("/admin/logos", "Logos"))
+                    @if user.editor { (link("/admin/keys", "API keys")) }
                     @if user.admin {
                         (link("/admin/people", "People"))
-                        (link("/admin/keys", "API keys"))
                         (link("/admin/settings", "Settings"))
                         (link("/admin/activity", "Activity"))
                     }

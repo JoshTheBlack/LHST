@@ -1,9 +1,9 @@
-//! Pages for looking after the app. Everyone on the list can use trackers and logos. People, API
-//! keys, secrets, storage and activity are for administrators only.
+//! Pages for looking after the app. Editors can use trackers and logos, and make API keys of their
+//! own. People, secrets, storage and activity are for administrators only.
 
 use crate::{
     App,
-    auth::{Admin, KEY_OWNER_LIMIT, Submitted, User, check_csrf, now, only_editors},
+    auth::{Admin, Editor, KEY_OWNER_LIMIT, Submitted, User, check_csrf, now, only_editors},
     crypto,
     db::{Db, int, text},
     error::{Fail, Res},
@@ -178,6 +178,11 @@ impl App {
         if name.is_empty() {
             return Err(Fail::bad("Say what the key is for."));
         }
+        // Refused even though such a key would do no more than the editor can today, because it
+        // would turn into an administrator's key if they were ever promoted.
+        if full && !by.admin {
+            return Err(Fail::new(403, "Only administrators can create keys with full access."));
+        }
         if ![30, 90, 365].contains(&days) {
             return Err(Fail::bad("A key can last 30, 90 or 365 days."));
         }
@@ -192,9 +197,13 @@ impl App {
         Ok(key)
     }
 
-    /// False if there was no such key.
+    /// Administrators can revoke anyone's key, and editors their own. False if there was no such key.
     pub async fn revoke_key(&self, by: &User, id: &str) -> Res<bool> {
-        let gone = self.db().run("DELETE FROM api_keys WHERE id = ?", vals![id]).await? > 0;
+        let db = self.db();
+        let gone = match by.admin {
+            true => db.run("DELETE FROM api_keys WHERE id = ?", vals![id]).await?,
+            false => db.run("DELETE FROM api_keys WHERE id = ? AND user_id = ?", vals![id, &by.id]).await?,
+        } > 0;
         if gone {
             self.record(&by.name, "Revoked an API key").await;
         }
@@ -549,44 +558,69 @@ pub async fn change_logo(State(app): AppState, user: User, headers: HeaderMap, m
 
 // ---- API keys ----
 
-pub async fn keys(State(app): AppState, a: Admin) -> Res<Html<String>> {
-    keys_page(&app, &a, None).await
+pub async fn keys(State(app): AppState, Editor(user): Editor) -> Res<Html<String>> {
+    keys_page(&app, &user, None).await
 }
 
-async fn keys_page(app: &App, a: &Admin, fresh: Option<&str>) -> Res<Html<String>> {
-    let rows = app
+/// What to paste to an assistant along with a request. The API's own description has the details.
+fn briefing(app: &App, key: &str) -> String {
+    format!(
+        "You can use the Lorehounds Show Tracker for me. It adds shows and movies to our Notion tracker.\n\
+         Instructions: {} (read the description at the top first)\n\
+         Send this header with every request: Authorization: Bearer {key}\n\
+         Keep the key private, and don't put it in anything you write or publish.",
+        app.cfg.link("/api/openapi.json")
+    )
+}
+
+async fn keys_page(app: &App, user: &User, fresh: Option<&str>) -> Res<Html<String>> {
+    let mut rows = app
         .db()
-        .rows("SELECT k.id, k.name, k.created, k.expires, k.used, k.access, u.name AS owner FROM api_keys k JOIN users u ON u.id = k.user_id ORDER BY k.created DESC", &[])
+        .rows(
+            "SELECT k.id, k.user_id, k.name, k.created, k.expires, k.used, k.access, u.name AS owner FROM api_keys k JOIN users u ON u.id = k.user_id ORDER BY k.created DESC",
+            &[],
+        )
         .await?;
+    rows.retain(|r| user.admin || text(r, "user_id") == user.id);
     Ok(page(
-        &a.0,
+        user,
         "API keys",
         "/admin/keys",
         html! {
             h1 { "API keys" }
-            p .soft { "For scripts and assistants. A key works as you, and can do anything you can do here if you give it full access. The API describes itself at " a href="/api/openapi.json" { "/api/openapi.json" } "." }
+            p .soft { "For scripts and AI assistants. A key works as you, so what it does is recorded under your name. " @if !user.admin { "It can add, edit and remove titles, and manage trackers and logos. " } "The API describes itself at " a href="/api/openapi.json" { "/api/openapi.json" } "." }
             @if let Some(k) = fresh {
-                div .notice role="status" { p { "Copy this key now. It won't be shown again." } code .secret { (k) } }
+                div .notice role="status" {
+                    p { "Copy this key now. It won't be shown again." }
+                    code .secret { (k) }
+                    p { "Or give your assistant this message, which has the key in it, and then tell it what to add:" }
+                    code .secret.message { (briefing(app, k)) }
+                }
             }
             form .inline.panel method="post" {
-                (csrf(&a.0))
+                (csrf(user))
                 label .field { span { "What is it for?" } input name="name" required maxlength="80"; }
                 label .field.short { span { "Works for" } select name="days" { option value="30" { "30 days" } option value="90" { "90 days" } option value="365" { "1 year" } } }
-                label .field { span { "Access" } select name="access" {
-                    option value="standard" { "Standard: titles, trackers and logos" }
-                    option value="full" { "Full: also people, keys and settings" }
-                } }
+                @if user.admin {
+                    label .field { span { "Access" } select name="access" {
+                        option value="standard" { "Standard: titles, trackers and logos" }
+                        option value="full" { "Full: also people, keys and settings" }
+                    } }
+                }
                 button .main name="do" value="add" { "Create key" }
             }
-            p .soft { "A key also stops working if its owner goes " (KEY_OWNER_LIMIT / 86400) " days without signing in. Anyone holding a full key can add administrators, so keep those short-lived and revoke them when you're done." }
+            p .soft {
+                "Anyone who has the key can use it, so revoke it when you're done. A key also stops working if its owner goes " (KEY_OWNER_LIMIT / 86400) " days without signing in."
+                @if user.admin { " A full key can even add administrators, so keep those short-lived." }
+            }
             @if !rows.is_empty() {
                 ul .list.panel {
                     @for r in &rows {
                         li .row {
-                            span .what { strong { (text(r, "name")) } small { (text(r, "owner")) " · last used " (date(int(r, "used"))) } }
+                            span .what { strong { (text(r, "name")) } small { @if user.admin { (text(r, "owner")) " · " } "last used " (date(int(r, "used"))) } }
                             @if text(r, "access") == "full" { span .tag { "Full access" } }
                             span .tag { @if int(r, "expires") < now() { "Expired" } @else { "Until " (date(int(r, "expires")).get(..10).unwrap_or_default()) } }
-                            (row_button(&a.0, "/admin/keys", "revoke", &text(r, "id"), "Revoke"))
+                            (row_button(user, "/admin/keys", "revoke", &text(r, "id"), "Revoke"))
                         }
                     }
                 }
@@ -596,13 +630,12 @@ async fn keys_page(app: &App, a: &Admin, fresh: Option<&str>) -> Res<Html<String
 }
 
 pub async fn change_keys(State(app): AppState, s: Submitted) -> Res<Response> {
-    let s = s.admin()?;
     if s.form.get("do") == "revoke" {
         app.revoke_key(&s.user, s.form.get("id")).await?;
         return Ok(Redirect::to("/admin/keys").into_response());
     }
     let key = app.new_key(&s.user, s.form.get("name"), s.form.get("days").parse().unwrap_or(0), s.form.get("access") == "full").await?;
-    Ok(keys_page(&app, &Admin(s.user), Some(&key)).await?.into_response())
+    Ok(keys_page(&app, &s.user, Some(&key)).await?.into_response())
 }
 
 // ---- Settings and storage ----
