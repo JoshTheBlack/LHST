@@ -113,6 +113,7 @@ pub async fn page(State(app): State<Arc<App>>, user: User, Path(year): Path<i64>
                     (csrf(&user))
                     input type="hidden" name="next" value=(q.next);
                     p { "This adds " (year) " with the same views, fields and page layout as every other year. Nothing needs copying." }
+                    @if app.in_step().await? { p .soft { "It will only exist in this app. Titles in it aren't sent to Notion." } }
                     button .main { "Add " (year) }
                 }
             },

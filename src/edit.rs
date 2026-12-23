@@ -73,7 +73,7 @@ pub fn current(e: &Entry, fields: &[Field]) -> Values {
     fields.iter().filter_map(|f| Some((f.name.clone(), value(f)?))).collect()
 }
 
-fn same_video(a: &str, b: &str) -> bool {
+pub fn same_video(a: &str, b: &str) -> bool {
     a == b || youtube_key(a).is_some_and(|k| youtube_key(b) == Some(k))
 }
 
@@ -124,7 +124,7 @@ impl App {
     }
 
     /// The icon for a platform, or nothing when the title should keep the one it has.
-    async fn platform_icon(&self, category: &str, platform: &str) -> Option<Value> {
+    pub async fn platform_icon(&self, category: &str, platform: &str) -> Option<Value> {
         let logo = self.platform_logo(category, platform).await?;
         self.icon_from(logo, category).await.map_err(|f| f.log()).ok()
     }
@@ -206,15 +206,8 @@ impl App {
             let mut k = self.own_title(&e.row.page_id).await?;
             for (name, v) in &new_values {
                 k.set(name, v);
-                // Remembered, so TMDB's value is offered but never ticked by default.
-                k.by_hand.retain(|h| h != name);
-                let theirs = k.seen.as_ref().map(|s| flat(s.get(name))).unwrap_or_default();
-                if theirs != flat(Some(v)) {
-                    k.by_hand.push(name.clone());
-                }
+                k.settled_by_hand(name);
             }
-            let have = k.values();
-            k.updates.retain(|n, v| flat(have.get(n)) != flat(Some(v)));
             k.videos.retain(|v| !gone.iter().any(|(_, g)| g == v));
             k.videos.extend(added);
             if let Some(c) = body.get("cover") {

@@ -8,7 +8,7 @@ The Lorehounds' calendar of shows and movies. Anyone can browse it. Editors sear
 - Every field can be edited in place, with a trash to undo mistakes.
 - Sign-in through any OpenID Connect provider, limited to people on the app's own list.
 - SQLite by default; MySQL, MariaDB and PostgreSQL are supported, with a copy-and-switch option in Settings. Pictures can go to any S3 storage.
-- Everything can be copied over from a Notion tracker, with Notion kept as a way back.
+- Everything can be copied over from a Notion tracker, which is then kept in step until you turn it off.
 - The container holds one static binary and runs as a non-root user. The only scripts are one small file and a copy of [SortableJS](https://github.com/SortableJS/Sortable) kept in this repository. Nothing is loaded from elsewhere.
 
 ## Run it
@@ -46,8 +46,10 @@ An installation that has been using Notion trackers goes on doing so until an ad
 
 1. Go to **Settings → Move out of Notion** and copy everything. This only reads from Notion, and can be repeated.
 2. Read the notes it gives you, then switch. Browse opens to the public at this point.
-3. The same page can switch back to Notion. Changes made in the app are kept, but aren't sent to Notion.
-4. Once you're sure, remove the Notion key.
+3. Make changes in the app from then on. They reach Notion within a minute, and changes made in Notion arrive within a few minutes. If the same field changed in both, the app's version stays. The same page lists anything Notion hasn't accepted, and can switch back to working in Notion.
+4. Once you're finished with Notion, turn it off on that page. The app sends what is still waiting, then deletes its Notion key. This can't be undone. If the key is in `.env`, remove it there too.
+
+What is kept in step: titles, their fields, artwork and videos, and removing or restoring them. Text on a title's page is only copied from Notion. Logos, views, the page layout, new fields, looked-up air times and years started in the app stay in the app.
 
 ## Invitations
 

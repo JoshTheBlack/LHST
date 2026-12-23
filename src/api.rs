@@ -19,6 +19,7 @@ use crate::{
     pictures::Bucket,
     refresh::{Waiting, Why},
     store::{Column, Episode},
+    sync::Report,
     tmdb::{Hit, Kind, Season},
     tracker::{Added, Draft, NewEntry, Tracker, Values},
 };
@@ -184,6 +185,7 @@ pub fn router() -> (axum::Router<Arc<App>>, utoipa::openapi::OpenApi) {
         .routes(routes!(restore, delete_for_good))
         .routes(routes!(import_state, start_import))
         .routes(routes!(where_titles_live))
+        .routes(routes!(notion_state, notion_now, notion_off))
         .routes(routes!(picture_storage, set_picture_storage))
         .routes(routes!(move_pictures))
         .split_for_parts()
@@ -1035,11 +1037,42 @@ async fn start_import(State(app): AppState, FullKey(u): FullKey) -> Reply<Progre
     Ok(Json(app.import_progress()))
 }
 
-/// Switch between the app's own storage and Notion. Full access.
+/// Switch between the app's own storage and Notion. After switching to the app, Notion is kept in step until it is turned off. Full access.
 #[utoipa::path(put, path = "/api/v1/titles-in", request_body = Home, responses((status = 204), (status = 400, body = Problem), (status = 403, body = Problem)))]
 async fn where_titles_live(State(app): AppState, FullKey(u): FullKey, body: Body<Home>) -> Done {
     let Json(b) = body?;
     app.switch(&u, b.in_app).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct Anyway {
+    /// Turn Notion off even if some changes can't be sent to it.
+    #[serde(default)]
+    anyway: bool,
+}
+
+/// Whether Notion is being kept in step, and which changes it doesn't have yet. Full access.
+#[utoipa::path(get, path = "/api/v1/notion", responses((status = 200, body = Report), (status = 403, body = Problem)))]
+async fn notion_state(State(app): AppState, _u: FullKey) -> Reply<Report> {
+    Ok(Json(app.sync_report().await?))
+}
+
+/// Exchange changes with Notion now. On an app that moved out of Notion before it could do this, it also starts keeping Notion in step, and what is in the app replaces what is in Notion. Full access.
+#[utoipa::path(post, path = "/api/v1/notion", responses((status = 200, body = Report), (status = 400, body = Problem), (status = 403, body = Problem)))]
+async fn notion_now(State(app): AppState, FullKey(u): FullKey) -> Reply<Report> {
+    if !app.in_step().await? {
+        app.start_sync(&u).await?;
+    }
+    app.catch_up(true, true).await?;
+    Ok(Json(app.sync_report().await?))
+}
+
+/// Turn Notion off for good, after sending it what is still waiting, and delete the Notion key. This can't be undone. Full access.
+#[utoipa::path(delete, path = "/api/v1/notion", params(Anyway), responses((status = 204), (status = 400, body = Problem), (status = 403, body = Problem), (status = 409, body = Problem)))]
+async fn notion_off(State(app): AppState, FullKey(u): FullKey, Query(q): Query<Anyway>) -> Done {
+    app.stop_notion(&u, q.anyway).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

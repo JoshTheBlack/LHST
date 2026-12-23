@@ -77,6 +77,9 @@ pub fn id_from_link(link: &str) -> Option<String> {
 /// Fields a database must have for titles to be added to it.
 pub const NEEDED: [&str; 5] = ["Title", "Category", "Air Dates", "Quarter", "Studio/Platform"];
 
+/// Said when one page is missing, as opposed to Notion being out of reach.
+pub const MISSING: &str = "Notion can't find that page, or the app's connection hasn't been given access to it.";
+
 /// A tracker the Notion key can reach that isn't connected yet.
 #[derive(Clone, Serialize, ToSchema)]
 pub struct Available {
@@ -108,9 +111,9 @@ impl App {
                 Fail::new(504, "Notion did not answer. It may still have saved the change, so check the tracker before trying again.").detail(crate::error::cause(e))
             })?;
             let status = r.status().as_u16();
-            if status == 429 && attempt < 2 {
+            if status == 429 && attempt < 5 {
                 let wait = r.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).unwrap_or(1u64);
-                tokio::time::sleep(Duration::from_secs(wait.min(10))).await;
+                tokio::time::sleep(Duration::from_secs(wait.clamp(1, 20))).await;
                 continue;
             }
             let body: Value = r.json().await.unwrap_or_default();
@@ -118,7 +121,7 @@ impl App {
             return match status {
                 200..=299 => Ok(body),
                 401 => Err(Fail::new(502, "Notion rejected the key. An administrator needs to update it under Settings.")),
-                403 | 404 => Err(Fail::new(502, "Notion can't find that page, or the app's connection hasn't been given access to it.").detail(why)),
+                403 | 404 => Err(Fail::new(502, MISSING).detail(why)),
                 400 => Err(Fail::new(400, format!("Notion did not accept that: {why}"))),
                 429 => Err(Fail::new(503, "Notion is busy. Please try again in a minute.")),
                 _ => Err(Fail::new(502, "Notion had a problem. Please try again shortly.").detail(format!("{status} {why}"))),
@@ -213,11 +216,11 @@ impl App {
         Ok(out)
     }
 
-    pub async fn upload_png(&self, name: &str, png: Vec<u8>) -> Res<String> {
-        let up = self.notion_post("file_uploads", &json!({"filename": name, "content_type": "image/png"})).await?;
-        let id = s(&up["id"]).ok_or_else(|| Fail::new(502, "Notion did not accept the logo."))?;
+    pub async fn upload(&self, name: &str, mime: &str, bytes: Vec<u8>) -> Res<String> {
+        let up = self.notion_post("file_uploads", &json!({"filename": name, "content_type": mime})).await?;
+        let id = s(&up["id"]).ok_or_else(|| Fail::new(502, "Notion did not accept the picture."))?;
         self.notion_send(|c| {
-            let part = reqwest::multipart::Part::bytes(png.clone()).file_name(name.to_string()).mime_str("image/png").expect("a valid media type");
+            let part = reqwest::multipart::Part::bytes(bytes.clone()).file_name(name.to_string()).mime_str(mime).expect("a valid media type");
             c.post(format!("https://api.notion.com/v1/file_uploads/{id}/send")).multipart(reqwest::multipart::Form::new().part("file", part))
         })
         .await?;

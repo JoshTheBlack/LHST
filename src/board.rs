@@ -431,6 +431,10 @@ impl App {
             // The app's own videos have no ID besides their address.
             return Ok(self.own_title(page_id).await?.videos.into_iter().map(|u| (u.clone(), u)).collect());
         }
+        self.notion_videos(page_id).await
+    }
+
+    pub async fn notion_videos(&self, page_id: &str) -> Res<Vec<(String, String)>> {
         Ok(videos(&self.blocks(page_id, 0, &mut PAGE_BUDGET.clone()).await?))
     }
 
@@ -537,7 +541,7 @@ fn videos(blocks: &[Block]) -> Vec<(String, String)> {
 }
 
 /// The address of a player, for the sites whose players may be shown here.
-fn player(link: &str) -> Option<String> {
+pub fn player(link: &str) -> Option<String> {
     if let Some(k) = youtube_key(link) {
         return Some(format!("https://www.youtube-nocookie.com/embed/{k}"));
     }

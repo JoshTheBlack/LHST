@@ -17,6 +17,7 @@ mod pages;
 mod pictures;
 mod refresh;
 mod store;
+mod sync;
 mod tmdb;
 mod tracker;
 mod year;
@@ -39,7 +40,7 @@ use std::{
     sync::{Arc, Mutex as SyncMutex, RwLock, atomic::AtomicBool},
     time::{Duration, Instant},
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
 /// Attached to a response whose page shows things from other sites, which the browser otherwise refuses.
 #[derive(Clone, Default)]
@@ -70,6 +71,13 @@ pub struct App {
     /// Whether titles live in this app rather than in Notion.
     own: AtomicBool,
     import: SyncMutex<import::Progress>,
+    /// What the app knows about keeping Notion in step.
+    sync: SyncMutex<sync::State>,
+    syncing: Mutex<()>,
+    /// Rung whenever a title is saved here.
+    changed: Notify,
+    /// Rung when someone wants Notion read now.
+    look_now: Notify,
 }
 
 impl App {
@@ -242,11 +250,16 @@ async fn run() -> Result<(), String> {
         storage_http: auth::client(false),
         own: Default::default(),
         import: Default::default(),
+        sync: Default::default(),
+        syncing: Default::default(),
+        changed: Default::default(),
+        look_now: Default::default(),
     });
     let say = |e: Fail| format!("{} ({})", e.message, e.detail);
     app.find_titles().await.map_err(say)?;
     app.gather_logos().await.unwrap_or_else(|f| f.log());
     tokio::spawn(refresh::keep_up(app.clone()));
+    tokio::spawn(sync::keep_in_step(app.clone()));
     if cfg!(feature = "dev-login") {
         tracing::warn!("DEVELOPMENT BUILD: anyone who can reach this app is signed in as an administrator");
     }

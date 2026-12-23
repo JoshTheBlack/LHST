@@ -163,6 +163,25 @@ impl Title {
         }
     }
 
+    /// Sets a value that a person chose somewhere else, formatting and all.
+    pub fn take(&mut self, name: &str, value: Option<&Kept>) {
+        match value {
+            Some(v) => self.data.insert(name.into(), v.clone()),
+            None => self.data.remove(name),
+        };
+        self.settled_by_hand(name);
+    }
+
+    /// Remembers that a person decided on a field's value, so TMDB's is offered but never ticked by default.
+    pub fn settled_by_hand(&mut self, name: &str) {
+        let have = self.values();
+        self.by_hand.retain(|h| h != name);
+        if self.seen.as_ref().map(|s| flat(s.get(name))).unwrap_or_default() != flat(have.get(name)) {
+            self.by_hand.push(name.into());
+        }
+        self.updates.retain(|n, v| flat(have.get(n)) != flat(Some(v)));
+    }
+
     pub fn start(&self) -> Option<jiff::civil::Date> {
         match self.data.get("Air Dates") {
             Some(Kept::Plain(Content::Range { start, .. })) => start.parse().ok(),
@@ -232,7 +251,7 @@ impl Title {
 }
 
 /// A date and Eastern time together, with the right offset for that day of the year.
-fn at(date: &str, time: &str) -> Option<String> {
+pub fn at(date: &str, time: &str) -> Option<String> {
     let when = format!("{date}T{time}:00").parse::<jiff::civil::DateTime>().ok()?;
     let zone = crate::board::eastern();
     let seconds = zone.to_offset(zone.to_timestamp(when).ok()?).seconds();
@@ -594,6 +613,7 @@ impl App {
         if changed == 0 && self.db().row("SELECT id FROM titles WHERE id = ?", vals![&t.id]).await?.is_none() {
             self.db().run("INSERT INTO titles (source, item, data, facts, episodes, cover, icon, videos, notes, by_hand, seen, updates, ignored, created, checked, removed, id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", v).await?;
         }
+        self.changed.notify_one();
         Ok(())
     }
 
@@ -609,6 +629,7 @@ impl App {
     /// Puts a title in the trash or takes it back out.
     pub async fn throw_away(&self, id: &str, yes: bool) -> Res<()> {
         self.db().run("UPDATE titles SET removed = ? WHERE id = ?", vals![if yes { now() } else { 0 }, id]).await?;
+        self.changed.notify_one();
         Ok(())
     }
 
@@ -630,11 +651,13 @@ impl App {
 
     /// Deletes one title in the trash for good, or everything in it.
     pub async fn empty_trash(&self, by: &User, id: Option<&str>) -> Res<u64> {
+        self.before_deleting(id).await?;
         let gone = match id {
             Some(id) => self.db().run("DELETE FROM titles WHERE removed > 0 AND id = ?", vals![id]).await?,
             None => self.db().run("DELETE FROM titles WHERE removed > 0", &[]).await?,
         };
         if gone > 0 {
+            self.forget_deleted().await?;
             self.record(&by.name, &format!("Deleted {gone} from the trash for good")).await;
         }
         Ok(gone)

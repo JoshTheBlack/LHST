@@ -104,6 +104,11 @@ const TABLES: &[Table] = &[
         ],
         "PRIMARY KEY (id)",
     ),
+    (
+        "notion_pages",
+        &[("title", Key), ("page", Key), ("source", Key), ("ours", Text), ("theirs", Text), ("gone", Int), ("edited", Key), ("looked", Int), ("problem", Text), ("tried", Int)],
+        "PRIMARY KEY (title)",
+    ),
     ("pictures", &[("id", Key), ("mime", Key), ("place", Key), ("data", Text), ("size", Int), ("created", Int)], "PRIMARY KEY (id)"),
     ("activity", &[("id", Key), ("happened", Int), ("who", Key), ("what", Text)], "PRIMARY KEY (id)"),
 ];

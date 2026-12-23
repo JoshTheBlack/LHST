@@ -1,11 +1,12 @@
 //! Copying everything out of Notion, once.
 //!
 //! Nothing in Notion is changed, and the app keeps reading from Notion until an administrator says
-//! to switch. Until then the copy can be made again as often as anyone likes.
+//! to switch. Until then the copy can be made again as often as anyone likes. After the switch,
+//! `sync.rs` keeps both sides alike until Notion is turned off.
 
 use crate::{
     App,
-    auth::{Admin, Submitted, User},
+    auth::{Admin, Submitted, User, now},
     board::{self, Filter, Sort, View, decoded},
     db::text,
     error::{Fail, Res},
@@ -14,6 +15,7 @@ use crate::{
     notion::runs,
     pages::{csrf, page},
     store::{Column, Kept, Title},
+    sync::{Link, Report, Side},
     tmdb::{list, s},
     tracker::{Content, OTHER},
 };
@@ -21,7 +23,7 @@ use axum::{
     extract::State,
     response::{IntoResponse, Redirect, Response},
 };
-use maud::html;
+use maud::{Html as Markup, html};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -93,6 +95,25 @@ fn value(p: &Value) -> Option<(Kept, Option<String>)> {
         "checkbox" => (*v == true).then(|| (Kept::Plain(Content::One("true".into())), None)),
         _ => None,
     }
+}
+
+/// Every value on a page that this app could keep. A time of day becomes a value of its own.
+pub fn read_values(page: &Value) -> BTreeMap<String, Kept> {
+    let mut out = BTreeMap::new();
+    for (name, p) in page["properties"].as_object().into_iter().flatten() {
+        let Some((v, time)) = value(p) else { continue };
+        out.insert(name.clone(), v);
+        if let Some(time) = time.filter(|_| name == "Air Dates") {
+            out.insert("Air Time".into(), Kept::Plain(Content::One(time)));
+        }
+    }
+    out
+}
+
+/// What identifies a page's cover. The address of an uploaded one is signed anew each time, and only its path stays.
+pub fn cover_key(page: &Value) -> String {
+    let file = || s(&page["cover"]["file"]["url"]).map(|u| u.split('?').next().unwrap_or_default().to_string());
+    s(&page["cover"]["external"]["url"]).or_else(file).unwrap_or_default()
 }
 
 /// One condition from Notion, if this app has the same kind.
@@ -256,7 +277,7 @@ impl App {
         self.step(|p| (p.step, p.total) = ("Copying titles and artwork".into(), raw_rows.len()));
         let items: HashMap<String, String> =
             self.db().rows("SELECT page_id, item FROM entries WHERE page_id <> ''", &[]).await?.iter().map(|r| (text(r, "page_id"), text(r, "item"))).collect();
-        let mut titles = vec![];
+        let (mut titles, mut links) = (vec![], vec![]);
         // The pictures titles use as icons, by platform, for platforms with no logo of their own.
         let mut icons: BTreeMap<String, HashMap<String, (usize, String)>> = BTreeMap::new();
         let (mut moved, mut lost) = (vec![], 0);
@@ -265,29 +286,19 @@ impl App {
             x.id = s(&r["id"]).unwrap_or(x.id);
             x.item = items.get(&x.id).cloned().unwrap_or_default();
             x.created = r["created_time"].as_str().and_then(|c| c.parse::<jiff::Timestamp>().ok()).map_or(x.created, |c| c.as_second());
-            for (name, p) in r["properties"].as_object().into_iter().flatten() {
-                let Some((v, time)) = value(p).filter(|_| columns.iter().any(|c: &Column| c.name == *name)) else { continue };
-                x.data.insert(name.clone(), v);
-                if let Some(time) = time.filter(|_| name == "Air Dates") {
-                    x.set("Air Time", &Content::One(time));
-                    x.by_hand.push("Air Time".into());
-                }
+            let there = read_values(r);
+            x.data = there.clone();
+            x.data.retain(|n, _| n == "Air Time" || columns.iter().any(|c: &Column| c.name == *n));
+            if x.data.contains_key("Air Time") {
+                x.by_hand.push("Air Time".into());
             }
             let title = x.one("Title");
 
-            if let Some(u) = s(&r["cover"]["external"]["url"]).filter(|u| u.starts_with("https://")) {
-                // TMDB is meant to be linked to. Artwork on other sites can vanish, and tells them who is looking.
-                x.cover = match u.starts_with("https://image.tmdb.org/") {
-                    true => u,
-                    false => self.keep_from_notion(&u).await.unwrap_or(u),
-                };
-            } else if let Some(u) = s(&r["cover"]["file"]["url"]) {
-                match self.keep_from_notion(&u).await {
-                    Ok(p) => x.cover = p,
-                    Err(f) => {
-                        f.log();
-                        self.step(|p| p.notes.push(format!("The artwork of “{title}” couldn't be copied: {}", f.message)));
-                    }
+            match self.keep_cover(r).await {
+                Ok(c) => x.cover = c,
+                Err(f) => {
+                    f.log();
+                    self.step(|p| p.notes.push(format!("The artwork of “{title}” couldn't be copied: {}", f.message)));
                 }
             }
 
@@ -304,17 +315,22 @@ impl App {
                 _ => {}
             }
 
-            let (videos, mut notes, left) = board::sorted_out(self.blocks(&x.id, 0, &mut 20).await?);
-            lost += left;
-            x.videos = videos;
-            for u in board::pictures_in(&mut notes) {
-                if let Ok(p) = self.keep_from_notion(u).await {
-                    *u = p;
-                }
-            }
-            if !notes.is_empty() {
-                x.notes = serde_json::to_string(&notes).unwrap_or_default();
-            }
+            let looked = now();
+            let body = self.read_body(&x.id).await?;
+            lost += body.lost;
+            x.notes = body.notes(&[]);
+            x.videos = body.videos;
+            // As it was in Notion, so that anything put right below counts as a change to send there later.
+            links.push(Link {
+                title: x.id.clone(),
+                page: x.id.clone(),
+                source: t.source.clone(),
+                ours: Side { data: x.data.clone(), cover: x.cover.clone(), videos: x.videos.clone() },
+                theirs: Side { data: there, cover: cover_key(r), videos: x.videos.clone() },
+                edited: s(&r["last_edited_time"]).unwrap_or_default(),
+                looked,
+                ..Default::default()
+            });
 
             // Titles filed under TBD that do have a date.
             if x.start().is_some() && matches!(x.one("Quarter").as_str(), "" | "TBD") {
@@ -336,6 +352,7 @@ impl App {
         for t in &titles {
             self.save_title(t).await?;
         }
+        self.replace_links(&links).await?;
         self.fill_in().await?;
         let count = titles.len();
         self.step(|p| {
@@ -350,7 +367,19 @@ impl App {
         Ok(())
     }
 
-    async fn keep_from_notion(&self, url: &str) -> Res<String> {
+    /// A page's cover in the form this app keeps it, or nothing if it has none.
+    pub async fn keep_cover(&self, page: &Value) -> Res<String> {
+        if let Some(u) = s(&page["cover"]["external"]["url"]).filter(|u| u.starts_with("https://")) {
+            // TMDB is meant to be linked to. Artwork on other sites can vanish, and tells them who is looking.
+            return Ok(if u.starts_with("https://image.tmdb.org/") { u } else { self.keep_from_notion(&u).await.unwrap_or(u) });
+        }
+        match s(&page["cover"]["file"]["url"]) {
+            Some(u) => self.keep_from_notion(&u).await,
+            None => Ok(String::new()),
+        }
+    }
+
+    pub async fn keep_from_notion(&self, url: &str) -> Res<String> {
         let bytes = self.fetch_picture(url).await?;
         self.save_picture(logos::lighter(bytes)).await
     }
@@ -389,6 +418,9 @@ impl App {
         if own && self.db().row("SELECT id FROM titles WHERE removed = 0", &[]).await?.is_none() {
             return Err(Fail::bad("Copy everything from Notion first."));
         }
+        if !own && self.notion_is_off().await? {
+            return Err(Fail::bad("Notion was turned off for good."));
+        }
         if !own && self.setting("notion_token").await?.is_none() {
             return Err(Fail::bad("There is no Notion key any more, so there is nothing to go back to."));
         }
@@ -397,10 +429,40 @@ impl App {
         }
         if own {
             self.fill_in().await?;
+            if self.trackers().await?.iter().any(|t| !t.source.starts_with("own:")) && !self.notion_is_off().await? {
+                self.save_setting("notion_sync", "on").await?;
+            }
+        } else if let Err(f) = self.catch_up(false, true).await {
+            // Whatever didn't get through is remembered, and sent if the app is ever switched to again.
+            f.log();
         }
+        // Waits for anything on its way to Notion.
+        let _only = self.syncing.lock().await;
         self.use_own(own).await?;
+        self.look_now.notify_one();
         self.record(&by.name, if own { "Switched to the app's own storage" } else { "Switched back to Notion" }).await;
         Ok(())
+    }
+}
+
+fn in_step(user: &User, r: &Report) -> Markup {
+    html! {
+        div .panel {
+            h2 { "Notion" small { @if r.problem.is_some() { "Can't be reached" } @else if r.waiting.is_empty() { "In step" } @else { (r.waiting.len()) " waiting" } } }
+            @if let Some(p) = &r.problem { p .notice.bad role="alert" { (p) " Changes are kept, and sent once this is fixed." } }
+            p { "Changes made here reach Notion within a minute. Changes made in Notion arrive here within a few minutes. If the same field changed in both, the one made here stays." }
+            p .soft { "Logos, views, the page layout, new fields and air times are only kept here." @if r.only_here > 0 { " So are " (r.only_here) " titles in years that were started in this app." } }
+            @if !r.waiting.is_empty() {
+                details open[r.waiting.iter().any(|w| w.why.is_some())] { summary { "Not in Notion yet: " (r.waiting.len()) }
+                    ul { @for w in r.waiting.iter().take(50) { li { a href={ "/title/" (w.page_id) } { (w.title) } @if let Some(y) = &w.why { ": " (y) } } } }
+                }
+            }
+            p .soft { @if let Some(l) = &r.last { "Last read " (board::dated(l)) "." } @else { "Not read since the app started." } }
+            form method="post" {
+                (csrf(user))
+                button name="do" value="sync" { "Check Notion now" }
+            }
+        }
     }
 }
 
@@ -408,6 +470,8 @@ pub async fn show(State(app): State<Arc<App>>, a: Admin) -> Res<Response> {
     let p = app.import_progress();
     let kept = app.db().rows("SELECT id FROM titles WHERE removed = 0", &[]).await?.len();
     let connected = app.setting("notion_token").await?.is_some();
+    let sync = app.sync_report().await?;
+    let from_notion = app.trackers().await?.iter().any(|t| !t.source.starts_with("own:"));
     let place = if app.bucket().await?.is_some() { "your S3 storage" } else { "the database, because no S3 storage is set up" };
     let body = html! {
         h1 { "Where titles live" }
@@ -429,13 +493,35 @@ pub async fn show(State(app): State<Arc<App>>, a: Admin) -> Res<Response> {
             @if app.own() {
                 div .panel {
                     h2 { "Titles are kept in this app" small { (kept) } }
-                    p { "Notion isn't read or changed." }
-                    @if connected {
-                        details { summary { "Go back to Notion" }
-                            p { "The app would read and change Notion again. Changes made here since the copy are kept, but don't show while Notion is in use, and are never sent to Notion." }
-                            form method="post" { (csrf(&a.0)) button name="do" value="notion" { "Use Notion again" } }
+                    @if sync.state == "on" { p { "This is where to make changes. Notion follows along until you turn it off." } }
+                    @else { p { "Notion isn't read or changed." @if sync.state == "off" && connected { " NOTION_TOKEN is still in the server's configuration, and can be removed from it." } } }
+                }
+                @if sync.state == "on" { (in_step(&a.0, &sync)) }
+                @if sync.state == "never" && connected && from_notion {
+                    div .panel {
+                        h2 { "Keep Notion in step" }
+                        p { "The app can send its changes to Notion, and pick up changes made there. Where the two differ at the start, what is here replaces what is in Notion." }
+                        form method="post" { (csrf(&a.0)) button .main name="do" value="start" { "Start keeping Notion in step" } }
+                    }
+                }
+                @if sync.state != "off" && from_notion {
+                    div .panel {
+                        h2 { "Finished with Notion?" }
+                        details { summary { "Turn Notion off for good" }
+                            p { "The app sends what is still waiting, then stops reading and changing Notion and deletes its Notion key. Your Notion pages stay as they are. This can't be undone." }
+                            form method="post" {
+                                (csrf(&a.0))
+                                label .tick { input type="checkbox" name="sure" value="yes" required; span { "I understand this can't be undone" } }
+                                label .tick { input type="checkbox" name="anyway" value="yes"; span { "Turn it off even if some changes can't be sent" } }
+                                button name="do" value="off" { "Turn Notion off" }
+                            }
                         }
-                        p .soft { "When you're sure you won't, remove the Notion key under " a href="/admin/settings" { "Settings" } "." }
+                        @if connected {
+                            details { summary { "Go back to working in Notion" }
+                                p { "The app would show and change Notion directly again. " @if sync.state == "on" { "Changes made here have been sent there, apart from any listed as waiting." } @else { "Changes made here are kept, but aren't in Notion." } }
+                                form method="post" { (csrf(&a.0)) button name="do" value="notion" { "Use Notion again" } }
+                            }
+                        }
                     }
                 }
             } @else {
@@ -450,7 +536,7 @@ pub async fn show(State(app): State<Arc<App>>, a: Admin) -> Res<Response> {
                     h2 { "2. Switch" }
                     @if kept == 0 { p .soft { "Once there's a copy, you can start using it here." } }
                     @else {
-                        p { "The app stops using Notion, and Browse opens to everyone without signing in. Changes made in Notion after the copy aren't picked up, so copy again first if there were any." }
+                        p { "Titles are then changed here, and Browse opens to everyone without signing in. Notion is kept in step from then on, in both directions, until you turn it off." }
                         form method="post" { (csrf(&a.0)) button .main name="do" value="own" { "Use the copy" } }
                     }
                 }
@@ -470,6 +556,14 @@ pub async fn change(State(app): State<Arc<App>>, s: Submitted) -> Res<Redirect> 
         "copy" => app.start_import(&s.user).await?,
         "own" => app.switch(&s.user, true).await?,
         "notion" => app.switch(&s.user, false).await?,
+        "start" => app.start_sync(&s.user).await?,
+        "sync" => {
+            // Shown on the page as well, where it stays until it is fixed.
+            if let Err(f) = app.catch_up(true, true).await {
+                f.log();
+            }
+        }
+        "off" if s.form.get("sure") == "yes" => app.stop_notion(&s.user, s.form.get("anyway") == "yes").await?,
         _ => return Err(Fail::bad("The form was not understood.")),
     }
     Ok(Redirect::to("/admin/titles"))

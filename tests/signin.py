@@ -203,7 +203,7 @@ check("listing never shows keys", "lhst_" not in api("GET", "keys").text)
 png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
 guarded = [("GET", "people", None), ("POST", "people", {"email": "z@example.com", "admin": True}), ("PATCH", "people/x", {"admin": True}), ("DELETE", "people/x", None), ("POST", "people/x/invitation", {"email": False}),
            ("DELETE", "people/x/invitation", None), ("GET", "keys", None), ("POST", "keys", {"name": "x", "days": 30, "full_access": True}), ("DELETE", "keys/x", None), ("GET", "settings", None),
-           ("PUT", "settings/tmdb_key", {"value": "x"}), ("POST", "storage", {"url": "postgres://x"}), ("GET", "activity", None), ("GET", "import", None), ("POST", "import", None), ("PUT", "titles-in", {"in_app": False}),
+           ("PUT", "settings/tmdb_key", {"value": "x"}), ("POST", "storage", {"url": "postgres://x"}), ("GET", "activity", None), ("GET", "import", None), ("POST", "import", None), ("PUT", "titles-in", {"in_app": False}), ("GET", "notion", None), ("POST", "notion", None), ("DELETE", "notion", None),
            ("GET", "pictures/storage", None), ("PUT", "pictures/storage", {"endpoint": "http://x", "bucket": "x", "region": "x", "key": "x", "secret": "x"}), ("POST", "pictures/move", {"to_s3": True}), ("DELETE", "trash", None), ("DELETE", "trash/x", None)]
 for m, p, b in guarded: check(f"standard key refused: {m} {p}", api(m, p, L, json=b).status_code == 403)
 spec = requests.get(APP + "/api/openapi.json").json()["paths"]
@@ -254,12 +254,14 @@ check("storage is tried before it's saved", api("PUT", "pictures/storage", json=
 # Notion stays available as the way back
 check("no way back without a key", api("PUT", "titles-in", json={"in_app": False}).status_code == 400)
 api("PUT", "settings/notion_token", json={"value": "none"})
+check("Notion is only kept in step when titles came from it", api("GET", "notion").json()["state"] == "never" and api("POST", "notion").status_code == 400)
 check("nor while a year exists only here", api("PUT", "titles-in", json={"in_app": False}).status_code == 400)
 api("DELETE", "entries/" + pid, L); api("DELETE", "trackers/" + y26, L)
 y27 = api("POST", "years/2027", L, json={}).json()[0]["id"]
 check("titles outlive their year", api("POST", "trash/" + pid, L).status_code == 204 and [x["page_id"] for x in api("GET", "entries?tracker=" + y27, L).json()] == [pid])
 api("DELETE", "entries/" + pid, L); api("DELETE", "trackers/" + y27, L)
 check("Notion can be used again, and then Browse is closed", api("PUT", "titles-in", json={"in_app": False}).status_code == 204 and requests.get(APP + "/", allow_redirects=False).status_code == 303 and inside(e))
+check("Notion can't be turned off while titles are in it", api("DELETE", "notion").status_code == 400 and post(a, "/admin/titles", csrf=t, do="off").status_code == 400)
 check("layout belongs to the app's own storage", api("GET", "views", L).status_code == 400 and e.get(APP + "/admin/layout").status_code == 400)
 r = api("POST", "trackers", L, json={"link": "https://team.notion.site/2026showtracker", "year": 2026})
 check("a public address explains itself", r.status_code == 400 and "public web address" in r.text)

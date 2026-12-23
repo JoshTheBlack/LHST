@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 use utoipa::ToSchema;
 
 /// Notion rejects any single piece of text longer than this.
-const CHUNK: usize = 2000;
+pub const CHUNK: usize = 2000;
 pub const MAX_VIDEOS: usize = 4;
 const MAX_TEXT: usize = 10_000;
 
@@ -791,7 +791,7 @@ impl App {
     pub async fn icon_from(&self, logo: Logo, category: &str) -> Res<Value> {
         Ok(match logo {
             Logo::Emoji { id, .. } => json!({"type": "custom_emoji", "custom_emoji": {"id": id}}),
-            Logo::Png { bytes, .. } => json!({"type": "file_upload", "file_upload": {"id": self.upload_png("logo.png", bytes).await?}}),
+            Logo::Png { bytes, .. } => json!({"type": "file_upload", "file_upload": {"id": self.upload("logo.png", "image/png", bytes).await?}}),
             Logo::None => json!({"type": "emoji", "emoji": if category == "Television" { "📺" } else { "🎬" }}),
         })
     }
