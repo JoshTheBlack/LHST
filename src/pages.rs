@@ -457,7 +457,7 @@ fn entry_inputs(user: &User, kind: Kind, id: u64, season: Option<u32>) -> Markup
 }
 
 /// Lets the page show YouTube's thumbnails, and one cover that is hosted somewhere other than TMDB.
-fn allow_image(mut r: Response, cover: Option<&str>) -> Response {
+pub fn allow_image(mut r: Response, cover: Option<&str>) -> Response {
     let mut hosts = "https://i.ytimg.com".to_string();
     if let Some(u) = cover.and_then(|c| url::Url::parse(c).ok()).filter(|u| u.scheme() == "https") {
         hosts = format!("{hosts} {}", u.origin().ascii_serialization());

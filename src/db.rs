@@ -110,6 +110,7 @@ const TABLES: &[Table] = &[
         "PRIMARY KEY (title)",
     ),
     ("pictures", &[("id", Key), ("mime", Key), ("place", Key), ("data", Text), ("size", Int), ("created", Int)], "PRIMARY KEY (id)"),
+    ("video_names", &[("id", Key), ("name", Text), ("channel", Text), ("gone", Int), ("asked", Int)], "PRIMARY KEY (id)"),
     ("activity", &[("id", Key), ("happened", Int), ("who", Key), ("what", Text)], "PRIMARY KEY (id)"),
 ];
 

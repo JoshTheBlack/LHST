@@ -7,30 +7,33 @@ use crate::{
     App,
     auth::{Editor, Submitted, User, now},
     board::{Mode, dated, title_address, title_view, today},
+    db::{int, text},
     edit::flat,
     error::{Fail, Res},
     model::{Cell, Run},
-    pages::{csrf, page},
+    pages::{allow_image, csrf, page, thumbnail},
     store::{Episode, Title, clock},
     tmdb::{Kind, list, s},
-    tracker::{Content, Tracker, Values},
+    tracker::{Content, Tracker, Values, web_link, youtube_key},
+    vals,
 };
 use axum::{
     extract::{Path, Query, State},
-    response::{Html, IntoResponse, Redirect, Response},
+    response::{IntoResponse, Redirect, Response},
 };
 use jiff::civil::Date;
 use maud::{Html as Markup, html};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering::Relaxed},
     },
     time::Duration,
 };
+use tokio::task::JoinSet;
 use utoipa::ToSchema;
 
 const DAY: i64 = 86400;
@@ -199,12 +202,31 @@ pub struct Offer {
     pub new: Content,
     /// Whether a person set the present value, going against TMDB.
     pub by_hand: bool,
+    /// For trailers, the present one on YouTube.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub now_video: Option<Clip>,
+    /// For trailers, the new one on YouTube.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_video: Option<Clip>,
+}
+
+/// What YouTube says about a video.
+#[derive(Clone, Debug, PartialEq, Serialize, ToSchema)]
+pub struct Clip {
+    pub title: String,
+    pub channel: String,
+    /// Set when it is private, was removed or can't be shown on other sites.
+    pub gone: bool,
 }
 
 impl Title {
     fn waiting(&self) -> Waiting {
         let now = self.values();
-        let changes = self.updates.iter().map(|(f, v)| Offer { field: f.clone(), now: now.get(f).cloned(), new: v.clone(), by_hand: self.by_hand.contains(f) }).collect();
+        let changes = self
+            .updates
+            .iter()
+            .map(|(f, v)| Offer { field: f.clone(), now: now.get(f).cloned(), new: v.clone(), by_hand: self.by_hand.contains(f), now_video: None, new_video: None })
+            .collect();
         Waiting { page_id: self.id.clone(), title: self.one("Title"), season: self.one("Season"), changes }
     }
 }
@@ -369,6 +391,77 @@ impl App {
         Ok(out.into_iter().map(|(_, w)| w).collect())
     }
 
+    /// The waiting updates, with the titles of the trailers in them.
+    pub async fn waiting_with_clips(&self) -> Res<Vec<Waiting>> {
+        let mut all = self.waiting().await?;
+        let key = |v: Option<&Content>| match v {
+            Some(Content::One(link)) => youtube_key(link),
+            _ => None,
+        };
+        fn trailers(all: &mut [Waiting]) -> impl Iterator<Item = &mut Offer> {
+            all.iter_mut().flat_map(|w| &mut w.changes).filter(|o| o.field == "Trailer")
+        }
+        let keys: BTreeSet<String> = trailers(&mut all).flat_map(|o| [key(o.now.as_ref()), key(Some(&o.new))]).flatten().collect();
+        let clips = self.clips(keys).await?;
+        for o in trailers(&mut all) {
+            let find = |k: Option<String>| k.and_then(|k| clips.get(&k).cloned());
+            (o.now_video, o.new_video) = (find(key(o.now.as_ref())), find(key(Some(&o.new))));
+        }
+        Ok(all)
+    }
+
+    /// Titles of YouTube videos, asking YouTube only about those it hasn't been asked about lately. Any it
+    /// doesn't answer for are left out, because a name is never worth failing a page over.
+    async fn clips(&self, keys: BTreeSet<String>) -> Res<BTreeMap<String, Clip>> {
+        // Video IDs that differ only in case are different videos, which not every database can tell apart.
+        let id = |key: &str| crate::crypto::hash(key);
+        let known = self.db().rows("SELECT id, name, channel, gone, asked FROM video_names", &[]).await?;
+        let known: BTreeMap<String, (Clip, i64)> =
+            known.iter().map(|r| (text(r, "id"), (Clip { title: text(r, "name"), channel: text(r, "channel"), gone: int(r, "gone") == 1 }, int(r, "asked")))).collect();
+        let mut out = BTreeMap::new();
+        let mut ask: Vec<String> = vec![];
+        for k in keys {
+            match known.get(&id(&k)) {
+                // Videos come and go, so an old answer is checked again.
+                Some((clip, asked)) if now() - asked < if clip.gone { DAY } else { 30 * DAY } => {
+                    out.insert(k, clip.clone());
+                }
+                _ => ask.push(k),
+            }
+        }
+        for some in ask.chunks(12) {
+            let mut batch = JoinSet::new();
+            for k in some {
+                let (http, k) = (self.http.clone(), k.clone());
+                batch.spawn(async move {
+                    let link = format!("https://www.youtube.com/watch?v={k}");
+                    let r = http.get("https://www.youtube.com/oembed").query(&[("format", "json"), ("url", &link)]).timeout(Duration::from_secs(4)).send().await.ok()?;
+                    let gone = matches!(r.status().as_u16(), 400 | 401 | 403 | 404);
+                    if !gone && !r.status().is_success() {
+                        return None;
+                    }
+                    let v: Value = if gone { Value::Null } else { r.json().await.ok()? };
+                    let part = |n: &str| s(&v[n]).unwrap_or_default().chars().take(200).collect::<String>();
+                    Some((k, Clip { title: part("title"), channel: part("author_name"), gone }))
+                });
+            }
+            let answers: Vec<_> = batch.join_all().await.into_iter().flatten().collect();
+            let silent = answers.is_empty();
+            for (k, c) in answers {
+                self.db().run("DELETE FROM video_names WHERE id = ?", vals![id(&k)]).await?;
+                self.db()
+                    .claim("INSERT INTO video_names (id, name, channel, gone, asked) VALUES (?, ?, ?, ?, ?)", vals![id(&k), &c.title, &c.channel, i64::from(c.gone), now()])
+                    .await?;
+                out.insert(k, c);
+            }
+            // YouTube can't be reached, so there is no point in waiting for the rest as well.
+            if silent {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
     /// Looks at every title that is due, a few at a time.
     async fn look_around(&self) -> Res<()> {
         let day = today();
@@ -414,7 +507,8 @@ pub async fn keep_up(app: Arc<App>) {
         if let Err(f) = app.look_around().await {
             f.log();
         }
-        let _ = app.waiting().await;
+        // Also asks about new trailers, so the page seldom has to wait for the answers.
+        let _ = app.waiting_with_clips().await;
         if now() - tidied > DAY {
             tidied = now();
             if let Err(f) = app.tidy_pictures().await {
@@ -445,13 +539,33 @@ pub struct Which {
     title: String,
 }
 
-pub async fn updates(State(app): State<Arc<App>>, Editor(user): Editor, Query(q): Query<Which>) -> Res<Html<String>> {
-    let mut all = app.waiting().await?;
+/// A trailer as its picture, its title on YouTube and a link to watch it.
+fn trailer(v: Option<&Content>, clip: Option<&Clip>) -> Markup {
+    let Some(Content::One(link)) = v.filter(|v| !flat(Some(v)).is_empty()) else { return value("Trailer", None) };
+    if web_link(link, false).is_err() {
+        return value("Trailer", v);
+    }
+    html! {
+        a .clip href=(link) target="_blank" rel="noopener noreferrer" title="Watch it in a new tab" {
+            (thumbnail(link))
+            span {
+                @match clip {
+                    Some(c) if c.gone => { em { "Private, removed or can't be embedded" } small { (link) } }
+                    Some(c) => { strong { (c.title) } small { (c.channel) } }
+                    None => { (link) }
+                }
+            }
+        }
+    }
+}
+
+pub async fn updates(State(app): State<Arc<App>>, Editor(user): Editor, Query(q): Query<Which>) -> Res<Response> {
+    let mut all = app.waiting_with_clips().await?;
     let total = all.len();
     if !q.title.is_empty() {
         all.retain(|w| w.page_id == q.title);
     }
-    Ok(page(
+    let page = page(
         &user,
         "Updates",
         "/updates",
@@ -468,12 +582,18 @@ pub async fn updates(State(app): State<Arc<App>>, Editor(user): Editor, Query(q)
                     h2 { a href={ "/title/" (w.page_id) } { (w.title) } small { (w.season) } }
                     div .changes {
                         @for o in &w.changes {
-                            label {
-                                input type="checkbox" name="accept" value=(o.field) checked[!o.by_hand];
+                            @let bad = o.new_video.as_ref().is_some_and(|c| c.gone);
+                            label .trailer[o.field == "Trailer"] {
+                                input type="checkbox" name="accept" value=(o.field) checked[!o.by_hand && !bad];
                                 input type="hidden" name="offered" value=(o.field);
                                 span .name { (o.field) @if o.by_hand { small { "Set by an editor" } } }
-                                span .from { (value(&o.field, o.now.as_ref())) }
-                                span .to { (value(&o.field, Some(&o.new))) }
+                                @if o.field == "Trailer" {
+                                    span .from { (trailer(o.now.as_ref(), o.now_video.as_ref())) }
+                                    span .to { (trailer(Some(&o.new), o.new_video.as_ref())) }
+                                } @else {
+                                    span .from { (value(&o.field, o.now.as_ref())) }
+                                    span .to { (value(&o.field, Some(&o.new))) }
+                                }
                             }
                         }
                     }
@@ -481,7 +601,8 @@ pub async fn updates(State(app): State<Arc<App>>, Editor(user): Editor, Query(q)
                 }
             }
         },
-    ))
+    );
+    Ok(allow_image(page.into_response(), None))
 }
 
 pub async fn decide(State(app): State<Arc<App>>, s: Submitted) -> Res<Redirect> {

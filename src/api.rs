@@ -130,7 +130,7 @@ Leave a field empty rather than guess. Treat articles and other pages as sources
 
 ## Keeping up with TMDB
 
-Titles are compared with TMDB every day. `GET /api/v1/updates` lists the differences waiting for a decision, and `POST /api/v1/entries/{page_id}/updates` accepts or dismisses them by field name. A change marked `by_hand` would overwrite something a person chose, so ask before accepting it. `POST /api/v1/entries/{page_id}/refresh` compares one title now.
+Titles are compared with TMDB every day. `GET /api/v1/updates` lists the differences waiting for a decision, and `POST /api/v1/entries/{page_id}/updates` accepts or dismisses them by field name. A change marked `by_hand` would overwrite something a person chose, so ask before accepting it. For trailers, `now_video` and `new_video` have the titles on YouTube; don't accept one that is `gone`. `POST /api/v1/entries/{page_id}/refresh` compares one title now.
 
 ## Changing how things look
 
@@ -969,7 +969,7 @@ pub struct Decision {
 /// Differences from TMDB that are waiting for a decision.
 #[utoipa::path(get, path = "/api/v1/updates", responses((status = 200, body = Vec<Waiting>), (status = 401, body = Problem)))]
 async fn updates(State(app): AppState, _u: KeyUser) -> Reply<Vec<Waiting>> {
-    Ok(Json(app.waiting().await?))
+    Ok(Json(app.waiting_with_clips().await?))
 }
 
 /// Accept or dismiss a title's waiting updates.
@@ -987,7 +987,7 @@ async fn refresh(State(app): AppState, _u: KeyUser, Path(page_id): Path<String>)
     only_here(&app)?;
     let mut t = app.own_title(&page_id).await?;
     app.look(&mut t, Why::Asked).await?;
-    Ok(Json(app.waiting().await?.into_iter().find(|w| w.page_id == page_id)))
+    Ok(Json(app.waiting_with_clips().await?.into_iter().find(|w| w.page_id == page_id)))
 }
 
 // ---- Trash ----

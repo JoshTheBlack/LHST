@@ -367,6 +367,14 @@ tr.next > * { background: #17474a !important; box-shadow: inset 0 1px var(--warm
 .changes .from { color: var(--soft); }
 .changes .to::before { content: "→ "; color: var(--soft); }
 .changes span { overflow-wrap: anywhere; }
+.changes .trailer { align-items: start; }
+.changes .trailer .to { display: flex; gap: .4rem; }
+.clip { display: flex; flex-wrap: wrap; gap: .5rem .8rem; flex: 1; text-decoration: none; }
+.clip img, .clip .blank { width: 160px; height: 90px; object-fit: cover; border-radius: 3px; flex: none; background: var(--field); }
+.clip > span:last-child { flex: 1 1 9rem; min-width: 0; }
+.clip strong { font-weight: 500; }
+.clip small { display: block; color: var(--soft); }
+.clip:hover strong { text-decoration: underline; }
 .changes label:not(:has(:checked)) .to { opacity: .55; }
 
 /* Arranging */
