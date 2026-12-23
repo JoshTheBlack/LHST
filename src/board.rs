@@ -88,9 +88,12 @@ pub struct View {
     /// The field that places rows on a timeline.
     #[serde(default)]
     pub date: Option<String>,
-    /// Whether a gallery shows artwork.
+    /// Whether a gallery or timeline shows artwork.
     #[serde(default = "yes")]
     pub cover: bool,
+    /// Whether pointing at a title opens its details. Left out, tables and timelines do and galleries don't.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<bool>,
 }
 
 #[derive(Clone, Serialize, Deserialize, ToSchema)]
@@ -150,7 +153,11 @@ impl View {
             sorts: vec![Sort { field: "Air Dates".into(), descending: false }],
             date: Some("Air Dates".into()),
             cover: true,
+            details: None,
         }
+    }
+    pub fn opens_details(&self) -> bool {
+        self.details.unwrap_or(self.kind != "gallery" && self.kind != "board")
     }
     pub fn only(mut self, field: &str, is: &[&str]) -> Self {
         self.filters.push(Filter { field: field.into(), is: is.iter().map(|v| v.to_string()).collect(), not: false });
@@ -195,6 +202,7 @@ pub fn view(v: &Value, names: &HashMap<String, String>) -> Option<View> {
         groups_reversed: c["group_by"]["sort"]["type"] == "descending",
         date: named(&c["date_property_id"]),
         cover: !c["cover"].is_null(),
+        details: None,
         filters: vec![],
         sorts: vec![],
         kind,
@@ -679,6 +687,11 @@ fn title_link(e: &Entry, v: &View) -> String {
     format!("/title/{}?v={}", e.row.page_id, v.id)
 }
 
+/// Where the script finds what to show when someone points at a title.
+fn details_link(e: &Entry, v: &View) -> Option<String> {
+    v.opens_details().then(|| format!("/title/{}/details", e.row.page_id))
+}
+
 /// When a title starts, for finding what airs next: its date, and the moment if a time is known.
 fn starts(e: &Entry) -> Option<(Date, Option<jiff::Timestamp>)> {
     let date = day(&e.row.start)?;
@@ -707,14 +720,14 @@ fn gallery(v: &View, g: &Group, have: &HashSet<String>, hosts: &mut Hosts, next:
         div .cards {
             @for e in &g.entries {
                 @let cover = e.cover.as_deref().filter(|_| v.cover).and_then(|c| hosts.allow(c));
-                a .card.later[e.row.start.as_str() > now.as_str()].next[e.row.page_id == next] id=[(e.row.page_id == next).then_some("next")] href=(title_link(e, v)) {
+                a .card.later[e.row.start.as_str() > now.as_str()].next[e.row.page_id == next] id=[(e.row.page_id == next).then_some("next")] href=(title_link(e, v)) data-details=[details_link(e, v)] {
                     @if e.row.page_id == next { span .flag { "Next up" } }
                     @if let Some(c) = cover { img .cover src=(c) alt="" width="320" height="180" loading="lazy" referrerpolicy="no-referrer"; }
                     @else if v.cover { span .cover.blank {} }
                     span .inside {
-                        strong { (icon(e, have, hosts)) span { (e.row.title) } }
-                        @for f in v.fields.iter().filter(|f| f.name != "Title") {
-                            @if let Some(c) = e.cell(&f.name) { span .line { (cell(c, false)) } }
+                        @for f in &v.fields {
+                            @if f.name == "Title" { strong { (icon(e, have, hosts)) span { (e.row.title) } } }
+                            @else if let Some(c) = e.cell(&f.name) { span .line { (cell(c, false)) } }
                         }
                     }
                 }
@@ -734,7 +747,7 @@ fn table(v: &View, g: &Group, have: &HashSet<String>, hosts: &mut Hosts, next: &
                     tr .next[e.row.page_id == next] id=[(e.row.page_id == next).then_some("next")] {
                         @for f in &v.fields {
                             @if f.name == "Title" {
-                                th .first scope="row" { a href=(title_link(e, v)) { (icon(e, have, hosts)) span { (e.row.title) } } }
+                                th .first scope="row" { a href=(title_link(e, v)) data-details=[details_link(e, v)] { (icon(e, have, hosts)) span { (e.row.title) } } }
                             } @else { td { div .wrap[f.wrap] { @if let Some(c) = e.cell(&f.name) { (cell(c, true)) } } } }
                         }
                     }
@@ -747,6 +760,18 @@ fn table(v: &View, g: &Group, have: &HashSet<String>, hosts: &mut Hosts, next: &
 /// Pixels per day, about the same as Notion's quarter zoom.
 const DAY: i64 = 5;
 const LANE: i64 = 38;
+/// How far a picture on a bar pushes the words along.
+const THUMB: i64 = 54;
+
+/// The words on a bar, in the view's order, and whether each is the title. Long text is cut, or one logline would run on for months.
+fn label<'a>(e: &'a Entry, v: &'a View) -> impl Iterator<Item = (bool, String)> + 'a {
+    v.fields.iter().filter_map(|f| {
+        let title = f.name == "Title";
+        let text = if title { e.row.title.clone() } else { words(e.cell(&f.name)?) };
+        let short = if text.chars().count() > 60 { text.chars().take(59).collect::<String>().trim_end().to_string() + "…" } else { text };
+        Some((title, short))
+    })
+}
 
 fn months(n: i32) -> jiff::Span {
     jiff::Span::new().months(n)
@@ -770,8 +795,12 @@ fn timeline(v: &View, g: &Group, have: &HashSet<String>, hosts: &mut Hosts, next
     // One mistyped year would otherwise stretch the drawing beyond what a browser can handle.
     let limit = first.saturating_add(months(48));
     undated.extend(dated.extract_if(.., |(_, (_, b))| *b > limit).map(|(e, _)| e));
-    // Room after the last bar for its label.
-    let last = dated.iter().map(|(_, (_, b))| *b).max().unwrap_or(first).saturating_add(months(2));
+    // Words run on past short bars, so there has to be room for them after the last one. Letters are about 7 pixels wide.
+    let words_end = |e: &Entry, start: Date| {
+        let pixels = THUMB + 34 + label(e, v).map(|(_, t)| t.chars().count() as i64 * 7 + 10).sum::<i64>();
+        start.saturating_add(jiff::Span::new().days(pixels / DAY + 1))
+    };
+    let last = dated.iter().map(|(e, (a, b))| b.saturating_add(months(1)).max(words_end(e, *a))).max().unwrap_or(first);
     let shown: Vec<Date> = (0..60).map(|n| first.saturating_add(months(n))).take_while(|m| *m <= last).collect();
     let days = |d: Date| first.until(d).map_or(0, |s| s.get_days() as i64);
     let width = shown.iter().map(|m| m.days_in_month() as i64).sum::<i64>() * DAY;
@@ -799,15 +828,17 @@ fn timeline(v: &View, g: &Group, have: &HashSet<String>, hosts: &mut Hosts, next
                     @for (i, (e, (a, b))) in dated.iter().enumerate() {
                         @let (x, y) = (days(*a) * DAY, i as i64 * LANE + 4);
                         @let picture = icon_link(e, have, hosts);
-                        a .next[e.row.page_id == next] href=(title_link(e, v)) {
-                            title { (e.row.title) ": " (long(&a.to_string())) " → " (long(&b.to_string())) }
+                        // The bar is only 32 pixels high, so the smallest copy TMDB has will do.
+                        @let art = e.cover.as_deref().filter(|_| v.cover).and_then(|c| hosts.allow(c)).map(|c| c.replace("/t/p/w780/", "/t/p/w300/"));
+                        @let from = x + if art.is_some() { THUMB } else { 0 };
+                        a .next[e.row.page_id == next] href=(title_link(e, v)) data-details=[details_link(e, v)] {
+                            // The browser's own tooltip would cover the details.
+                            @if !v.opens_details() { title { (e.row.title) ": " (long(&a.to_string())) " → " (long(&b.to_string())) } }
                             rect .bar x=(x) y=(y) width=((days(*b) - days(*a) + 1) * DAY) height=(LANE - 6) rx="5" {}
-                            @if let Some(p) = &picture { image href=(p) x=(x + 7) y=(y + 6) width="20" height="20" {} }
-                            text x=(x + if picture.is_some() { 34 } else { 8 }) y=(y + 21) {
-                                tspan .name { (e.row.title) }
-                                @for f in v.fields.iter().filter(|f| f.name != "Title" && Some(&f.name) != v.date.as_ref()) {
-                                    @if let Some(c) = e.cell(&f.name) { tspan dx="10" { (words(c)) } }
-                                }
+                            @if let Some(p) = &art { image href=(p) x=(x + 4) y=(y + 3) width="46" height="26" preserveAspectRatio="xMidYMid slice" {} }
+                            @if let Some(p) = &picture { image href=(p) x=(from + 7) y=(y + 6) width="20" height="20" {} }
+                            text x=(from + if picture.is_some() { 34 } else { 8 }) y=(y + 21) {
+                                @for (i, (title, words)) in label(e, v).enumerate() { tspan .name[title] dx=[(i > 0).then_some("10")] { (words) } }
                             }
                         }
                     }
@@ -816,7 +847,7 @@ fn timeline(v: &View, g: &Group, have: &HashSet<String>, hosts: &mut Hosts, next
         }
         @if !undated.is_empty() {
             h2 .split { "Not on the timeline" }
-            ul .list.panel { @for e in undated { li { a href=(title_link(e, v)) { span .what { strong { (e.row.title) } } span .soft { @if e.row.start.is_empty() { "No date" } @else { (long(&e.row.start)) } } } } } }
+            ul .list.panel { @for e in undated { li { a href=(title_link(e, v)) data-details=[details_link(e, v)] { span .what { strong { (e.row.title) } } span .soft { @if e.row.start.is_empty() { "No date" } @else { (long(&e.row.start)) } } } } } }
         }
     }
 }
@@ -862,11 +893,10 @@ fn back_to(t: &Tracker, view: &str) -> String {
     format!("/?{q}")
 }
 
-/// Takes out what only people who are signed in may see.
 /// Takes hidden fields out of a view: their columns, and the groups named after their values.
 fn without_hidden(v: &mut View, groups: &mut Vec<Group>, columns: &[crate::store::Column]) {
     let hidden = |n: &str| columns.iter().any(|c| c.name == n && !c.public);
-    v.fields.retain(|f| !hidden(&f.name));
+    v.fields.retain(|f| f.name == "Title" || !hidden(&f.name));
     if v.group_by.as_deref().is_some_and(hidden) {
         v.group_by = None;
         // Put in date order, so that the order doesn't give the groups away either.
@@ -879,6 +909,7 @@ fn without_hidden(v: &mut View, groups: &mut Vec<Group>, columns: &[crate::store
     }
 }
 
+/// Takes out what only people who are signed in may see.
 async fn for_visitor(app: &App, user: Option<&User>, entries: impl Iterator<Item = &mut Entry>) -> Res<()> {
     if user.is_none() {
         let hidden: Vec<String> = app.columns().await?.into_iter().filter(|c| !c.public).map(|c| c.name).collect();
@@ -890,28 +921,57 @@ async fn for_visitor(app: &App, user: Option<&User>, entries: impl Iterator<Item
 }
 
 impl App {
-    /// The year to open on: the one holding whatever starts next, going by the kind of title the view is for.
-    async fn opening_year(&self, trackers: &[Tracker], movies: bool) -> Option<Tracker> {
-        let this_year = today().year() as i64;
+    /// The year to open on. That is this year for as long as something in the view is still to come or running
+    /// and will be over by New Year. Shows that run on into the next year are listed there too, so once only
+    /// those are left the next year opens.
+    async fn opening_year(&self, trackers: &[Tracker], v: Option<&View>) -> Option<Tracker> {
+        let today = today();
+        let this_year = today.year() as i64;
+        let mut later = None;
         for t in trackers.iter().rev().filter(|t| t.year >= this_year) {
             // A year that can't be read shouldn't stop the page from opening on another.
             let Ok(rows) = self.entries(&t.source).await else { continue };
-            if next_up(rows.iter().filter(|e| e.row.category.contains("Movie") == movies), jiff::Timestamp::now()).is_some() {
+            let shown: Vec<&Entry> = rows.iter().filter(|e| in_view(self.own(), v, e)).collect();
+            if shown.iter().any(|e| left_in(e, t.year, today)) {
                 return Some(t.clone());
             }
+            if t.year > this_year && !shown.is_empty() {
+                later = later.or(Some(t.clone()));
+            }
         }
-        trackers.iter().find(|t| t.year == this_year).or(trackers.iter().find(|t| t.main)).cloned()
+        later.or(trackers.iter().find(|t| t.year == this_year).or(trackers.iter().find(|t| t.main)).cloned())
     }
+}
+
+/// Whether a view has a title. Notion does its own filtering, so there its name has to say which kind it's for.
+fn in_view(own: bool, v: Option<&View>, e: &Entry) -> bool {
+    match v {
+        Some(v) if own => crate::store::passes(v, e),
+        v => e.row.category.contains("Movie") == v.is_some_and(|v| v.name.contains("Movie")),
+    }
+}
+
+/// Whether a title still has something to come in this year, and nothing after it.
+fn left_in(e: &Entry, year: i64, today: Date) -> bool {
+    // Titles still filed under TBD don't count, because their date isn't settled.
+    let settled = !matches!(e.cell("Quarter"), Some(Cell::Tags(t)) if t.iter().any(|t| t.name == "TBD"));
+    let Some(start) = day(&e.row.start).filter(|_| settled) else { return false };
+    let end = day(&e.row.end).unwrap_or(start);
+    // A movie's dates are only its opening week, so it stays with the year it comes out in.
+    let runs_on = end.year() as i64 > year && !e.row.category.contains("Movie");
+    end >= today && !runs_on
 }
 
 pub async fn show(State(app): State<Arc<App>>, Visitor(user): Visitor, Query(q): Query<Which>) -> Res<Response> {
     let user = user.as_ref();
     let trackers = app.trackers().await?;
     // Views are shared by every year once titles are kept here, so the first tracker's stand for all.
-    let named = if app.own() { app.own_views().await?.into_iter().find(|v| v.id == q.v).map(|v| v.name) } else { None };
+    let mut own = if app.own() { app.own_views().await? } else { vec![] };
+    let asked = own.iter().position(|v| v.id == q.v).unwrap_or(0);
+    let named = (!own.is_empty()).then(|| own.swap_remove(asked));
     let chosen = match trackers.iter().find(|t| t.id == q.t) {
         Some(t) => Some(t.clone()),
-        None => app.opening_year(&trackers, named.is_some_and(|n| n.contains("Movie"))).await,
+        None => app.opening_year(&trackers, named.as_ref()).await,
     };
     let Some(t) = chosen.or(trackers.first().cloned()) else {
         let body =
@@ -933,6 +993,10 @@ pub async fn show(State(app): State<Arc<App>>, Visitor(user): Visitor, Query(q):
         return Ok(shown_to(user, "Browse", "/", &[], html! { h1 { (t.name) } p .empty { "This tracker has no views yet." } }).into_response());
     }
     let (mut v, mut groups, age) = app.board(&t.source, wanted).await?;
+    if !app.own() {
+        // Each look would cost requests to Notion.
+        v.details = Some(false);
+    }
     if user.is_none() {
         without_hidden(&mut v, &mut groups, &app.columns().await?);
     }
@@ -986,6 +1050,10 @@ fn drawn(v: &View, groups: &[Group], have: &HashSet<String>, hosts: &mut Hosts, 
     // A title in several groups is only marked in the first, because an ID can only be used once.
     let mut left = next.as_str();
     let name = |g: &Group| if g.name.is_empty() { format!("No {}", label.or(v.group_by.as_deref()).unwrap_or_default()) } else { g.name.clone() };
+    if v.opens_details() {
+        // The details arrive later, but only what the page allows now can be shown then.
+        groups.iter().flat_map(|g| &g.entries).filter_map(|e| e.cover.as_deref()).for_each(|c| drop(hosts.allow(c)));
+    }
     html! {
         @if year.is_some() && v.group_by.is_some() && v.kind != "timeline" && groups.len() > 1 {
             nav .jump .long[groups.iter().any(|g| name(g).chars().count() > 6)] aria-label="Jump to" {
@@ -1020,7 +1088,7 @@ fn drawn(v: &View, groups: &[Group], have: &HashSet<String>, hosts: &mut Hosts, 
 /// How a view would look before it is saved, using the titles of the year Browse opens on.
 pub async fn sample_view(app: &App, v: &View) -> Res<Response> {
     let trackers = app.trackers().await?;
-    let Some(t) = app.opening_year(&trackers, false).await else { return Ok(html! { p .empty { "Add a title first to see a preview." } }.into_string().into_response()) };
+    let Some(t) = app.opening_year(&trackers, Some(v)).await else { return Ok(html! { p .empty { "Add a title first to see a preview." } }.into_string().into_response()) };
     let options = app.columns().await?.into_iter().map(|c| (c.name, c.options.into_iter().map(|o| o.name).collect())).collect();
     let mut groups = crate::store::arranged(v, &options, &app.own_entries(&t.source).await?);
     let total: usize = groups.iter().map(|g| g.entries.len()).sum();
@@ -1231,6 +1299,33 @@ pub async fn title_view(app: &App, user: Option<&User>, (mut e, t): (Entry, Trac
     Ok(hosts.attach(shown_to(user, &e.row.title, "/", &[], body), !there.is_empty()))
 }
 
+/// A short look at a title, for the window that opens when someone points at it. It lists what the title page does, in the same order, apart from how the title is filed.
+pub async fn details(State(app): State<Arc<App>>, Visitor(user): Visitor, Path(id): Path<String>) -> Res<Html<String>> {
+    if !app.own() {
+        return Err(Fail::new(404, "There's nothing at this address."));
+    }
+    let (mut e, _) = app.title_page(&id).await?;
+    for_visitor(&app, user.as_ref(), std::iter::once(&mut e)).await?;
+    let (have, columns, page) = (app.logo_names().await?, app.columns().await?, app.template().await?);
+    let mut hosts = Hosts::default();
+    let label = |name: &str| columns.iter().find(|c| c.name == name).map_or(name.to_string(), |c| c.label.clone());
+    let rows = page
+        .iter()
+        .filter(|p| p.is_row() && !matches!(p.what.as_str(), "Logline" | "Quarter" | "Year"))
+        .filter_map(|p| Some((&p.what, e.cell(&p.what)?)))
+        .filter(|(_, c)| !matches!(c, Cell::Link(_)));
+    let body = html! {
+        @if let Some(c) = e.cover.as_deref().and_then(|c| hosts.allow(c)) { img .cover src=(c) alt="" width="320" height="180" referrerpolicy="no-referrer"; }
+        div .inside {
+            strong { (icon(&e, &have, &mut hosts)) span { (e.row.title) } }
+            @if let Some(c) = e.cell("Logline") { p { (words(c)) } }
+            // More than this wouldn't fit beside the title on most screens.
+            dl { @for (name, c) in rows.take(8) { div { dt { (label(name)) } dd { (cell(c, false)) } } } }
+        }
+    };
+    Ok(Html(body.into_string()))
+}
+
 /// The title itself, with what can be done to it.
 fn heading(app: &App, e: &Entry, editor: Option<&User>, have: &HashSet<String>, hosts: &mut Hosts, view: &str) -> Markup {
     html! {
@@ -1346,6 +1441,20 @@ mod tests {
     }
 
     #[test]
+    fn this_year_stays_open_until_only_shows_that_run_on_are_left() {
+        let left = |start: &str, end: &str, category: &str| {
+            let mut e = sample("a", "A", Some("Q4"), &[]);
+            (e.row.start, e.row.end, e.row.category) = (start.into(), end.into(), category.into());
+            left_in(&e, 2026, "2026-12-23".parse().unwrap())
+        };
+        assert!(left("2026-11-01", "2026-12-23", "Television"), "the last day counts");
+        assert!(!left("2026-11-01", "2026-12-22", "Television"));
+        assert!(!left("2026-12-25", "2027-02-07", "Television"), "it runs on");
+        assert!(left("2026-12-25", "2027-01-01", "Movie"), "a movie belongs to the year it comes out");
+        assert!(!left("", "", "Television"));
+    }
+
+    #[test]
     fn the_next_title_is_found() {
         let at = |v: &str| v.parse::<jiff::Timestamp>().unwrap();
         let rows = [sample("tbd", "TBD", Some("TBD"), &[]), sample("old", "Old", Some("Q1"), &[]), sample("new", "New", Some("Q1"), &[])];
@@ -1379,6 +1488,32 @@ mod tests {
         assert_eq!(names(&v), [pair("Y", "BA"), pair("X", "A"), pair("", "C")], "a row appears under each of its tags");
         v.group_by = None;
         assert_eq!(names(&v), [pair("", "BAC")]);
+    }
+
+    #[test]
+    fn every_view_keeps_the_order_of_its_fields() {
+        let (g, none) = (Group { name: String::new(), entries: vec![sample("a", "The Name", Some("Q1"), &["Drama"])] }, HashSet::new());
+        for kind in ["gallery", "table", "timeline"] {
+            for order in [["Title", "Genre", "Air Dates"], ["Genre", "Air Dates", "Title"], ["Air Dates", "Title", "Genre"]] {
+                let v = View::new("x", kind, &order);
+                let mut hosts = Hosts::default();
+                let made = match kind {
+                    "gallery" => gallery(&v, &g, &none, &mut hosts, ""),
+                    "table" => table(&v, &g, &none, &mut hosts, ""),
+                    _ => timeline(&v, &g, &none, &mut hosts, ""),
+                };
+                let made = made.into_string();
+                let at = |f: &str| {
+                    made.rfind(match f {
+                        "Title" => "The Name",
+                        "Genre" => "Drama",
+                        _ => "Jan 8, 2026",
+                    })
+                    .unwrap_or_else(|| panic!("{f} is missing from the {kind}"))
+                };
+                assert!(order.map(at).is_sorted(), "{kind} {order:?}");
+            }
+        }
     }
 
     #[test]

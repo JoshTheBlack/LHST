@@ -186,6 +186,9 @@ pub struct Find {
     /// The page just added, which gets its own row at the top.
     #[serde(default)]
     added: String,
+    /// Set when it couldn't be put in every year it runs through.
+    #[serde(default)]
+    problem: String,
     /// Set to include the past year, which otherwise isn't fetched.
     #[serde(default)]
     past: String,
@@ -303,7 +306,7 @@ async fn overview(app: &App, user: &User, f: &Find) -> Res<Markup> {
                     div .row {
                         span .what role="status" {
                             strong { a href={ "/title/" (a.row.page_id) } { (a.row.title) } }
-                            small { "Added" @if let Some(t) = trackers.iter().find(|t| t.source == a.source) { " to " (t.name) } @if !a.row.season.is_empty() { " · " (a.row.season) } }
+                            small { "Added" @if !a.to.is_empty() { " to " (a.to) } @if !a.row.season.is_empty() { " · " (a.row.season) } }
                         }
                         @if !app.own() && crate::tracker::web_link(&a.row.url, true).is_ok() { a .button href=(a.row.url) target="_blank" rel="noopener noreferrer" { "Open in Notion ↗" } }
                         a .button href="/add" { "Add another" }
@@ -314,6 +317,7 @@ async fn overview(app: &App, user: &User, f: &Find) -> Res<Markup> {
                 }
             }
         }
+        @if !f.problem.is_empty() && added.is_some() { p .notice.bad role="alert" { "It ran into the next year, but couldn't be added to that tracker. Search for it again and choose that tracker to retry." } }
         @for p in &problems { p .notice { (p) } }
         (coming_up(&rows, &today.to_string()))
         (index(&rows, &from, open, on_movies, past))
@@ -775,10 +779,10 @@ pub async fn preview(State(app): AppState, s: Submitted) -> Res<Response> {
     if let Err(f) = app.check(&e, &fields) {
         return edit_again(&app, &s.user, &e, Some(&f.message)).await;
     }
-    Ok(preview_page(&app, &s.user, &t, &e, &fields, None).await)
+    Ok(preview_page(&app, &s.user, &t, &e, &fields, &app.also_in(&e, &t).await?, None).await)
 }
 
-async fn preview_page(app: &App, user: &User, t: &Tracker, e: &NewEntry, fields: &[Field], duplicate: Option<&str>) -> Response {
+async fn preview_page(app: &App, user: &User, t: &Tracker, e: &NewEntry, fields: &[Field], also: &[Tracker], duplicate: Option<&str>) -> Response {
     let one = |f: &str| match e.values.get(f) {
         Some(Content::One(v)) => v.as_str(),
         _ => "",
@@ -798,7 +802,7 @@ async fn preview_page(app: &App, user: &User, t: &Tracker, e: &NewEntry, fields:
     };
     let body = html! {
         h1 { "Preview" }
-        p .soft { "Going into " (t.name) "." }
+        p .soft { "Going into " (t.name) @for o in also { ", and " (o.name) " because it runs into that year" } "." }
         @for m in e.mismatches(t) { p .notice { (m) } }
         @if let Some(d) = duplicate { p .notice.bad role="alert" { (d) " You can still add it as a second row." } }
         div .preview {
@@ -845,7 +849,7 @@ async fn preview_page(app: &App, user: &User, t: &Tracker, e: &NewEntry, fields:
             }
             @if duplicate.is_some() { input type="hidden" name="allow_duplicate" value="yes"; }
             div .actions {
-                button .main { @if duplicate.is_some() { "Add a second row" } @else { "Add to " (t.name) } }
+                button .main { @if duplicate.is_some() { "Add a second row" } @else { "Add to " @if also.is_empty() { (t.name) } @else { "both years" } } }
                 button formaction="/review" { "Keep editing" }
             }
         }
@@ -857,11 +861,11 @@ pub async fn save(State(app): AppState, s: Submitted) -> Res<Response> {
     let e = entry(&s.form)?;
     match app.add(&s.user, &e).await {
         // Redirecting means reloading the page can't send the form again.
-        Ok(a) => Ok(Redirect::to(&format!("/add?added={}", a.page_id)).into_response()),
+        Ok(a) => Ok(Redirect::to(&format!("/add?added={}{}", a.page_id, if a.problem.is_some() { "&problem=1" } else { "" })).into_response()),
         Err(f) if f.status == 409 && f.message.contains("already in") => {
             let t = app.target(&e).await?;
             let fields = app.fields(&t.source).await?;
-            Ok(preview_page(&app, &s.user, &t, &e, &fields, Some(&f.message)).await)
+            Ok(preview_page(&app, &s.user, &t, &e, &fields, &app.also_in(&e, &t).await?, Some(&f.message)).await)
         }
         Err(f) => {
             f.log();

@@ -170,6 +170,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/picture/{id}", get(pictures::show))
         .route("/updates", get(refresh::updates).post(refresh::decide))
         .route("/title/{id}", get(board::title).post(board::remove))
+        .route("/title/{id}/details", get(board::details))
         .route("/title/{id}/edit", post(edit::save))
         .route("/title/{id}/refresh", post(refresh::check))
         .route("/admin/titles", get(import::show).post(import::change))

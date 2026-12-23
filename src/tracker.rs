@@ -90,7 +90,7 @@ pub struct Text {
     pub text: String,
 }
 
-#[derive(Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Serialize, Deserialize, ToSchema)]
 pub struct NewEntry {
     /// Tracker ID. Leave out to choose by start date.
     #[serde(default)]
@@ -150,12 +150,24 @@ pub fn mismatches(values: &Values, t: &Tracker) -> Vec<String> {
 pub struct Added {
     pub page_id: String,
     pub url: String,
+    /// The same show in the other years it runs through.
+    pub also: Vec<AlsoAdded>,
+    /// Why it couldn't be put in one of them, if so. The rest was saved.
+    pub problem: Option<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct AlsoAdded {
+    pub year: i64,
+    pub page_id: String,
+    pub url: String,
 }
 
 /// A row someone has just added, for showing it back to them.
 pub struct JustAdded {
     pub row: Row,
-    pub source: String,
+    /// The trackers it went to, by year when there are several.
+    pub to: String,
     pub can_undo: bool,
 }
 
@@ -570,7 +582,12 @@ impl App {
             if begins > t_year || begins < t_year - 1 {
                 note("Year", &format!("This is outside {t_year}, the year of the tracker you're adding to."));
             } else if begins == t_year && end.year() > start.year() {
-                note("Year", &format!("This runs into {}. If it belongs in that year's tracker, choose it above.", end.year()));
+                let next = end.year() as i64;
+                match self.trackers().await?.iter().any(|x| x.year == next) {
+                    _ if kind == Kind::Movie => {}
+                    true => note("Year", &format!("This runs into {next}, so it's added to that year's tracker as well.")),
+                    false => note("Year", &format!("This runs into {next}. There's no {next} tracker yet, so it's only added to {t_year}.")),
+                }
             }
         } else {
             note("Air Dates", "TMDB has no dates yet.");
@@ -643,8 +660,48 @@ impl App {
         }
     }
 
+    /// The other trackers a show belongs in, because it airs in their years too. A movie's dates are only its opening week.
+    pub async fn also_in(&self, e: &NewEntry, t: &Tracker) -> Res<Vec<Tracker>> {
+        let Some(Content::Range { start, end: Some(end) }) = e.values.get("Air Dates") else { return Ok(vec![]) };
+        let show = matches!(e.values.get("Category"), Some(Content::One(c)) if c == "Television");
+        let (Ok(start), Ok(end), true) = (start.parse::<Date>(), end.parse::<Date>(), show) else { return Ok(vec![]) };
+        let years = start.year() as i64..=end.year() as i64;
+        let mut all = self.trackers().await?;
+        all.retain(|x| x.id != t.id && x.year != t.year && years.contains(&x.year));
+        all.reverse();
+        Ok(all)
+    }
+
+    /// Adds a title, and a show that runs into another year to that year's tracker as well. Each gets a row
+    /// of its own, filed the way the Lorehounds do: in the later year under Q1 of “2026-2027”.
     pub async fn add(&self, user: &User, e: &NewEntry) -> Res<Added> {
         let t = self.target(e).await?;
+        // Rows added together share this moment, which is how undoing one finds the others.
+        let when = now();
+        let mut made = self.add_to(user, e, &t, when).await?;
+        let start = e.start();
+        for other in self.also_in(e, &t).await? {
+            let mut e = e.clone();
+            (e.tracker, e.allow_duplicate) = (Some(other.id.clone()), false);
+            if let Some(start) = start {
+                let (quarter, year) = quarter_year(start, other.year);
+                e.values.extend([("Quarter".to_string(), Content::One(quarter)), ("Year".to_string(), Content::One(year))]);
+                e.new_options.push("Year".into());
+            }
+            match self.add_to(user, &e, &other, when).await {
+                Ok(a) => made.also.push(AlsoAdded { year: other.year, page_id: a.page_id, url: a.url }),
+                // Someone already put it there by hand.
+                Err(f) if f.status == 409 && f.message.contains("already in") => {}
+                Err(f) => {
+                    f.log();
+                    made.problem = Some(format!("It couldn't be added to {}: {}", other.name, f.message));
+                }
+            }
+        }
+        Ok(made)
+    }
+
+    async fn add_to(&self, user: &User, e: &NewEntry, t: &Tracker, when: i64) -> Res<Added> {
         let props = self.check(e, &self.fields(&t.source).await?)?;
         let one = |f: &str| match e.values.get(f) {
             Some(Content::One(v)) => v.trim().to_string(),
@@ -677,7 +734,7 @@ impl App {
         // A finished one whose row was deleted in Notion must not block adding the show again.
         db.run("DELETE FROM entries WHERE id = ? AND (created < ? OR page_id <> '')", vals![&key, now() - 120]).await?;
         let claimed =
-            db.claim("INSERT INTO entries (id, data_source, item, page_id, user_id, created) VALUES (?, ?, ?, '', ?, ?)", vals![&key, &t.source, &item, &user.id, now()]).await?;
+            db.claim("INSERT INTO entries (id, data_source, item, page_id, user_id, created) VALUES (?, ?, ?, '', ?, ?)", vals![&key, &t.source, &item, &user.id, when]).await?;
         if !claimed {
             return Err(Fail::new(409, "This is being added right now. Give it a moment, then check the tracker."));
         }
@@ -696,7 +753,7 @@ impl App {
                 if let Err(f) = self.look(&mut x, Why::Added).await {
                     f.log();
                 }
-                return Ok(Added { url: self.title_link(&x.id), page_id: x.id });
+                return Ok(Added { url: self.title_link(&x.id), page_id: x.id, also: vec![], problem: None });
             }
             let icon = self.icon(e, &one("Category")).await?;
             let mut body = json!({"parent": {"type": "data_source_id", "data_source_id": t.source}, "properties": props, "icon": icon});
@@ -709,9 +766,9 @@ impl App {
             body["children"] = shown.into_iter().filter(|v| !v.is_empty()).map(video_block).collect();
             match self.notion_post("pages", &body).await {
                 // After a timeout the row may exist, so look before reporting a failure.
-                Err(f) if f.why == crate::error::Why::NoAnswer => find().await?.map(|r| Added { page_id: r.page_id, url: r.url }).ok_or(f),
+                Err(f) if f.why == crate::error::Why::NoAnswer => find().await?.map(|r| Added { page_id: r.page_id, url: r.url, also: vec![], problem: None }).ok_or(f),
                 Err(f) => Err(f),
-                Ok(p) => Ok(Added { page_id: s(&p["id"]).unwrap_or_default(), url: s(&p["url"]).unwrap_or_default() }),
+                Ok(p) => Ok(Added { page_id: s(&p["id"]).unwrap_or_default(), url: s(&p["url"]).unwrap_or_default(), also: vec![], problem: None }),
             }
         };
         match made.await {
@@ -796,16 +853,31 @@ impl App {
         })
     }
 
+    /// The rows that were added in one go with this one, itself included, as their key, page and source.
+    async fn added_together(&self, page_id: &str) -> Res<Vec<(String, String, String)>> {
+        let sql = "SELECT b.id, b.page_id, b.data_source FROM entries a JOIN entries b ON b.item = a.item AND b.user_id = a.user_id AND b.created = a.created WHERE a.page_id = ? AND b.page_id <> ''";
+        Ok(self.db().rows(sql, vals![page_id]).await?.iter().map(|r| (text(r, "id"), text(r, "page_id"), text(r, "data_source"))).collect())
+    }
+
     /// Finds a row added with this app. Anything else, including one already undone, is nothing.
     pub async fn just_added(&self, user: &User, page_id: &str) -> Res<Option<JustAdded>> {
         if page_id.is_empty() {
             return Ok(None);
         }
         let Some(e) = self.db().row("SELECT data_source, user_id FROM entries WHERE page_id = ?", vals![page_id]).await? else { return Ok(None) };
+        let together = self.added_together(page_id).await?;
+        let mut trackers = self.trackers().await?;
+        trackers.retain(|t| together.iter().any(|(_, _, source)| *source == t.source));
+        trackers.sort_by_key(|t| t.year);
+        let to = match &trackers[..] {
+            [] => String::new(),
+            [t] => t.name.clone(),
+            all => format!("the {} trackers", all.iter().map(|t| t.year.to_string()).collect::<Vec<_>>().join(" and ")),
+        };
         if self.own() {
             let Some(x) = self.find_title(page_id).await?.filter(|x| x.removed == 0) else { return Ok(None) };
             let row = x.entry(&self.columns().await?, &self.title_link(page_id)).row;
-            return Ok(Some(JustAdded { row, source: x.source, can_undo: user.admin || text(&e, "user_id") == user.id }));
+            return Ok(Some(JustAdded { row, to, can_undo: user.admin || text(&e, "user_id") == user.id }));
         }
         let source = text(&e, "data_source");
         let listed = self.tracker_rows(&source).await.unwrap_or_default().into_iter().find(|r| r.page_id == page_id);
@@ -821,21 +893,23 @@ impl App {
                 }
             },
         };
-        Ok(Some(JustAdded { row, source, can_undo: user.admin || text(&e, "user_id") == user.id }))
+        Ok(Some(JustAdded { row, to, can_undo: user.admin || text(&e, "user_id") == user.id }))
     }
 
-    /// Moves a row to the trash. Limited to rows this app added, so it can never remove anyone's earlier work.
+    /// Moves a row to the trash, with those added in one go with it. Limited to rows this app added, so it can never remove anyone's earlier work.
     pub async fn undo(&self, user: &User, page_id: &str) -> Res<()> {
         let row = self.db().row("SELECT id, data_source, user_id FROM entries WHERE page_id = ?", vals![page_id]).await?;
         let row = row.filter(|r| !page_id.is_empty() && (user.admin || text(r, "user_id") == user.id));
-        let row = row.ok_or_else(|| Fail::new(404, "You can only undo rows you added with this app."))?;
-        match self.own() {
-            true => self.throw_away(page_id, true).await?,
-            false => self.notion_patch(&format!("pages/{page_id}"), &json!({"in_trash": true})).await.map(|_| ())?,
+        row.ok_or_else(|| Fail::new(404, "You can only undo rows you added with this app."))?;
+        for (key, page, source) in self.added_together(page_id).await? {
+            match self.own() {
+                true => self.throw_away(&page, true).await?,
+                false => self.notion_patch(&format!("pages/{page}"), &json!({"in_trash": true})).await.map(|_| ())?,
+            }
+            self.db().run("DELETE FROM entries WHERE id = ?", vals![key]).await?;
+            self.rows.lock().await.remove(&source);
+            self.record(&user.name, &format!("Moved a row to the trash ({page})")).await;
         }
-        self.db().run("DELETE FROM entries WHERE id = ?", vals![text(&row, "id")]).await?;
-        self.rows.lock().await.remove(&text(&row, "data_source"));
-        self.record(&user.name, &format!("Moved a row to the trash ({page_id})")).await;
         Ok(())
     }
 }

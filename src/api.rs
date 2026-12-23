@@ -102,7 +102,8 @@ Endpoints marked “Full access” need a key made with full access, owned by an
 2. For a show, `GET /api/v1/shows/{tmdb_id}/seasons` and pick the season. Each tracker row is one season. If nobody said which, use the newest one that is airing or coming up, and say which you chose.
 3. `GET /api/v1/draft?kind=<tv|movie>&tmdb_id=<id>&season=<number>` (no `season` for a movie). This suggests a value for most fields. Read `notes`, which flags values that may be wrong; `existing`, which is set when the title is already there; and `missing_year`, which means that year has no tracker yet, so stop and ask.
 4. `POST /api/v1/entries` with `kind`, `tmdb_id`, `season`, `cover` and `values` from the draft. Change or add to `values` first. Keep the suggestions you have no reason to change.
-5. Report what you added, with the `url` from the answer, and anything you left blank or weren't sure about.
+5. A show that runs into another year is also added to that year's tracker, as a row of its own. The answer lists those under `also`, and says in `problem` if one couldn't be added. Leave `tracker` out and don't add the second row yourself.
+6. Report what you added, with each `url` from the answer, and anything you left blank or weren't sure about.
 
 A 409 saying the title is already in a tracker means just that. Change that row instead of adding a second one.
 
@@ -281,7 +282,7 @@ async fn rows(State(app): AppState, _u: KeyUser, q: Q<TrackerQuery>) -> Reply<Ve
     Ok(Json(app.tracker_rows(&t.source).await?))
 }
 
-/// Add a row to the tracker. Start from the values `/api/v1/draft` returns.
+/// Add a title. A show that runs into another year is added to that year's tracker too. Start from the values `/api/v1/draft` returns.
 #[utoipa::path(
     post, path = "/api/v1/entries", request_body = NewEntry,
     responses((status = 200, body = Added), (status = 400, body = Problem), (status = 409, description = "Already in the tracker", body = Problem))
@@ -843,7 +844,11 @@ async fn activity(State(app): AppState, _u: FullKey) -> Reply<Vec<Event>> {
 // ---- Views, pages and fields ----
 
 fn only_here(app: &App) -> Result<(), ApiFail> {
-    if app.own() { Ok(()) } else { Err(Fail::bad("This works once titles are kept in the app. An administrator can change that under Settings → Keep titles in this app.").into()) }
+    if app.own() {
+        Ok(())
+    } else {
+        Err(Fail::bad("This works once titles are kept in the app. An administrator can change that under Settings → Keep titles in this app.").into())
+    }
 }
 
 #[derive(Deserialize, ToSchema)]

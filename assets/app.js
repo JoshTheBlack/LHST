@@ -35,6 +35,73 @@ for (const a of document.querySelectorAll(".jump a")) {
   if (group) a.addEventListener("click", () => (group.open = true));
 }
 
+// ---- A title's details, when it is pointed at ----
+
+if (HTMLElement.prototype.showPopover) {
+  const box = Object.assign(document.createElement("div"), { id: "details", popover: "manual" });
+  box.setAttribute("role", "tooltip");
+  document.body.append(box);
+  const seen = new Map();
+  let on = null;
+  let timer = 0;
+
+  const close = () => {
+    clearTimeout(timer);
+    if (on) on.removeAttribute("aria-describedby");
+    on = null;
+    if (box.matches(":popover-open")) box.hidePopover();
+  };
+  const open = async (a, x) => {
+    close();
+    on = a;
+    const from = a.dataset.details;
+    if (!seen.has(from)) {
+      const r = await fetch(from).catch(() => null);
+      // Someone signed out in the meantime gets the sign-in page instead, which doesn't belong here.
+      if (!r || !r.ok || r.redirected) return;
+      seen.set(from, await r.text());
+    }
+    // The pointer may have moved on while this was loading.
+    if (on !== a || !a.isConnected) return;
+    box.replaceChildren(...new DOMParser().parseFromString(seen.get(from), "text/html").body.childNodes);
+    localise(box);
+    box.showPopover();
+    a.setAttribute("aria-describedby", "details");
+    const at = a.getBoundingClientRect();
+    const fit = (v, room) => Math.max(8, Math.min(v, room - 8)) + "px";
+    const wide = box.offsetWidth;
+    const below = at.bottom + 6 + box.offsetHeight <= innerHeight - 8;
+    const above = at.top - 6 - box.offsetHeight >= 8;
+    let left = x === undefined ? at.left : x;
+    // With no room above or below, it goes to one side of the pointer, so that it doesn't end up under it.
+    if (!below && !above) left = left + 24 + wide <= innerWidth - 8 ? left + 24 : left - 24 - wide;
+    box.style.left = fit(left, innerWidth - wide);
+    box.style.top = fit(below ? at.bottom + 6 : at.top - 6 - box.offsetHeight, innerHeight - box.offsetHeight);
+  };
+  const soon = (what, wait) => {
+    clearTimeout(timer);
+    timer = setTimeout(what, wait);
+  };
+
+  // Not for touch, where a tap opens the title itself.
+  document.addEventListener("pointerover", (e) => {
+    if (e.pointerType !== "mouse") return;
+    const a = e.target.closest("[data-details]");
+    // Moving onto the details keeps them open, so they can be read and scrolled.
+    if ((a && a === on) || box.contains(e.target)) clearTimeout(timer);
+    else if (a) soon(() => open(a, e.clientX), 350);
+    else soon(close, 200);
+  });
+  document.documentElement.addEventListener("pointerleave", close);
+  document.addEventListener("focusin", (e) => {
+    const a = e.target.closest("[data-details]");
+    if (a && a.matches(":focus-visible")) soon(() => open(a), 350);
+  });
+  document.addEventListener("focusout", (e) => e.target.closest("[data-details]") && close());
+  document.addEventListener("keydown", (e) => e.key === "Escape" && close());
+  document.addEventListener("scroll", (e) => e.target !== box && close(), true);
+}
+
 // ---- Arranging things ----
 
 const picker = document.getElementById("picker");

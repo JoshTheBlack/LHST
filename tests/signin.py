@@ -219,6 +219,17 @@ check("a year can be added once", len(years) == 1 and years[0]["main"] and api("
 row1 = {"kind": "tv", "tmdb_id": 1, "season": 1, "cover": None, "values": {"Title": "Test " + evil, "Category": "Television", "Season": "S01", "Air Dates": {"start": "2026-01-08", "end": "2026-03-05"}, "Quarter": "Q1", "Year": "2026", "Logline": evil}}
 r = api("POST", "entries", L, json=row1); pid = r.json().get("page_id", "x"); check(f"a title can be added {r.text if r.status_code != 200 else str()}", r.status_code == 200)
 check("only once", api("POST", "entries", L, json=row1).status_code == 409)
+# A show that runs into the next year
+both = {**row1, "tmdb_id": 2, "values": {**row1["values"], "Title": "Crossing", "Air Dates": {"start": "2026-12-08", "end": "2027-02-09"}, "Quarter": "Q4"}}
+alone = api("POST", "entries", L, json=both).json(); check("one year is enough while there is no other", alone["also"] == [] and api("DELETE", "entries/" + alone["page_id"], L).status_code == 204)
+y27 = next(y["id"] for y in api("POST", "years/2027", L, json={}).json() if y["year"] == 2027)
+r = api("POST", "entries", L, json=both).json(); other = (r.get("also") or [{}])[0]; there = json.dumps(api("GET", "entries/" + other.get("page_id", "x"), L).json())
+check("a show that runs on goes in both years", other.get("year") == 2027 and "2026-2027" in there and '"Q1"' in there and "2026-2027" not in json.dumps(api("GET", "entries/" + r["page_id"], L).json()))
+check("and only once in each", api("POST", "entries", L, json=both).status_code == 409 and sum(x["title"] == "Crossing" for x in api("GET", "entries?tracker=" + y27, L).json()) == 1)
+film = api("POST", "entries", L, json={**both, "kind": "movie", "season": None, "tmdb_id": 3, "values": {**both["values"], "Title": "Film", "Category": "Movie", "Season": ""}}).json()
+check("a movie stays in its own year", film.get("also") == [])
+check("undoing takes both back", post(a, "/undo", csrf=token(a, "/"), page_id=r["page_id"]).status_code == 303 and all(api("GET", "entries/" + p, L).status_code == 404 for p in [r["page_id"], other["page_id"]]))
+check("cleared up", api("DELETE", "entries/" + film["page_id"], L).status_code == 204 and api("DELETE", "trash").status_code < 300 and api("DELETE", "trackers/" + y27, L).status_code == 204)
 pub = requests.get(APP + "/").text; page = requests.get(APP + "/title/" + pid).text
 check("visitors see it, escaped", "&lt;script&gt;" in pub and evil not in pub and "&lt;script&gt;" in page and evil not in page and "/edit" not in page and "csrf" not in page)
 check("editors can change it", "?edit=" in e.get(APP + "/title/" + pid).text or "edit=" in e.get(APP + "/title/" + pid).text)
@@ -230,6 +241,7 @@ fields = api("GET", "fields", L).json(); cov = next(f for f in fields if f["name
 check("fields can be changed", api("PUT", "fields", L, json={"fields": fields + [{"name": "Rating", "label": "Rating", "type": "number"}]}).status_code == 200)
 api("PATCH", "entries/" + pid, L, json={"values": {"Coverage": "Full secret", "Rating": "9"}})
 api("PUT", "page", L, json=[{"what": w} for w in ["@title", "Coverage", "Rating", "Logline"]])
+check("hidden fields stay out of the details too", "Full secret" not in requests.get(APP + "/title/" + pid + "/details").text and requests.get(APP + "/title/" + pid + "/details").status_code == 200)
 check("hidden fields stay hidden from visitors", "Full secret" not in requests.get(APP + "/title/" + pid).text and "Full secret" in e.get(APP + "/title/" + pid).text and "Rating" in requests.get(APP + "/title/" + pid).text)
 v = api("POST", "views", L, json={"name": evil, "type": "table", "fields": [{"name": "Coverage"}, {"name": "Rating"}], "group_by": "Coverage"}).json()
 x = requests.get(APP + "/?v=" + v["id"]).text; check("nor in views, or by grouping on them", "Full secret" not in x and "<th>Coverage" not in x and evil not in x and "Rating" in x and "Full secret" in e.get(APP + "/?v=" + v["id"]).text)
@@ -248,7 +260,7 @@ check("editors' layout pages open", all(e.get(APP + p).status_code == 200 for p 
 check("a year with titles stays", api("DELETE", "trackers/" + y26, L).status_code == 400)
 check("removed titles can come back", api("DELETE", "entries/" + pid, L).status_code == 204 and requests.get(APP + "/title/" + pid).status_code == 404 and api("GET", "trash", L).json()[0]["page_id"] == pid and api("POST", "trash/" + pid, L).status_code == 204 and requests.get(APP + "/title/" + pid).status_code == 200)
 check("editors can't delete for good", post(e, "/admin/trash", csrf=te, do="empty").status_code == 403 and post(e, "/admin/trash", csrf=te, do="delete", id=pid).status_code == 403)
-check("Browse can be closed", api("PUT", "settings/browse_public", json={"value": "no"}).status_code == 204 and all(requests.get(APP + p, allow_redirects=False).status_code == 303 for p in ["/", "/title/" + pid, "/logo/Hulu"]) and inside(e) and api("PUT", "settings/browse_public", json={"value": "yes"}).status_code == 204)
+check("Browse can be closed", api("PUT", "settings/browse_public", json={"value": "no"}).status_code == 204 and all(requests.get(APP + p, allow_redirects=False).status_code == 303 for p in ["/", "/title/" + pid, "/title/" + pid + "/details", "/logo/Hulu"]) and inside(e) and api("PUT", "settings/browse_public", json={"value": "yes"}).status_code == 204)
 check("storage is tried before it's saved", api("PUT", "pictures/storage", json={"endpoint": "http://127.0.0.1:1", "bucket": "x", "region": "x", "key": "x", "secret": "x"}).status_code == 500 and api("GET", "pictures/storage").json()["bucket"] is None)
 
 # Notion stays available as the way back

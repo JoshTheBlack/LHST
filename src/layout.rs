@@ -381,7 +381,9 @@ fn only_here(app: &App) -> Res<()> {
     if app.own() {
         Ok(())
     } else {
-        Err(Fail::bad("Layout works once titles are kept in this app. At the moment they're in Notion, so its own views and fields are used. An administrator can change that under Settings → Keep titles in this app, and Notion will stay in step."))
+        Err(Fail::bad(
+            "Layout works once titles are kept in this app. At the moment they're in Notion, so its own views and fields are used. An administrator can change that under Settings → Keep titles in this app, and Notion will stay in step.",
+        ))
     }
 }
 
@@ -516,7 +518,10 @@ pub async fn view(State(app): AppState, Editor(user): Editor, Path(id): Path<Str
                             } }
                             label .field { span { "Group order" } select name="reversed" { option value="no" { "As listed" } option value="yes" selected[v.groups_reversed] { "Reversed" } } }
                         }
-                        label .field { span { "Artwork on cards" } select name="cover" { option value="yes" { "Shown" } option value="no" selected[!v.cover] { "Hidden" } } }
+                        div .pair {
+                            label .field.not-table { span { "Artwork" } select name="cover" { option value="yes" { "Shown" } option value="no" selected[!v.cover] { "Hidden" } } }
+                            label .field { span { "Details when pointing at a title" } select name="details" { option value="yes" { "Shown" } option value="no" selected[!v.opens_details()] { "Hidden" } } }
+                        }
                     }
                     section .panel {
                         h2 { "Fields" }
@@ -559,6 +564,7 @@ fn read_view(f: &Fields, id: &str) -> View {
     v.group_by = Some(f.get("group").to_string()).filter(|g| !g.is_empty());
     v.groups_reversed = f.get("reversed") == "yes";
     v.cover = f.get("cover") != "no";
+    v.details = Some(f.get("details") != "no");
     for (k, x) in &f.0 {
         match k.as_str() {
             "field" => v.fields.push(Shown { name: x.clone(), label: x.clone(), width: normal_width(), wrap: false }),

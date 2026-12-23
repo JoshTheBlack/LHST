@@ -434,7 +434,7 @@ pub fn first_views() -> Vec<View> {
 // ---- Views ----
 
 /// Whether a title belongs in a view.
-fn passes(v: &View, e: &Entry) -> bool {
+pub fn passes(v: &View, e: &Entry) -> bool {
     v.filters.iter().all(|f| {
         let has: Vec<String> = match e.cell(&f.field) {
             Some(Cell::Tags(t)) => t.iter().map(|t| t.name.clone()).collect(),
