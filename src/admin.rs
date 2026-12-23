@@ -939,7 +939,7 @@ pub async fn change_settings(State(app): AppState, s: Submitted) -> Res<Response
 // ---- Activity ----
 
 pub async fn activity(State(app): AppState, a: Admin) -> Res<Html<String>> {
-    let rows = app.db().rows("SELECT happened, who, what FROM activity ORDER BY happened DESC LIMIT 200", &[]).await?;
+    let rows = app.activity().await?;
     Ok(page(
         &a.0,
         "Activity",
@@ -948,7 +948,13 @@ pub async fn activity(State(app): AppState, a: Admin) -> Res<Html<String>> {
             h1 { "Activity" }
             p .soft { "The latest 200 actions. Older entries are removed after 180 days." }
             ul .list.panel {
-                @for r in &rows { li .row { time .date { (date(int(r, "happened"))) } span .what { strong { (text(r, "what")) } small { (text(r, "who")) } } } }
+                @for r in &rows {
+                    li .row {
+                        time .date { (date(r.at)) }
+                        span .what { strong { (r.what) } small { (r.who) } }
+                        @if let Some(id) = &r.restores { (row_button(&a.0, "/admin/trash", "restore", id, "Restore")) }
+                    }
+                }
             }
         },
     ))

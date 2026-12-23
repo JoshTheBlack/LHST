@@ -818,6 +818,8 @@ pub struct Event {
     happened: Option<String>,
     who: String,
     what: String,
+    /// Set when this action removed a title that is still in the trash. `POST /api/v1/trash/{page_id}` with this ID restores it.
+    restores: Option<String>,
 }
 
 /// Which secrets are set, and where the app keeps its data. Full access.
@@ -855,8 +857,7 @@ async fn move_storage(State(app): AppState, FullKey(u): FullKey, body: Body<Move
 /// The latest 200 actions, newest first. Full access.
 #[utoipa::path(get, path = "/api/v1/activity", responses((status = 200, body = Vec<Event>), (status = 403, body = Problem)))]
 async fn activity(State(app): AppState, _u: FullKey) -> Reply<Vec<Event>> {
-    let rows = app.db().rows("SELECT happened, who, what FROM activity ORDER BY happened DESC LIMIT 200", &[]).await?;
-    Ok(Json(rows.iter().map(|r| Event { happened: when(int(r, "happened")), who: text(r, "who"), what: text(r, "what") }).collect()))
+    Ok(Json(app.activity().await?.into_iter().map(|h| Event { happened: when(h.at), who: h.who, what: h.what, restores: h.restores }).collect()))
 }
 
 // ---- Views, pages and fields ----

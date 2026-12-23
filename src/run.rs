@@ -8,7 +8,7 @@ use crate::{
     App,
     auth::{User, now},
     crypto,
-    db::text,
+    db::{int, text},
     edit::flat,
     error::{Fail, Res},
     store::{Kept, Title},
@@ -173,6 +173,21 @@ fn pairs(all: &[Title]) -> Vec<Vec<usize>> {
     out
 }
 
+/// One line of the activity list.
+pub struct Happened {
+    pub at: i64,
+    pub who: String,
+    pub what: String,
+    /// The title in the trash that this action put there.
+    pub restores: Option<String>,
+}
+
+/// The ID at the end of an entry about a removal. Other entries can end in an ID too, such as those about adding a title.
+fn removal(what: &str) -> Option<&str> {
+    let removed = ["Removed “", "Moved a row to the trash (", "Took “"].iter().any(|x| what.starts_with(x));
+    what.strip_suffix(')').filter(|_| removed)?.rsplit_once('(').map(|(_, id)| id)
+}
+
 impl App {
     /// The same show's rows in other years, including any in the trash.
     async fn siblings(&self, t: &Title) -> Res<Vec<Title>> {
@@ -281,6 +296,23 @@ impl App {
         Ok(out)
     }
 
+    // ---- Activity ----
+
+    /// The latest actions, newest first, with the title each removal can still bring back.
+    pub async fn activity(&self) -> Res<Vec<Happened>> {
+        let mut gone: HashSet<String> = if self.own() { self.trash().await?.into_iter().map(|t| t.id).collect() } else { HashSet::new() };
+        let rows = self.db().rows("SELECT happened, who, what FROM activity ORDER BY happened DESC LIMIT 200", &[]).await?;
+        Ok(rows
+            .iter()
+            .map(|r| {
+                let what = text(r, "what");
+                // Taken out of the set once used, so a title that was removed twice is offered at its latest removal only.
+                let restores = removal(&what).and_then(|id| gone.take(id));
+                Happened { at: int(r, "happened"), who: text(r, "who"), what, restores }
+            })
+            .collect())
+    }
+
     // ---- Years ----
 
     /// Whether a year without a tracker gets one as soon as a title needs it. While Notion is in use a new
@@ -358,7 +390,7 @@ impl App {
         for x in go {
             self.mark_removed(&x.id, now()).await?;
             let from = years.iter().find(|y| y.source == x.source).map(|y| y.name.as_str()).unwrap_or_default();
-            self.record(&by.name, &format!("Took “{}” off {from}, because its new dates are outside that year. It's in the trash.", x.one("Title"))).await;
+            self.record(&by.name, &format!("Took “{}” off {from}, because its new dates are outside that year. It's in the trash. ({})", x.one("Title"), x.id)).await;
         }
         Ok(())
     }
@@ -483,6 +515,14 @@ mod tests {
         let lost = a.absorb(&b);
         assert_eq!(lost, [("Air Dates".to_string(), "2026-12-02 to 2027-02-03".to_string(), "2026-12-01 to 2027-02-02".to_string())]);
         assert_eq!((a.one("Logline"), a.cover.as_str(), a.one("Quarter")), ("Only here".into(), "https://a.test/1.jpg", "Q4".into()));
+    }
+
+    #[test]
+    fn removals_are_told_from_other_entries() {
+        assert_eq!(removal("Removed “Show (2026)” from Tracker (ab-12)"), Some("ab-12"));
+        assert_eq!(removal("Moved a row to the trash (ab12)"), Some("ab12"));
+        assert_eq!(removal("Removed “Show” from the trash for good"), None);
+        assert_eq!(removal("Added “Show” to Tracker (ab12)"), None);
     }
 
     #[test]

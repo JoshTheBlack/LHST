@@ -288,6 +288,11 @@ check("the page editor saves", send("/admin/layout/page", [("csrf", lt), ("piece
 check("editors' layout pages open", all(e.get(APP + p).status_code == 200 for p in ["/admin/layout", "/admin/layout/page", "/admin/layout/fields", "/admin/layout/view/" + vid, "/updates", "/add", "/admin/trash"]))
 check("a year with titles stays", api("DELETE", "trackers/" + y26, L).status_code == 400)
 check("removed titles can come back", api("DELETE", "entries/" + pid, L).status_code == 204 and requests.get(APP + "/title/" + pid).status_code == 404 and api("GET", "trash", L).json()[0]["page_id"] == pid and api("POST", "trash/" + pid, L).status_code == 204 and requests.get(APP + "/title/" + pid).status_code == 200)
+api("DELETE", "entries/" + pid, L)
+offers = lambda: [x["what"] for x in api("GET", "activity").json() if x["restores"] == pid]
+mark = 'name="id" value="' + pid
+check("Activity offers it at the latest removal only", len(offers()) == 1 and offers()[0].startswith("Removed") and a.get(APP + "/admin/activity").text.count(mark) == 1)
+check("and restores it", post(a, "/admin/trash", csrf=token(a), do="restore", id=pid).status_code in (200, 303) and one(pid).status_code == 200 and offers() == [] and mark not in a.get(APP + "/admin/activity").text)
 check("editors can't delete for good", post(e, "/admin/trash", csrf=te, do="empty").status_code == 403 and post(e, "/admin/trash", csrf=te, do="delete", id=pid).status_code == 403)
 check("Browse can be closed", api("PUT", "settings/browse_public", json={"value": "no"}).status_code == 204 and all(requests.get(APP + p, allow_redirects=False).status_code == 303 for p in ["/", "/title/" + pid, "/title/" + pid + "/details", "/logo/Hulu"]) and inside(e) and api("PUT", "settings/browse_public", json={"value": "yes"}).status_code == 204)
 check("storage is tried before it's saved", api("PUT", "pictures/storage", json={"endpoint": "http://127.0.0.1:1", "bucket": "x", "region": "x", "key": "x", "secret": "x"}).status_code == 500 and api("GET", "pictures/storage").json()["bucket"] is None)
