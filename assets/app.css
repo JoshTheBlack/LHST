@@ -115,6 +115,8 @@ section .inline + .inline { margin-top: 1rem; }
 .list .done > a { opacity: .5; }
 .list .done > a:hover, .list .done > a:focus-visible { opacity: 1; }
 .list .row form { margin: 0; }
+/* Boxes fill their line everywhere else, which here would leave the name no room. */
+.list .row > input { flex: 0 0 6.5rem; width: auto; }
 .poster { border-radius: 3px; flex: none; object-fit: cover; width: 36px; height: 54px; background: var(--field); outline: 1px solid var(--line); }
 .what { flex: 1; min-width: 0; }
 .what strong, .what small { display: block; overflow-wrap: anywhere; }
