@@ -105,6 +105,8 @@ Endpoints marked “Full access” need a key made with full access, owned by an
 5. A show that runs into another year is also added to that year's tracker, as a row of its own. The answer lists those under `also`, and says in `problem` if one couldn't be added. Leave `tracker` out and don't add the second row yourself. The rows are one title from then on: a change to either changes both, apart from `Quarter` and `Year`, and removing or restoring one does the same to the other.
 6. Report what you added, with each `url` from the answer, and anything you left blank or weren't sure about.
 
+If the search really doesn't find it, also under its original name, use `title=<title>` instead of `tmdb_id` in step 3, and leave `tmdb_id` out in step 4. The draft is then nearly empty, so fill in what you know. TMDB is searched for it every week: an `IMDb` link connects it by itself, and a match by name waits under updates as `TMDB match`. Accept that only after checking it's the same title. `Quarter`, `Year` and `Week Day` are worked out from the start date when left out.
+
 A 409 saying the title is already in a tracker means just that. Change that row instead of adding a second one.
 
 ## Values
@@ -228,8 +230,10 @@ pub struct TrackerQuery {
 #[into_params(parameter_in = Query)]
 pub struct DraftQuery {
     kind: Kind,
-    tmdb_id: u64,
-    /// Required for shows.
+    /// Leave out for something that isn't on TMDB, and give `title` instead.
+    tmdb_id: Option<u64>,
+    title: Option<String>,
+    /// Required for shows on TMDB.
     season: Option<u32>,
     /// Tracker ID. Leave out to choose by start date.
     tracker: Option<String>,
@@ -271,7 +275,12 @@ async fn seasons(State(app): AppState, _u: KeyUser, Path(tmdb_id): Path<u64>) ->
 #[utoipa::path(get, path = "/api/v1/draft", params(DraftQuery), responses((status = 200, body = Draft), (status = 404, body = Problem)))]
 async fn draft(State(app): AppState, _u: KeyUser, q: Q<DraftQuery>) -> Reply<Draft> {
     let Query(q) = q?;
-    Ok(Json(app.draft(q.tracker.as_deref(), q.kind, q.tmdb_id, q.season).await?))
+    let title = q.title.as_deref().unwrap_or_default().trim();
+    Ok(Json(match q.tmdb_id {
+        Some(id) => app.draft(q.tracker.as_deref(), q.kind, id, q.season).await?,
+        None if title.is_empty() => return Err(Fail::bad("Give a `tmdb_id`, or a `title` for something that isn't on TMDB.").into()),
+        None => app.draft_by_hand(q.tracker.as_deref(), q.kind, title, q.season).await?,
+    }))
 }
 
 /// Rows now in the tracker.

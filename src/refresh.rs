@@ -39,6 +39,29 @@ use utoipa::ToSchema;
 
 const DAY: i64 = 86400;
 
+/// Listed among a title's updates when TMDB seems to have got a title that was added without it. Not a field.
+pub const MATCH: &str = "TMDB match";
+
+/// The title and season an address on TMDB stands for, as `tv:1399:2` or `movie:603`.
+fn item_at(link: &str, season: &str) -> Option<String> {
+    let (kind, id) = link.strip_prefix("https://www.themoviedb.org/")?.split_once('/')?;
+    let id: u64 = id.parse().ok()?;
+    match kind {
+        // Limited series and shows without a label have one season.
+        "tv" => Some(format!("tv:{id}:{}", season.trim_start_matches('S').parse().unwrap_or(1))),
+        "movie" => Some(format!("movie:{id}")),
+        _ => None,
+    }
+}
+
+/// Whether a name on TMDB can be this title, going by the year. Undated titles are left to a person.
+fn plausible(t: &Title, kind: Kind, year: &str) -> bool {
+    let (Some(starts), Ok(year)) = (t.start().map(|d| i64::from(d.year())), year.parse::<i64>()) else { return true };
+    let later_season = kind == Kind::Tv && t.one("Season").trim_start_matches('S').parse().is_ok_and(|n: u32| n > 1);
+    // TMDB has the year a show first aired, which for a later season can be long ago.
+    if later_season { year <= starts } else { (year - starts).abs() <= 1 }
+}
+
 /// How many titles have updates waiting, for the navigation. Kept here so that pages don't have to read every title.
 pub static WAITING: AtomicUsize = AtomicUsize::new(0);
 
@@ -243,7 +266,7 @@ impl Title {
 impl App {
     /// Which TMDB title and season this is, looking it up the first time.
     async fn identify(&self, t: &mut Title) -> Res<Option<(Kind, u64, Option<u32>)>> {
-        if t.item.is_empty() {
+        if t.item.is_empty() || crate::tracker::by_hand(&t.item) {
             let e = t.entry(&self.columns().await?, "");
             let Some((kind, id)) = self.on_tmdb(&e).await? else { return Ok(None) };
             t.item = match kind {
@@ -263,9 +286,22 @@ impl App {
         let trackers = self.trackers().await?;
         let home = trackers.iter().find(|x| x.source == t.source).cloned().ok_or_else(|| Fail::new(404, "This title's year is gone."))?;
         let Some((kind, id, season)) = self.identify(t).await? else {
+            // Whoever added it by hand had just searched.
+            if why != Why::Added {
+                match self.namesake(t, why).await? {
+                    Some(link) => t.updates.insert(MATCH.into(), Content::One(link)),
+                    None => t.updates.remove(MATCH),
+                };
+            }
             t.checked = now();
             self.keep_looked_at(t).await?;
-            return if why == Why::Asked { Err(Fail::new(404, "TMDB doesn't seem to have this title. Check its IMDb link.")) } else { Ok(0) };
+            return if !t.updates.is_empty() {
+                Ok(t.updates.len())
+            } else if why == Why::Asked {
+                Err(Fail::new(404, "TMDB doesn't seem to have this title. Check its IMDb link."))
+            } else {
+                Ok(0)
+            };
         };
         let more = if kind == Kind::Tv { "content_ratings,credits" } else { "credits,release_dates" };
         let d = self.tmdb(&format!("{}/{id}", kind.path()), &[("append_to_response", more)]).await?;
@@ -307,6 +343,20 @@ impl App {
         Ok(t.updates.len())
     }
 
+    /// A title on TMDB with the same name as one that isn't connected to it, as its address there.
+    async fn namesake(&self, t: &Title, why: Why) -> Res<Option<String>> {
+        let name = t.one("Title");
+        let kind = if t.one("Category").contains("Movie") { Kind::Movie } else { Kind::Tv };
+        // Every one that was turned down is remembered, so the next one gets its turn.
+        let no = flat(t.ignored.get(MATCH));
+        let hits = self.search(name.trim()).await?;
+        Ok(hits
+            .iter()
+            .filter(|h| h.kind == kind && h.title.trim().eq_ignore_ascii_case(name.trim()) && plausible(t, kind, &h.year))
+            .map(|h| format!("https://www.themoviedb.org/{}/{}", kind.path(), h.tmdb_id))
+            .find(|link| why == Why::Asked || !no.split(' ').any(|n| n == link)))
+    }
+
     /// Saves what a look found, without undoing anything a person changed while it was running.
     async fn keep_looked_at(&self, t: &mut Title) -> Res<()> {
         if let Some(live) = self.find_title(&t.id).await? {
@@ -344,6 +394,13 @@ impl App {
         let mut done = Values::new();
         for f in accept {
             if let Some(v) = t.updates.remove(f) {
+                if f == MATCH {
+                    if let Some(item) = item_at(&flat(Some(&v)), &t.one("Season")) {
+                        (t.item, t.checked) = (item, 0);
+                    }
+                    t.ignored.remove(f);
+                    continue;
+                }
                 t.set(f, &v);
                 t.ignored.remove(f);
                 t.by_hand.retain(|h| h != f);
@@ -351,7 +408,10 @@ impl App {
             }
         }
         for f in dismiss {
-            if let Some(v) = t.updates.remove(f) {
+            if let Some(mut v) = t.updates.remove(f) {
+                if let (MATCH, Some(before)) = (f.as_str(), t.ignored.get(f)) {
+                    v = Content::One(format!("{} {}", flat(Some(before)), flat(Some(&v))));
+                }
                 t.ignored.insert(f.clone(), v);
             }
         }
@@ -371,6 +431,11 @@ impl App {
         self.save_title(&t).await?;
         if done.contains_key("Air Dates") {
             self.spread(by, id).await?;
+        }
+        if accept.iter().any(|f| f == MATCH) {
+            // What TMDB has to say is offered right away. If it can't be reached now, the next round asks again.
+            let mut t = self.own_title(id).await?;
+            let _ = self.look(&mut t, Why::Daily).await.map_err(|f| f.log());
         }
         self.waiting().await?;
         if !accept.is_empty() {
@@ -508,7 +573,15 @@ impl App {
         let mut due: Vec<Title> = self.all_titles().await?;
         // Finished titles rarely change, so they're only looked at once, for the facts and episodes.
         let bare = |t: &Title| t.cover.is_empty() && t.poster.is_empty();
-        due.retain(|t| t.checked == 0 || (t.checked < now() - DAY && (bare(t) || t.end().is_none_or(|e| e.saturating_add(jiff::Span::new().days(30)) >= day))));
+        let unmatched = |t: &Title| t.item.is_empty() || crate::tracker::by_hand(&t.item);
+        due.retain(|t| {
+            t.checked == 0
+                || if unmatched(t) {
+                    t.checked < now() - 7 * DAY
+                } else {
+                    t.checked < now() - DAY && (bare(t) || t.end().is_none_or(|e| e.saturating_add(jiff::Span::new().days(30)) >= day))
+                }
+        });
         due.sort_by_key(|t| (t.checked, t.start().is_none(), t.start()));
         // One look does for every year a show is listed in.
         let mut runs = HashSet::new();
@@ -572,6 +645,7 @@ fn value(name: &str, v: Option<&Content>) -> Markup {
         @match v {
             None => { span .soft { "Blank" } }
             Some(Content::One(v)) if v.is_empty() => { span .soft { "Blank" } }
+            Some(Content::One(v)) if name == MATCH => { a href=(v) target="_blank" rel="noopener noreferrer" { "Its page on TMDB ↗" } small { "Same name. Open it and check that it's the same title, because accepting connects the two." } }
             Some(Content::One(v)) if name == "Air Time" => { (clock(v)) " ET" }
             Some(Content::One(v)) => { (v) }
             Some(Content::Many(v)) => { (v.join(", ")) }
@@ -686,6 +760,19 @@ pub async fn check(State(app): State<Arc<App>>, Path(id): Path<String>, s: Submi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_match_must_be_possible() {
+        assert_eq!(item_at("https://www.themoviedb.org/tv/7", "S02").as_deref(), Some("tv:7:2"));
+        assert_eq!(item_at("https://www.themoviedb.org/movie/7", "").as_deref(), Some("movie:7"));
+        assert_eq!(item_at("https://evil.test/tv/7", "S02"), None);
+        let mut t = Title::new("s");
+        assert!(plausible(&t, Kind::Movie, "1950"), "without a date anything goes");
+        t.set("Air Dates", &Content::Range { start: "2027-02-01".into(), end: None });
+        assert!(plausible(&t, Kind::Movie, "2026") && !plausible(&t, Kind::Movie, "1950") && plausible(&t, Kind::Movie, ""));
+        t.set("Season", &Content::One("S04".into()));
+        assert!(plausible(&t, Kind::Tv, "2019") && !plausible(&t, Kind::Tv, "2028"));
+    }
     use serde_json::json;
 
     fn one(v: &str) -> Content {

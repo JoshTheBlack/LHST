@@ -80,9 +80,11 @@ pub fn same_video(a: &str, b: &str) -> bool {
 impl App {
     /// The TMDB title a row is about: remembered from when it was added, else by IMDb link, else by name.
     pub async fn on_tmdb(&self, e: &Entry) -> Res<Option<(Kind, u64)>> {
+        let mut by_hand = false;
         if self.own()
             && let Some(t) = self.find_title(&e.row.page_id).await?.filter(|t| !t.item.is_empty())
         {
+            by_hand = crate::tracker::by_hand(&t.item);
             let mut p = t.item.split(':');
             if let (Some(kind), Some(Ok(id))) = (p.next(), p.next().map(str::parse)) {
                 return Ok(Some((if kind == "tv" { Kind::Tv } else { Kind::Movie }, id)));
@@ -101,6 +103,10 @@ impl App {
             if let Some(h) = hit(kind).or_else(|| hit(if kind == Kind::Tv { Kind::Movie } else { Kind::Tv })) {
                 return Ok(Some(h));
             }
+        }
+        if by_hand || crate::tracker::by_hand(&kept) {
+            // Someone looked and it wasn't there, so a namesake would be the wrong one. An IMDb link is sure.
+            return Ok(None);
         }
         let hits = self.search(&e.row.title).await?;
         let exact = hits.iter().find(|h| h.kind == kind && h.title.eq_ignore_ascii_case(e.row.title.trim()));

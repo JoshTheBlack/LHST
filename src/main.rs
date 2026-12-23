@@ -164,6 +164,7 @@ fn router(app: Arc<App>) -> Router {
     Router::new()
         .route("/", get(board::show))
         .route("/add", get(pages::home))
+        .route("/add/by-hand", get(pages::by_hand))
         .route("/add/{kind}/{id}", get(pages::choose))
         .route("/add/{kind}/{id}/other", get(pages::other_season))
         .route("/add/{kind}/{id}/{season}", get(pages::choose_season))

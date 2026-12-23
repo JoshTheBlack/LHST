@@ -242,6 +242,7 @@ pub async fn home(State(app): AppState, Editor(user): Editor, Query(f): Query<Fi
                 input type="search" name="q" value=(f.q) placeholder="Search by title" aria-label="Title" required maxlength="100" autofocus[f.q.is_empty()];
                 button .main { "Search" }
             }
+            p .soft { "Not on TMDB? " a href={ "/add/by-hand?title=" (url::form_urlencoded::byte_serialize(f.q.as_bytes()).collect::<String>()) "&ask=1" } { "Add it by hand" } }
             @if let Some(o) = overview { (o) }
             @else if hits.is_empty() {
                 p .empty { "Nothing on TMDB matches “" (f.q) "”. Check the spelling, or try the original title." }
@@ -453,6 +454,48 @@ pub async fn choose(State(app): AppState, Editor(user): Editor, Path((kind, id))
 }
 
 #[derive(Deserialize)]
+pub struct ByHand {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    kind: String,
+    /// Text, because the box can be left empty.
+    #[serde(default)]
+    season: String,
+    /// Set when the name came from a search and the rest is still to be asked.
+    #[serde(default)]
+    ask: String,
+}
+
+/// Adding something TMDB doesn't have: first what it is, then the same form as for any other title.
+pub async fn by_hand(State(app): AppState, Editor(user): Editor, Query(q): Query<ByHand>) -> Res<Response> {
+    if !q.title.trim().is_empty() && q.ask.is_empty() {
+        let d = app.draft_by_hand(None, kind_of(&q.kind)?, &q.title, q.season.trim().parse().ok().filter(|n| *n <= 200)).await?;
+        return Ok(editor(&user, &app.trackers().await?, &d, None, None));
+    }
+    Ok(page(
+        &user,
+        "Add a title by hand",
+        "/add",
+        html! {
+            p .crumb { a href="/add" { "← Search" } }
+            h1 { "Add a title by hand" }
+            p .soft { "For something TMDB doesn't have. Nothing gets filled in or kept up to date until TMDB has it too. That's checked every week once titles are kept in this app." }
+            form .panel action="/add/by-hand" {
+                label .field { span { "Title" } input name="title" value=(q.title) required maxlength="300" autofocus; }
+                div .inline {
+                    label .field.short { span { "Kind" } select name="kind" { option value="tv" { "Show" } option value="movie" selected[q.kind == "movie"] { "Movie" } } }
+                    label .field.short { span { "Season" } input type="number" name="season" value=(q.season) min="1" max="200"; }
+                }
+                p .soft { "Leave the season empty for a movie or a limited series." }
+                div .actions { button .main { "Continue" } }
+            }
+        },
+    )
+    .into_response())
+}
+
+#[derive(Deserialize)]
 pub struct Other {
     season: u32,
     #[serde(default)]
@@ -476,11 +519,12 @@ pub async fn choose_season(State(app): AppState, Editor(user): Editor, Path((kin
 
 // ---- Review form ----
 
-fn entry_inputs(user: &User, kind: Kind, id: u64, season: Option<u32>) -> Markup {
+fn entry_inputs(user: &User, kind: Kind, id: Option<u64>, season: Option<u32>) -> Markup {
     html! {
         (csrf(user))
         input type="hidden" name="kind" value=(kind.path());
-        input type="hidden" name="id" value=(id);
+        // A title that isn't on TMDB has none.
+        @if let Some(id) = id { input type="hidden" name="id" value=(id); }
         @if let Some(n) = season { input type="hidden" name="season" value=(n); }
     }
 }
@@ -541,13 +585,13 @@ fn video_picker(d: &Draft, chosen: &[String]) -> Markup {
     let outside = chosen.iter().find(|c| !d.videos.iter().any(|v| v.url == **c)).map(String::as_str).unwrap_or_default();
     html! {
         section .panel {
-            h2 { "Trailers" small { (d.videos.len()) " to choose from" } }
-            p .soft { "Ticked videos play on the title's page, in this order. The first also goes in the Trailer field. Choose up to " (MAX_VIDEOS) "." }
+            h2 { "Trailers" @if d.tmdb_id.is_some() { small { (d.videos.len()) " to choose from" } } }
+            @if !d.videos.is_empty() { p .soft { "Ticked videos play on the title's page, in this order. The first also goes in the Trailer field. Choose up to " (MAX_VIDEOS) "." } }
             @if let Some(n) = d.notes.get("Trailer").filter(|_| chosen.len() == 1 && d.videos.first().is_some_and(|v| v.url == chosen[0])) { p .notice { (n) } }
             (video_list(&d.videos, d.kind, chosen))
-            label .field { span { "Or link to another video" }
+            label .field { span { @if d.videos.is_empty() { "Link to a video" } @else { "Or link to another video" } }
                 input type="url" name="video" value=(outside) placeholder="https://" pattern="https://.*" maxlength="500";
-                em .hint { "This is added to the ones ticked above." }
+                em .hint { @if d.videos.is_empty() { "It plays on the title's page and goes in the Trailer field." } @else { "This is added to the ones ticked above." } }
             }
         }
     }
@@ -595,7 +639,17 @@ pub fn art_picker(backdrops: &[String], cover: Option<&str>, keep: Option<&str>)
 fn editor(user: &User, trackers: &[Tracker], d: &Draft, edited: Option<&NewEntry>, problem: Option<&str>) -> Response {
     let values = edited.map_or(&d.values, |e| &e.values);
     let cover = edited.map_or(d.cover.as_deref(), |e| e.cover.as_deref());
-    let here = format!("/add/{}/{}{}", d.kind.path(), d.tmdb_id, d.season.map_or(String::new(), |n| format!("/{n}")));
+    let season = d.season.map(|n| n.to_string()).unwrap_or_default();
+    let here = match d.tmdb_id {
+        Some(id) if season.is_empty() => format!("/add/{}/{id}", d.kind.path()),
+        Some(id) => format!("/add/{}/{id}/{season}", d.kind.path()),
+        None => {
+            let title = if let Some(Content::One(v)) = values.get("Title") { v.as_str() } else { "" };
+            let q = [("kind", d.kind.path()), ("title", title), ("season", &season)];
+            format!("/add/by-hand?{}", url::form_urlencoded::Serializer::new(String::new()).extend_pairs(q).finish())
+        }
+    };
+    let here: String = url::form_urlencoded::byte_serialize(here.as_bytes()).collect();
     let asked = edited.and_then(|e| e.tracker.as_deref()).unwrap_or_default();
     let has_trailer = d.fields.iter().any(|f| f.name == "Trailer");
     let chosen = match (edited, values.get("Trailer")) {
@@ -626,7 +680,7 @@ fn editor(user: &User, trackers: &[Tracker], d: &Draft, edited: Option<&NewEntry
             // Pressing Enter in a text box uses the first button, so that one must be the safe default.
             button .hidden tabindex="-1" aria-hidden="true" { "Preview" }
             section .panel {
-                h2 { "Artwork" small { (d.backdrops.len()) " on TMDB" } }
+                h2 { "Artwork" @if d.tmdb_id.is_some() { small { (d.backdrops.len()) " on TMDB" } } }
                 (art_picker(&d.backdrops, cover, None))
             }
             section .panel {
@@ -776,7 +830,10 @@ fn entry(f: &Fields) -> Res<NewEntry> {
     Ok(NewEntry {
         tracker: Some(f.get("tracker").into()),
         kind: kind_of(f.get("kind"))?,
-        tmdb_id: f.get("id").parse().map_err(|_| Fail::bad("The form was not understood."))?,
+        tmdb_id: match f.get("id") {
+            "" => None,
+            id => Some(id.parse().map_err(|_| Fail::bad("The form was not understood."))?),
+        },
         season: f.get("season").parse().ok(),
         cover,
         videos,
@@ -787,14 +844,14 @@ fn entry(f: &Fields) -> Res<NewEntry> {
 }
 
 async fn edit_again(app: &App, user: &User, e: &NewEntry, problem: Option<&str>) -> Res<Response> {
-    let d = app.draft(e.tracker.as_deref(), e.kind, e.tmdb_id, e.season).await?;
+    let d = app.draft_of(e).await?;
     Ok(editor(user, &app.trackers().await?, &d, Some(e), problem))
 }
 
 /// Back to the form with the person's edits intact, optionally swapping in a different logline.
 pub async fn review(State(app): AppState, s: Submitted) -> Res<Response> {
     let mut e = entry(&s.form)?;
-    let d = app.draft(e.tracker.as_deref(), e.kind, e.tmdb_id, e.season).await?;
+    let d = app.draft_of(&e).await?;
     if let Some(t) = d.texts.iter().find(|t| t.from == s.form.get("use")) {
         e.values.insert("Logline".into(), Content::One(t.text.clone()));
     }
@@ -802,12 +859,13 @@ pub async fn review(State(app): AppState, s: Submitted) -> Res<Response> {
 }
 
 pub async fn preview(State(app): AppState, s: Submitted) -> Res<Response> {
-    let e = entry(&s.form)?;
+    let mut e = entry(&s.form)?;
     let t = match app.target(&e).await {
         Ok(t) => t,
         Err(f) => return edit_again(&app, &s.user, &e, Some(&f.message)).await,
     };
     let fields = app.fields(&t.source).await?;
+    e.fill_in(t.year, &fields);
     if let Err(f) = app.check(&e, &fields) {
         return edit_again(&app, &s.user, &e, Some(&f.message)).await;
     }
@@ -937,7 +995,7 @@ mod tests {
         assert_eq!(e.new_options, ["Season"]);
         assert_eq!(e.values["Air Dates"], Content::Range { start: "2026-01-01".into(), end: None });
         assert_eq!(e.cover.as_deref(), Some("https://image.tmdb.org/t/p/original/a.jpg"));
-        assert_eq!((e.tmdb_id, e.season), (5, Some(2)));
+        assert_eq!((e.tmdb_id, e.season), (Some(5), Some(2)));
         assert!(entry(&form(&[("cover", "/../../x")])).is_err());
     }
 

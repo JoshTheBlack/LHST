@@ -47,7 +47,8 @@ pub type Values = BTreeMap<String, Content>;
 #[derive(Serialize, ToSchema)]
 pub struct Draft {
     pub kind: Kind,
-    pub tmdb_id: u64,
+    /// Nothing for a title that isn't on TMDB.
+    pub tmdb_id: Option<u64>,
     pub season: Option<u32>,
     pub heading: String,
     /// Suggested values, keyed by the tracker's field names.
@@ -98,7 +99,9 @@ pub struct NewEntry {
     #[serde(default)]
     pub tracker: Option<String>,
     pub kind: Kind,
-    pub tmdb_id: u64,
+    /// Leave out for a title that isn't on TMDB.
+    #[serde(default)]
+    pub tmdb_id: Option<u64>,
     #[serde(default)]
     pub season: Option<u32>,
     /// An https image address.
@@ -128,6 +131,45 @@ impl NewEntry {
     pub fn mismatches(&self, t: &Tracker) -> Vec<String> {
         mismatches(&self.values, t)
     }
+
+    /// Works out what follows from the start date, where it was left blank. TBD is a choice and stays.
+    pub fn fill_in(&mut self, tracker_year: i64, fields: &[Field]) {
+        let one = |f: &str| match self.values.get(f) {
+            Some(Content::One(v)) => v.trim().to_string(),
+            _ => String::new(),
+        };
+        let start = self.start();
+        let (quarter, year) = start.map_or(("TBD".into(), tracker_year.to_string()), |s| quarter_year(s, tracker_year));
+        let day = if one("Category") == "Television" { start.map_or("TBD", week_day) } else { "" };
+        let blank: Vec<(&str, String)> = [("Quarter", quarter), ("Year", year), ("Week Day", day.into())]
+            .into_iter()
+            .filter(|(f, v)| !v.is_empty() && one(f).is_empty() && fields.iter().any(|x| x.name == *f))
+            .collect();
+        for (f, v) in blank {
+            self.values.insert(f.into(), Content::One(v));
+            self.new_options.push(f.into());
+        }
+    }
+
+    /// What tells this title from others: its TMDB number, or its name and season when it has none.
+    fn item(&self) -> String {
+        let one = |f: &str| match self.values.get(f) {
+            Some(Content::One(v)) => v.trim().to_lowercase(),
+            _ => String::new(),
+        };
+        match (self.tmdb_id, self.season) {
+            (Some(id), Some(n)) => format!("{}:{id}:{n}", self.kind.path()),
+            (Some(id), None) => format!("{}:{id}", self.kind.path()),
+            (None, _) => format!("{BY_HAND}{}", crypto::hash(&format!("{}\0{}\0{}", self.kind.path(), one("Title"), one("Season")))),
+        }
+    }
+}
+
+const BY_HAND: &str = "hand:x";
+
+/// Whether an item was added without TMDB.
+pub fn by_hand(item: &str) -> bool {
+    item.starts_with(BY_HAND)
 }
 
 /// Calculated fields that no longer agree with the start date, usually because only the date was edited.
@@ -172,6 +214,8 @@ pub struct JustAdded {
     pub to: String,
     pub can_undo: bool,
 }
+
+const FOLLOWS: &str = "Left blank, the quarter, year and weekday are worked out from the first date.";
 
 /// The tracker's catch-all platform. Its logo differs from title to title, so it is never kept.
 pub const OTHER: &str = "Other";
@@ -561,6 +605,7 @@ impl App {
         let title = s(&d[if kind == Kind::Tv { "name" } else { "title" }]).unwrap_or_default();
         set("Title", title.clone());
         let mut of_season = Value::Null;
+        let mut unlisted = false;
         let (mut label, mut heading) = (String::new(), title.clone());
         let range;
         if let Some(n) = season {
@@ -571,6 +616,7 @@ impl App {
                         "Season",
                         "TMDB doesn't list this season yet, so what's here is about the show as a whole. The season's own details are offered as updates once TMDB has them.",
                     );
+                    unlisted = true;
                     json!({})
                 }
                 found => found?,
@@ -586,7 +632,7 @@ impl App {
                 let start = day(&sd["air_date"])?;
                 Some(Schedule { start, end: start, week_day: "TBD".into(), initial: "TBD".into(), note: Some("TMDB only has a start date for this season so far.") })
             });
-            set("Week Day", plan.as_ref().map_or("TBD".into(), |p| p.week_day.clone()));
+            set("Week Day", plan.as_ref().map_or(if unlisted { "" } else { "TBD" }.into(), |p| p.week_day.clone()));
             set("Initial Episode Release", plan.as_ref().map_or("TBD".into(), |p| p.initial.clone()));
             note("Air Dates", plan.as_ref().and_then(|p| p.note).unwrap_or("TMDB dates can be a day off from US air dates."));
             if eps.len() == 1 && plan.as_ref().is_some_and(|p| p.start > crate::board::today()) {
@@ -609,8 +655,13 @@ impl App {
         // Until the right tracker exists, work out values as if it did.
         let t_year = missing_year.unwrap_or(t.year);
         let (quarter, year) = range.map_or(("TBD".into(), t_year.to_string()), |(start, _)| quarter_year(start, t_year));
-        set("Quarter", quarter);
-        set("Year", year);
+        if unlisted {
+            // The dates are still to be typed in, and these are worked out from them.
+            note("Quarter", FOLLOWS);
+        } else {
+            set("Quarter", quarter);
+            set("Year", year);
+        }
         let mut makes_years: Vec<i64> = t.id.is_empty().then_some(t.year).into_iter().collect();
         if let Some((start, end)) = range {
             let begins = start.year() as i64;
@@ -664,7 +715,59 @@ impl App {
         values.retain(|k, _| fields.iter().any(|f| f.name == *k));
         let existing = self.tracker_rows(&t.source).await?.into_iter().find(|r| r.is(&title, &label, &imdb));
         let cover = s(&d["backdrop_path"]).filter(|p| is_image_path(p)).or(backdrops.first().cloned()).map(|p| tmdb::image(&p, "original"));
-        Ok(Draft { kind, tmdb_id: id, season, heading, values, notes, cover, backdrops, videos, texts, fields, existing, tracker: t, missing_year, makes_years })
+        Ok(Draft { kind, tmdb_id: Some(id), season, heading, values, notes, cover, backdrops, videos, texts, fields, existing, tracker: t, missing_year, makes_years })
+    }
+
+    /// A form for something TMDB doesn't have, with nothing in it but what was asked for.
+    pub async fn draft_by_hand(&self, asked: Option<&str>, kind: Kind, title: &str, season: Option<u32>) -> Res<Draft> {
+        let title = title.trim();
+        let t = self.tracker(asked).await?;
+        let fields = self.fields(&t.source).await?;
+        let season = season.filter(|n| *n > 0 && kind == Kind::Tv);
+        let label = season.map(|n| format!("S{n:02}")).unwrap_or_default();
+        let mut values = Values::new();
+        let category = if kind == Kind::Tv { "Television" } else { "Movie" };
+        for (f, v) in [("Title", title), ("Category", category), ("Season", &label)] {
+            if !v.is_empty() && fields.iter().any(|x| x.name == f) {
+                values.insert(f.into(), Content::One(v.into()));
+            }
+        }
+        let notes = BTreeMap::from([
+            ("Quarter".to_string(), FOLLOWS.to_string()),
+            ("IMDb".to_string(), "Worth adding if it has a page there. Once TMDB has the title too, this connects the two without anyone having to confirm it.".to_string()),
+        ]);
+        let existing = if title.is_empty() { None } else { self.tracker_rows(&t.source).await?.into_iter().find(|r| r.is(title, &label, "")) };
+        let heading = match (title.is_empty(), season) {
+            (true, _) => "Add a title by hand".into(),
+            (_, Some(n)) => format!("{title}, season {n}"),
+            _ => title.to_string(),
+        };
+        Ok(Draft {
+            kind,
+            tmdb_id: None,
+            season,
+            heading,
+            values,
+            notes,
+            cover: None,
+            backdrops: vec![],
+            videos: vec![],
+            texts: vec![],
+            fields,
+            existing,
+            tracker: t,
+            missing_year: None,
+            makes_years: vec![],
+        })
+    }
+
+    /// The form an entry was filled in on.
+    pub async fn draft_of(&self, e: &NewEntry) -> Res<Draft> {
+        match (e.tmdb_id, e.values.get("Title")) {
+            (Some(id), _) => self.draft(e.tracker.as_deref(), e.kind, id, e.season).await,
+            (None, Some(Content::One(title))) => self.draft_by_hand(e.tracker.as_deref(), e.kind, title, e.season).await,
+            _ => self.draft_by_hand(e.tracker.as_deref(), e.kind, "", e.season).await,
+        }
     }
 
     /// Checks every value against the tracker's own fields and converts it to Notion's format.
@@ -720,7 +823,11 @@ impl App {
         let t = self.target(e).await?;
         let others = self.also_in(e, &t).await?;
         // A title that can't be saved shouldn't leave an empty year behind.
-        self.check(e, &self.fields(&t.source).await?)?;
+        let fields = self.fields(&t.source).await?;
+        let mut filled = e.clone();
+        filled.fill_in(t.year, &fields);
+        let e = &filled;
+        self.check(e, &fields)?;
         let mut new_years: Vec<i64> = t.id.is_empty().then_some(t.year).into_iter().collect();
         let t = self.settled(user, t).await?;
         // Rows added together share this moment, which is how undoing one finds the others.
@@ -784,10 +891,7 @@ impl App {
         let (title, season) = (one("Title"), one("Season"));
         let imdb = one("IMDb").split("/title/").nth(1).and_then(|r| r.split('/').next()).unwrap_or_default().to_string();
 
-        let item = match e.season {
-            Some(n) => format!("{}:{}:{n}", e.kind.path(), e.tmdb_id),
-            None => format!("{}:{}", e.kind.path(), e.tmdb_id),
-        };
+        let item = e.item();
         let find = || async {
             self.rows.lock().await.remove(&t.source);
             Ok::<_, Fail>(self.tracker_rows(&t.source).await?.into_iter().find(|r| r.is(&title, &season, &imdb)))
@@ -873,7 +977,10 @@ impl App {
             if platform.is_empty() || !matches!(found, Logo::None) {
                 return Ok(found);
             }
-            let d = if kind == e.kind { self.title(kind, e.tmdb_id).await? } else { Value::Null };
+            let d = match e.tmdb_id {
+                Some(id) if kind == e.kind => self.title(kind, id).await?,
+                _ => Value::Null,
+            };
             let mut maker = maker_logo(kind, &d, platform);
             if maker.is_none() {
                 maker = self.maker_by_name(kind, platform).await?;
@@ -1104,7 +1211,7 @@ mod tests {
         let mut e = NewEntry {
             tracker: None,
             kind: Kind::Tv,
-            tmdb_id: 1,
+            tmdb_id: Some(1),
             season: Some(1),
             cover: None,
             videos: vec![],
