@@ -258,7 +258,13 @@ impl App {
         if elsewhere && self.db().row("SELECT id FROM pictures WHERE place = 's3'", &[]).await?.is_some() {
             return Err(Fail::bad("There are pictures in the present storage. Bring them back into the database first, then set up the new one."));
         }
-        b.try_out(&self.storage_http).await?;
+        b.try_out(&self.storage_http).await.map_err(|mut f| {
+            // Only an administrator sees this, and it's what tells a wrong address from a wrong key.
+            if !f.detail.is_empty() {
+                f.message += &format!(" Nothing was saved. The reason given: {}.", f.detail);
+            }
+            f
+        })?;
         self.save_setting("s3", &serde_json::to_string(&b).unwrap_or_default()).await?;
         self.record(&by.name, &format!("Set up picture storage in the bucket “{}”", b.bucket)).await;
         Ok(())
@@ -836,8 +842,8 @@ pub async fn settings(State(app): AppState, a: Admin) -> Res<Html<String>> {
                         button name="do" value="browse_public" { "Save" }
                     }
                     p .soft { "Single fields can be hidden from visitors under " a href="/admin/layout/fields" { "Layout" } "." }
-                } @else { p { "You can copy everything out of Notion and keep it here instead." } }
-                p { a .button href="/admin/titles" { @if app.own() { "Where titles live" } @else { "Move out of Notion" } } }
+                } @else { p { "Layout, the public Browse page and TMDB updates start working once titles are kept in this app. Notion can stay in use: changes go both ways until you turn it off." } }
+                p { a .button href="/admin/titles" { @if app.own() { "Where titles live" } @else { "Keep titles in this app" } } }
             }
             section .panel {
                 h2 { "Pictures" small { @if bucket.is_some() { "S3 storage" } @else { "In the database" } } }
@@ -854,8 +860,8 @@ pub async fn settings(State(app): AppState, a: Admin) -> Res<Html<String>> {
                                 label .field.wide { span { "Address" } input type="url" name="endpoint" required maxlength="300" placeholder="http://garage:3900"; }
                                 label .field { span { "Bucket" } input name="bucket" required maxlength="100"; }
                                 label .field { span { "Region" } input name="region" required maxlength="60" placeholder="garage"; em .hint { "“garage” for Garage, “auto” for R2." } }
-                                label .field { span { "Access key" } input name="key" required maxlength="200" autocomplete="off"; }
-                                label .field { span { "Secret key" } input type="password" name="secret" required maxlength="300" autocomplete="off"; }
+                                label .field { span { "Access key ID" } input name="key" required maxlength="200" autocomplete="off"; em .hint { "The ID, not the name you gave the key." } }
+                                label .field { span { "Secret access key" } input type="password" name="secret" required maxlength="300" autocomplete="off"; }
                             }
                             button name="do" value="s3" { "Check and save" }
                         }

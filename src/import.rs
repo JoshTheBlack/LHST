@@ -206,7 +206,7 @@ impl App {
     }
 
     async fn fetch_picture(&self, url: &str) -> Res<Vec<u8>> {
-        let bad = |e: reqwest::Error| Fail::new(502, "A picture could not be downloaded.").detail(crate::error::cause(e));
+        let bad = |e: reqwest::Error| Fail::from_call("The site a picture is on", "A picture could not be downloaded.", e);
         let r = self.http.get(url).send().await.and_then(|r| r.error_for_status()).map_err(bad)?;
         if r.content_length().is_some_and(|n| n > 12 << 20) {
             return Err(Fail::bad("A picture is larger than 12 MB."));

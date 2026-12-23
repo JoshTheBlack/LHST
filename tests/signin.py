@@ -249,7 +249,7 @@ check("a year with titles stays", api("DELETE", "trackers/" + y26, L).status_cod
 check("removed titles can come back", api("DELETE", "entries/" + pid, L).status_code == 204 and requests.get(APP + "/title/" + pid).status_code == 404 and api("GET", "trash", L).json()[0]["page_id"] == pid and api("POST", "trash/" + pid, L).status_code == 204 and requests.get(APP + "/title/" + pid).status_code == 200)
 check("editors can't delete for good", post(e, "/admin/trash", csrf=te, do="empty").status_code == 403 and post(e, "/admin/trash", csrf=te, do="delete", id=pid).status_code == 403)
 check("Browse can be closed", api("PUT", "settings/browse_public", json={"value": "no"}).status_code == 204 and all(requests.get(APP + p, allow_redirects=False).status_code == 303 for p in ["/", "/title/" + pid, "/logo/Hulu"]) and inside(e) and api("PUT", "settings/browse_public", json={"value": "yes"}).status_code == 204)
-check("storage is tried before it's saved", api("PUT", "pictures/storage", json={"endpoint": "http://127.0.0.1:1", "bucket": "x", "region": "x", "key": "x", "secret": "x"}).status_code >= 400 and api("GET", "pictures/storage").json()["bucket"] is None)
+check("storage is tried before it's saved", api("PUT", "pictures/storage", json={"endpoint": "http://127.0.0.1:1", "bucket": "x", "region": "x", "key": "x", "secret": "x"}).status_code == 500 and api("GET", "pictures/storage").json()["bucket"] is None)
 
 # Notion stays available as the way back
 check("no way back without a key", api("PUT", "titles-in", json={"in_app": False}).status_code == 400)

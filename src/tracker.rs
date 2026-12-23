@@ -709,7 +709,7 @@ impl App {
             body["children"] = shown.into_iter().filter(|v| !v.is_empty()).map(video_block).collect();
             match self.notion_post("pages", &body).await {
                 // After a timeout the row may exist, so look before reporting a failure.
-                Err(f) if f.status == 504 => find().await?.map(|r| Added { page_id: r.page_id, url: r.url }).ok_or(f),
+                Err(f) if f.why == crate::error::Why::NoAnswer => find().await?.map(|r| Added { page_id: r.page_id, url: r.url }).ok_or(f),
                 Err(f) => Err(f),
                 Ok(p) => Ok(Added { page_id: s(&p["id"]).unwrap_or_default(), url: s(&p["url"]).unwrap_or_default() }),
             }

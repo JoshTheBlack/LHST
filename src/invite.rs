@@ -110,8 +110,8 @@ impl App {
         if let Some(b) = body {
             r = r.json(&b);
         }
-        let r = r.send().await.map_err(|e| Fail::new(502, "The sign-in provider isn't answering.").detail(crate::error::cause(e)))?;
-        let status = r.status().as_u16();
+        let r = r.send().await.map_err(|e| Fail::service("The sign-in provider isn't answering.").detail(crate::error::cause(e)))?;
+        let (status, wait) = (r.status().as_u16(), crate::error::wait(r.headers()));
         if (200..300).contains(&status) {
             return Ok(r.json().await.unwrap_or_default());
         }
@@ -119,9 +119,9 @@ impl App {
         let why: String = r.text().await.unwrap_or_default().chars().take(300).collect();
         Err(match status {
             404 => Fail::new(404, "The sign-in provider couldn't find that invitation."),
-            401 | 403 => Fail::new(502, "The sign-in provider refused the app's invitation key."),
-            429 => Fail::new(503, "The sign-in provider is busy. Please try again in a minute."),
-            _ => Fail::new(502, "The sign-in provider didn't accept the invitation."),
+            401 | 403 => Fail::service("The sign-in provider refused the app's invitation key."),
+            429 => Fail::busy(wait, "The sign-in provider is busy. Please try again in a minute."),
+            _ => Fail::service("The sign-in provider didn't accept the invitation."),
         }
         .detail(format!("{status} {why}")))
     }
@@ -142,7 +142,7 @@ impl App {
         let expires = now() + i.days * 86400;
         let (path, body) = i.create(&email, expires, send);
         let answer = self.invite_call(i, Method::POST, path, Some(body)).await?;
-        let made = i.read(&answer).ok_or_else(|| Fail::new(502, "The sign-in provider's answer couldn't be read."))?;
+        let made = i.read(&answer).ok_or_else(|| Fail::service("The sign-in provider's answer couldn't be read."))?;
         // Sealed because in Authentik this ID is also the secret in the link.
         let saved = self.db().run("INSERT INTO invites (user_id, remote, expires) VALUES (?, ?, ?)", vals![user_id, self.vault.seal("invite", &made.id), expires]).await;
         if let Err(f) = saved {

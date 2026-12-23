@@ -44,7 +44,7 @@ To change from one to the other, bring the pictures back into the database, set 
 
 An installation that has been using Notion trackers goes on doing so until an administrator switches it.
 
-1. Go to **Settings → Move out of Notion** and copy everything. This only reads from Notion, and can be repeated.
+1. Go to **Settings → Keep titles in this app** and copy everything. This only reads from Notion, and can be repeated.
 2. Read the notes it gives you, then switch. Browse opens to the public at this point.
 3. Make changes in the app from then on. They reach Notion within a minute, and changes made in Notion arrive within a few minutes. If the same field changed in both, the app's version stays. The same page lists anything Notion hasn't accepted, and can switch back to working in Notion.
 4. Once you're finished with Notion, turn it off on that page. The app sends what is still waiting, then deletes its Notion key. This can't be undone. If the key is in `.env`, remove it there too.

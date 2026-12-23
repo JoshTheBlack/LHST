@@ -70,7 +70,7 @@ impl App {
     /// Databases made after the old tracker, with the same fields, that aren't connected yet.
     pub async fn find_copies(&self, from: &Tracker) -> Res<Vec<Copy>> {
         let original = self.notion_get(&format!("data_sources/{}", from.source)).await?;
-        let made = s(&original["created_time"]).and_then(|t| time(&t)).ok_or_else(|| Fail::new(502, "Notion sent an answer the app could not read."))?;
+        let made = s(&original["created_time"]).and_then(|t| time(&t)).ok_or_else(|| Fail::service("Notion sent an answer the app could not read."))?;
         let mut names: Vec<String> = self.fields(&from.source).await?.into_iter().map(|f| f.name).collect();
         names.sort();
         let known: Vec<String> = self.trackers().await?.into_iter().map(|t| t.source).collect();

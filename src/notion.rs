@@ -105,10 +105,10 @@ fn no_id(link: &str) -> &'static str {
 
 impl App {
     async fn notion_send(&self, build: impl Fn(&reqwest::Client) -> reqwest::RequestBuilder) -> Res<Value> {
-        let token = self.setting("notion_token").await?.ok_or_else(|| Fail::new(503, "The Notion key has not been set up yet. An administrator can add it under Settings."))?;
+        let token = self.setting("notion_token").await?.ok_or_else(|| Fail::not_set_up("The Notion key has not been set up yet. An administrator can add it under Settings."))?;
         for attempt in 0.. {
             let r = build(&self.http).bearer_auth(&token).header("Notion-Version", VERSION).send().await.map_err(|e| {
-                Fail::new(504, "Notion did not answer. It may still have saved the change, so check the tracker before trying again.").detail(crate::error::cause(e))
+                Fail::no_answer("Notion did not answer. It may still have saved the change, so check the tracker before trying again.").detail(crate::error::cause(e))
             })?;
             let status = r.status().as_u16();
             if status == 429 && attempt < 5 {
@@ -116,15 +116,16 @@ impl App {
                 tokio::time::sleep(Duration::from_secs(wait.clamp(1, 20))).await;
                 continue;
             }
+            let pause = crate::error::wait(r.headers());
             let body: Value = r.json().await.unwrap_or_default();
             let why = body["message"].as_str().unwrap_or_default().to_string();
             return match status {
                 200..=299 => Ok(body),
-                401 => Err(Fail::new(502, "Notion rejected the key. An administrator needs to update it under Settings.")),
-                403 | 404 => Err(Fail::new(502, MISSING).detail(why)),
+                401 => Err(Fail::service("Notion rejected the key. An administrator needs to update it under Settings.")),
+                403 | 404 => Err(Fail::service(MISSING).detail(why)),
                 400 => Err(Fail::new(400, format!("Notion did not accept that: {why}"))),
-                429 => Err(Fail::new(503, "Notion is busy. Please try again in a minute.")),
-                _ => Err(Fail::new(502, "Notion had a problem. Please try again shortly.").detail(format!("{status} {why}"))),
+                429 | 529 => Err(Fail::busy(pause, "Notion is busy. Please try again in a minute.")),
+                _ => Err(Fail::service("Notion had a problem. Please try again shortly.").detail(format!("{status} {why}"))),
             };
         }
         unreachable!("the loop returns on its last attempt")
@@ -218,7 +219,7 @@ impl App {
 
     pub async fn upload(&self, name: &str, mime: &str, bytes: Vec<u8>) -> Res<String> {
         let up = self.notion_post("file_uploads", &json!({"filename": name, "content_type": mime})).await?;
-        let id = s(&up["id"]).ok_or_else(|| Fail::new(502, "Notion did not accept the picture."))?;
+        let id = s(&up["id"]).ok_or_else(|| Fail::service("Notion did not accept the picture."))?;
         self.notion_send(|c| {
             let part = reqwest::multipart::Part::bytes(bytes.clone()).file_name(name.to_string()).mime_str(mime).expect("a valid media type");
             c.post(format!("https://api.notion.com/v1/file_uploads/{id}/send")).multipart(reqwest::multipart::Form::new().part("file", part))

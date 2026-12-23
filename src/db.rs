@@ -154,7 +154,7 @@ impl Db {
             .await
             // The driver's message can include the address with its password, so only the kind is kept.
             .map_err(|e| {
-                Fail::new(502, "Could not connect to the database. Check the address, username and password.").detail(match e {
+                Fail::service("Could not connect to the database. Check the address, username and password.").detail(match e {
                     sqlx::Error::PoolTimedOut => "timed out".to_string(),
                     sqlx::Error::Database(d) => format!("refused, code {}", d.code().unwrap_or_default()),
                     sqlx::Error::Tls(_) => "TLS failed".into(),

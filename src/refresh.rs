@@ -499,7 +499,7 @@ pub async fn decide(State(app): State<Arc<App>>, s: Submitted) -> Res<Redirect> 
 /// Checks one title because someone asked.
 pub async fn check(State(app): State<Arc<App>>, Path(id): Path<String>, s: Submitted) -> Res<Response> {
     if !app.own() {
-        return Err(Fail::bad("Titles can be checked against TMDB once they have been moved out of Notion."));
+        return Err(Fail::bad("Titles can be checked against TMDB once they are kept in this app. An administrator can change that under Settings."));
     }
     let mut t = app.own_title(&id).await?;
     match app.look(&mut t, Why::Asked).await {

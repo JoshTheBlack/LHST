@@ -33,7 +33,7 @@ pub struct Bucket {
 }
 
 fn down(e: impl ToString) -> Fail {
-    Fail::new(502, "The picture storage is not responding. Please try again shortly.").detail(e)
+    Fail::service("The picture storage is not responding. Please try again shortly.").detail(e)
 }
 
 /// Percent-encodes one part of a path the way request signing expects.
@@ -89,20 +89,20 @@ impl Bucket {
 
     async fn put(&self, http: &reqwest::Client, id: &str, mime: &str, bytes: Vec<u8>) -> Res<()> {
         let r = self.send(http, reqwest::Method::PUT, &object(id), bytes, Some(mime)).await?;
-        if r.status().is_success() { Ok(()) } else { Err(refused(r.status().as_u16())) }
+        if r.status().is_success() { Ok(()) } else { Err(refused(&r)) }
     }
 
     async fn get(&self, http: &reqwest::Client, id: &str) -> Res<Vec<u8>> {
         let r = self.send(http, reqwest::Method::GET, &object(id), vec![], None).await?;
         if !r.status().is_success() {
-            return Err(refused(r.status().as_u16()));
+            return Err(refused(&r));
         }
         Ok(r.bytes().await.map_err(|e| down(crate::error::cause(e)))?.to_vec())
     }
 
     async fn delete(&self, http: &reqwest::Client, id: &str) -> Res<()> {
         let r = self.send(http, reqwest::Method::DELETE, &object(id), vec![], None).await?;
-        if r.status().is_success() || r.status() == 404 { Ok(()) } else { Err(refused(r.status().as_u16())) }
+        if r.status().is_success() || r.status() == 404 { Ok(()) } else { Err(refused(&r)) }
     }
 
     /// Writes, reads and removes a small file, so mistakes show up before anything depends on it.
@@ -120,16 +120,16 @@ fn object(id: &str) -> String {
     format!("pictures/{id}")
 }
 
-fn refused(status: u16) -> Fail {
-    Fail::new(
-        502,
-        match status {
-            403 | 401 => "The picture storage refused the key. Check the key, its secret, the region and that it may use the bucket.",
-            404 => "The picture storage has no such bucket or file.",
-            _ => "The picture storage had a problem. Please try again shortly.",
-        },
-    )
-    .detail(status)
+fn refused(r: &reqwest::Response) -> Fail {
+    let status = r.status().as_u16();
+    match status {
+        // Storage says “slow down” with a 503.
+        429 | 503 => Fail::busy(crate::error::wait(r.headers()), "The picture storage is busy. Please try again in a minute."),
+        403 | 401 => Fail::service("The picture storage refused the key. Check the access key ID (not the key's name), its secret, the region and that it may use the bucket."),
+        404 => Fail::service("The picture storage has no such bucket or file."),
+        _ => Fail::service("The picture storage had a problem. Please try again shortly."),
+    }
+    .detail(format!("status {status}"))
 }
 
 /// The kind of picture, going by how the file starts rather than by what anyone calls it. SVG isn't here because it can carry scripts.
@@ -180,7 +180,7 @@ impl App {
         let missing = || Fail::new(404, "That picture is no longer here.");
         let r = self.db().row("SELECT mime, place, data FROM pictures WHERE id = ?", vals![id]).await?.ok_or_else(missing)?;
         let bytes = if text(&r, "place") == "s3" {
-            let b = self.bucket().await?.ok_or_else(|| Fail::new(503, "This picture is in storage that is no longer set up."))?;
+            let b = self.bucket().await?.ok_or_else(|| Fail::not_set_up("This picture is in storage that is no longer set up."))?;
             b.get(&self.storage_http, id).await?
         } else {
             B64.decode(text(&r, "data")).map_err(|_| missing())?

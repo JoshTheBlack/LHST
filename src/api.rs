@@ -70,8 +70,8 @@ impl From<BytesRejection> for ApiFail {
 }
 impl IntoResponse for ApiFail {
     fn into_response(self) -> Response {
-        self.0.log();
-        (self.0.status, Json(Problem { error: self.0.message })).into_response()
+        let error = self.0.message.clone();
+        self.0.into_reply(Json(Problem { error }))
     }
 }
 
@@ -104,7 +104,7 @@ Endpoints marked “Full access” need a key made with full access, owned by an
 4. `POST /api/v1/entries` with `kind`, `tmdb_id`, `season`, `cover` and `values` from the draft. Change or add to `values` first. Keep the suggestions you have no reason to change.
 5. Report what you added, with the `url` from the answer, and anything you left blank or weren't sure about.
 
-A 409 means the title is already on the tracker. Change that row instead of adding a second one.
+A 409 saying the title is already in a tracker means just that. Change that row instead of adding a second one.
 
 ## Values
 
@@ -137,7 +137,16 @@ Views, the title page and the fields are shared by every year. Read the present 
 
 These and the updates need titles to be stored in the app. While they are still in Notion, they answer with an error saying so.
 
-The tracker may be published on the web, where changes show at once. There is a limit of 240 requests a minute.";
+The tracker may be published on the web, where changes show at once. There is a limit of 240 requests a minute.
+
+## When something fails
+
+Every error has the reason in `error`.
+
+- 409: something is in the way, such as a title that is already there or a key that hasn't been set up. Trying again won't help until that changes.
+- 429: too many requests, here or at Notion, TMDB or another service. Wait the number of seconds in `Retry-After`, then try again.
+- 500: the app or a service it relies on failed or refused, and `error` says which. If you were adding or changing something, check whether it was saved before trying again.
+- 502, 503 and 504 never come from the app. They mean it can't be reached.";
 
 struct KeyScheme;
 impl Modify for KeyScheme {
@@ -398,7 +407,7 @@ async fn connect_tracker(State(app): AppState, KeyUser(u): KeyUser, body: Body<N
 }
 
 /// Trackers shared with the app's Notion key that aren't connected yet.
-#[utoipa::path(get, path = "/api/v1/trackers/available", responses((status = 200, body = Vec<crate::notion::Available>), (status = 503, body = Problem)))]
+#[utoipa::path(get, path = "/api/v1/trackers/available", responses((status = 200, body = Vec<crate::notion::Available>), (status = 409, description = "The Notion key isn't set up", body = Problem), (status = 429, description = "Notion is busy. `Retry-After` says how long to wait", body = Problem), (status = 500, description = "Notion failed or refused the key", body = Problem)))]
 async fn available_trackers(State(app): AppState, _u: KeyUser) -> Reply<Vec<crate::notion::Available>> {
     Ok(Json(app.available().await?))
 }
@@ -834,7 +843,7 @@ async fn activity(State(app): AppState, _u: FullKey) -> Reply<Vec<Event>> {
 // ---- Views, pages and fields ----
 
 fn only_here(app: &App) -> Result<(), ApiFail> {
-    if app.own() { Ok(()) } else { Err(Fail::bad("This works once titles have been moved out of Notion.").into()) }
+    if app.own() { Ok(()) } else { Err(Fail::bad("This works once titles are kept in the app. An administrator can change that under Settings → Keep titles in this app.").into()) }
 }
 
 #[derive(Deserialize, ToSchema)]

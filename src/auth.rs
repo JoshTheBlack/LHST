@@ -102,12 +102,14 @@ fn login_failed(detail: impl ToString) -> Fail {
     Fail::new(400, "Sign-in could not be completed. Please try again.").detail(detail)
 }
 
+const NO_PROVIDER: &str = "The sign-in service is not responding. Please try again shortly.";
+
 fn provider_down(e: reqwest::Error) -> Fail {
-    provider_wrong(crate::error::cause(e))
+    Fail::from_call("The sign-in service", NO_PROVIDER, e)
 }
 
 fn provider_wrong(detail: impl ToString) -> Fail {
-    Fail::new(502, "The sign-in service is not responding. Please try again shortly.").detail(detail)
+    Fail::service(NO_PROVIDER).detail(detail)
 }
 
 /// Subjects are only unique within one provider, so the issuer is part of the identity.
@@ -190,7 +192,8 @@ impl App {
             None => form.push(("client_id", &o.client_id)),
         }
         let r = req.form(&form).send().await.map_err(provider_down)?;
-        if r.status().is_client_error() {
+        // Being told to slow down says nothing about the person, so it mustn't sign them out.
+        if r.status().is_client_error() && r.status() != StatusCode::TOO_MANY_REQUESTS {
             tracing::info!(status = r.status().as_u16(), "the provider refused a token request");
             return Ok(None);
         }
@@ -209,7 +212,7 @@ impl App {
                         let sub = v["sub"].as_str().unwrap_or_default();
                         return if same(&identity(&p.meta.issuer, sub), ident) { Check::Valid(renewed) } else { Check::Ended };
                     }
-                    Ok(r) if r.status().is_client_error() => {}
+                    Ok(r) if r.status().is_client_error() && r.status() != StatusCode::TOO_MANY_REQUESTS => {}
                     _ => return Check::Unreachable,
                 }
             } else if attempt == 1 {
@@ -679,7 +682,7 @@ impl App {
         map.retain(|_, (m, _)| *m == minute);
         let n = &mut map.entry(who.to_string()).or_insert((minute, 0)).1;
         *n += 1;
-        if *n > 240 { Err(Fail::new(429, "Too many requests. Wait a minute and try again.")) } else { Ok(()) }
+        if *n > 240 { Err(Fail::busy(60 - now().rem_euclid(60) as u64, "Too many requests. Wait a minute and try again.")) } else { Ok(()) }
     }
 }
 

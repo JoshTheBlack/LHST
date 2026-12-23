@@ -322,7 +322,7 @@ impl App {
             return Ok(l.clone());
         }
         let d = self.notion_get(&format!("data_sources/{source}")).await?;
-        let database = s(&d["parent"]["database_id"]).ok_or_else(|| Fail::new(502, "Notion sent an answer the app could not read."))?;
+        let database = s(&d["parent"]["database_id"]).ok_or_else(|| Fail::service("Notion sent an answer the app could not read."))?;
         let (mut names, mut options) = (HashMap::new(), HashMap::new());
         for (name, p) in d["properties"].as_object().into_iter().flatten() {
             names.insert(decoded(p["id"].as_str().unwrap_or_default()), name.clone());

@@ -13,7 +13,7 @@ use crate::{
     board::{Block, pictures_in, player, sorted_out},
     db::{int, text},
     edit::{flat, same_video},
-    error::{Fail, Res},
+    error::{Fail, Res, Why},
     import::{cover_key, read_values},
     logos::Logo,
     model::{Field, Run},
@@ -216,7 +216,7 @@ fn sent(t: &Title, f: &Field, with_time: bool) -> Res<Value> {
 
 /// Whether a failure is about one title. Anything else means Notion can't be reached, so the rest would fail too.
 fn only_this(f: &Fail) -> bool {
-    f.status.is_client_error() || f.message == MISSING
+    (f.why == Why::Ours && f.status.is_client_error()) || f.message == MISSING
 }
 
 fn parsed<T: DeserializeOwned + Default>(v: &str) -> T {
@@ -449,7 +449,7 @@ impl App {
             body["cover"] = self.cover_for_notion(&t.cover).await?;
         }
         let r = self.notion_post("pages", &body).await?;
-        l.page = s(&r["id"]).ok_or_else(|| Fail::new(502, "Notion sent an answer the app could not read."))?;
+        l.page = s(&r["id"]).ok_or_else(|| Fail::service("Notion sent an answer the app could not read."))?;
         l.source = t.source.clone();
         l.ours = Side { data: t.data.clone(), cover: t.cover.clone(), videos: t.videos.clone() };
         l.theirs = Side { data: read_values(&r), cover: cover_key(&r), videos: t.videos.iter().filter(|v| player(v).is_some()).cloned().collect() };
@@ -755,8 +755,9 @@ impl App {
             return Err(Fail::bad("Notion is already turned off."));
         }
         if self.in_step().await? && !anyway {
-            if let Err(f) = self.catch_up(true, true).await {
-                return Err(Fail::new(409, format!("Notion couldn't be brought up to date first. {} You can also choose to turn it off anyway.", f.message)));
+            if let Err(mut f) = self.catch_up(true, true).await {
+                f.message = format!("Notion couldn't be brought up to date first. {} You can also choose to turn it off anyway.", f.message);
+                return Err(f);
             }
             let left = self.sync_report().await?.waiting;
             if !left.is_empty() {
@@ -779,13 +780,18 @@ impl App {
         if !self.in_step().await? {
             return Ok(());
         }
-        if let Err(f) = self.catch_up(false, true).await {
+        let heard = self.catch_up(false, true).await;
+        if let Err(f) = &heard {
             f.log();
         }
         let links = self.links().await?;
         let waiting = |t: &Title| id.is_none_or(|i| i == t.id) && links.get(&t.id).is_some_and(|l| !l.page.is_empty() && !l.gone);
         if self.trash().await?.iter().any(waiting) {
-            return Err(Fail::new(503, "Notion hasn't been told about this removal yet. Please try again in a few minutes."));
+            const LATER: &str = "Notion hasn't been told about this removal yet. Please try again in a few minutes.";
+            return Err(match heard {
+                Err(Fail { why: Why::Busy(wait), .. }) => Fail::busy(wait, LATER),
+                _ => Fail::service(LATER),
+            });
         }
         Ok(())
     }

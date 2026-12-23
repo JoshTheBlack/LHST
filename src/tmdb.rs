@@ -75,7 +75,7 @@ pub fn is_image_path(p: &str) -> bool {
 
 impl App {
     pub async fn tmdb(&self, path: &str, query: &[(&str, &str)]) -> Res<Value> {
-        let key = self.setting("tmdb_key").await?.ok_or_else(|| Fail::new(503, "The TMDB key has not been set up yet. An administrator can add it under Settings."))?;
+        let key = self.setting("tmdb_key").await?.ok_or_else(|| Fail::not_set_up("The TMDB key has not been set up yet. An administrator can add it under Settings."))?;
         let r = self
             .http
             .get(format!("https://api.themoviedb.org/3/{path}"))
@@ -83,13 +83,13 @@ impl App {
             .query(query)
             .send()
             .await
-            .map_err(|e| Fail::new(502, "TMDB is not responding. Please try again shortly.").detail(crate::error::cause(e)))?;
+            .map_err(|e| Fail::service("TMDB is not responding. Please try again shortly.").detail(crate::error::cause(e)))?;
         match r.status().as_u16() {
-            200 => r.json().await.map_err(|e| Fail::new(502, "TMDB sent an answer the app could not read.").detail(crate::error::cause(e))),
-            401 => Err(Fail::new(502, "TMDB rejected the key. An administrator needs to update it under Settings.")),
+            200 => r.json().await.map_err(|e| Fail::service("TMDB sent an answer the app could not read.").detail(crate::error::cause(e))),
+            401 => Err(Fail::service("TMDB rejected the key. An administrator needs to update it under Settings.")),
             404 => Err(Fail::new(404, "TMDB has no such title or season.")),
-            429 => Err(Fail::new(503, "TMDB is busy. Please try again in a moment.")),
-            n => Err(Fail::new(502, "TMDB had a problem. Please try again shortly.").detail(n)),
+            429 => Err(Fail::busy(crate::error::wait(r.headers()), "TMDB is busy. Please try again in a moment.")),
+            n => Err(Fail::service("TMDB had a problem. Please try again shortly.").detail(n)),
         }
     }
 
@@ -150,7 +150,7 @@ impl App {
         }
         // TMDB serves every SVG logo as a PNG too, so the app never has to handle SVG.
         let path = path.replace(".svg", ".png");
-        let bad = |e: reqwest::Error| Fail::new(502, "TMDB did not return the image.").detail(crate::error::cause(e));
+        let bad = |e: reqwest::Error| Fail::from_call("TMDB", "TMDB did not return the image.", e);
         let r = self.http.get(image(&path, "w500")).send().await.and_then(|r| r.error_for_status()).map_err(bad)?;
         Ok(r.bytes().await.map_err(bad)?.to_vec())
     }

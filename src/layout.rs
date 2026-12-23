@@ -381,7 +381,7 @@ fn only_here(app: &App) -> Res<()> {
     if app.own() {
         Ok(())
     } else {
-        Err(Fail::bad("Views, pages and fields can be changed here once titles have been moved out of Notion. An administrator can do that under Settings."))
+        Err(Fail::bad("Layout works once titles are kept in this app. At the moment they're in Notion, so its own views and fields are used. An administrator can change that under Settings → Keep titles in this app, and Notion will stay in step."))
     }
 }
 
