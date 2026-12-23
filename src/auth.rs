@@ -431,7 +431,11 @@ impl Fields {
 pub fn check_csrf(app: &App, headers: &HeaderMap, user: &User, sent: &str) -> Res<()> {
     let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
     let expected = app.cfg.app_url.origin().ascii_serialization();
-    if origin.is_some_and(|o| o != expected) || user.csrf.is_empty() || !same(&user.csrf, sent) {
+    if origin.is_some_and(|o| o != expected) {
+        // Another site gets this far too, so nothing is done. The hint is for someone who opened the app at a second address of its own.
+        return Err(Fail::new(403, format!("Changes only work when the app is open at {expected}. Open it there and try again.")));
+    }
+    if user.csrf.is_empty() || !same(&user.csrf, sent) {
         return Err(Fail::new(403, "This page has expired. Go back, reload it and try again."));
     }
     Ok(())

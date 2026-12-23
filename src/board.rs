@@ -935,7 +935,7 @@ pub async fn show(State(app): State<Arc<App>>, Visitor(user): Visitor, Query(q):
     for_visitor(&app, user, groups.iter_mut().flat_map(|g| &mut g.entries)).await?;
     let have = app.logo_names().await?;
     let mut hosts = Hosts::default();
-    let sheets = drawn(&v, &groups, &have, &mut hosts);
+    let sheets = drawn(&v, &groups, &have, &mut hosts, Some(t.year));
     // Views carry over from year to year only when they are the app's own.
     let year = |o: &Tracker| if app.own() { back_to(o, &v.id) } else { format!("/?t={}", o.id) };
     let years = || {
@@ -968,14 +968,27 @@ pub async fn show(State(app): State<Arc<App>>, Visitor(user): Visitor, Query(q):
     Ok(hosts.attach(shown_to(user, &v.name, "/", if trackers.len() > 1 { &links } else { &[] }, body), false))
 }
 
-/// A view's titles, ready to go on a page.
-fn drawn(v: &View, groups: &[Group], have: &HashSet<String>, hosts: &mut Hosts) -> Markup {
+/// Whether a group is a quarter that is already over. Earlier years stay open, because whoever opens one came to look back.
+fn is_over(v: &View, group: &str, year: i64, today: Date) -> bool {
+    let quarter = |n: &str| n.strip_prefix('Q').and_then(|n| n.parse::<i8>().ok());
+    v.group_by.as_deref() == Some("Quarter") && year == today.year() as i64 && quarter(group).is_some_and(|q| q < (today.month() + 2) / 3)
+}
+
+/// A view's titles, ready to go on a page. Given the year, quarters that are over start folded up.
+fn drawn(v: &View, groups: &[Group], have: &HashSet<String>, hosts: &mut Hosts, year: Option<i64>) -> Markup {
     let cards = matches!(v.kind.as_str(), "gallery" | "board");
     let next = next_up(groups.iter().flat_map(|g| &g.entries), jiff::Timestamp::now()).map(|e| e.row.page_id.clone()).unwrap_or_default();
     let label = v.fields.iter().find(|f| Some(&f.name) == v.group_by.as_ref()).map(|f| f.label.as_str());
     // A title in several groups is only marked in the first, because an ID can only be used once.
     let mut left = next.as_str();
+    let name = |g: &Group| if g.name.is_empty() { format!("No {}", label.or(v.group_by.as_deref()).unwrap_or_default()) } else { g.name.clone() };
     html! {
+        @if year.is_some() && v.group_by.is_some() && v.kind != "timeline" && groups.len() > 1 {
+            nav .jump .long[groups.iter().any(|g| name(g).chars().count() > 6)] aria-label="Jump to" {
+                a href="#top" { "↑ Top" }
+                @for (i, g) in groups.iter().enumerate() { @let n = name(g); a href={ "#group-" (i) } title=(n) { (n) } }
+            }
+        }
         @if !cards && !matches!(v.kind.as_str(), "table" | "list" | "timeline") {
             p .notice { "This is a " (v.kind) " view in Notion, which can't be drawn here, so its titles are shown as a table." }
         }
@@ -984,12 +997,13 @@ fn drawn(v: &View, groups: &[Group], have: &HashSet<String>, hosts: &mut Hosts) 
             @for g in groups { @if v.group_by.is_some() { h2 .split { (g.name) } } (timeline(v, g, have, hosts, &next)) }
         } @else {
             div .sheet[!cards] {
-                @for g in groups {
+                @for (i, g) in groups.iter().enumerate() {
                     @let mark = if g.entries.iter().any(|e| e.row.page_id == left) { std::mem::take(&mut left) } else { "" };
                     @let inside = if cards { gallery(v, g, have, hosts, mark) } else { table(v, g, have, hosts, mark) };
-                    @if let Some(by) = &v.group_by {
-                        details .group open {
-                            summary { span { @if g.name.is_empty() { "No " (label.unwrap_or(by)) } @else { (g.name) } } " " small { (g.entries.len()) } }
+                    @if v.group_by.is_some() {
+                        // Whatever is up next is always in sight, even if someone filed it under an earlier quarter.
+                        details .group id={ "group-" (i) } open[!mark.is_empty() || !year.is_some_and(|y| is_over(v, &g.name, y, today()))] {
+                            summary { span { (name(g)) } " " small { (g.entries.len()) } }
                             (inside)
                         }
                     } @else { (inside) }
@@ -1012,7 +1026,7 @@ pub async fn sample_view(app: &App, v: &View) -> Res<Response> {
         groups.iter_mut().for_each(|g| g.entries.truncate(6));
     }
     let mut hosts = Hosts::default();
-    let body = html! { p .soft { (total) " titles in " (t.year) @if v.kind != "timeline" { ". Showing the first few." } } div .browse { (drawn(v, &groups, &app.logo_names().await?, &mut hosts)) } };
+    let body = html! { p .soft { (total) " titles in " (t.year) @if v.kind != "timeline" { ". Showing the first few." } } div .browse { (drawn(v, &groups, &app.logo_names().await?, &mut hosts, None)) } };
     Ok(Html(body.into_string()).into_response())
 }
 
@@ -1314,6 +1328,17 @@ mod tests {
             "Quarter": {"type": "select", "select": quarter.map(|q| json!({"name": q, "color": "red\" onload=\"x"}))},
             "Genre": {"type": "multi_select", "multi_select": tags},
         }}))
+    }
+
+    #[test]
+    fn quarters_that_are_over_fold_up() {
+        let mut v = View::new("x", "gallery", &[]);
+        v.group_by = Some("Quarter".into());
+        let day = "2026-12-22".parse().unwrap();
+        assert_eq!(["Q1", "Q3", "Q4", "TBD", ""].map(|q| is_over(&v, q, 2026, day)), [true, true, false, false, false]);
+        assert!(!is_over(&v, "Q1", 2027, day) && !is_over(&v, "Q1", 2025, day));
+        v.group_by = Some("Studio/Platform".into());
+        assert!(!is_over(&v, "Q1", 2026, day));
     }
 
     #[test]

@@ -29,6 +29,12 @@ if (next && !location.hash && !(arrived && arrived.type === "back_forward")) {
   next.scrollIntoView({ block: "center" });
 }
 
+// A link to a folded group opens it, or there would be nothing to see on arrival.
+for (const a of document.querySelectorAll(".jump a")) {
+  const group = document.getElementById(a.hash.slice(1));
+  if (group) a.addEventListener("click", () => (group.open = true));
+}
+
 // ---- Arranging things ----
 
 const picker = document.getElementById("picker");

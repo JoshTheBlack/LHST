@@ -145,6 +145,7 @@ post = lambda s, path, **d: s.post(APP + path, data=d, allow_redirects=False)
 check("form without token refused", post(a, "/admin/people", do="add", email="x@example.com").status_code == 403)
 t = token(a)
 check("other origin refused", a.post(APP + "/admin/people", data={"csrf": t, "do": "add", "email": "x@example.com"}, headers={"Origin": "https://evil.test"}).status_code == 403)
+r = a.post(APP + "/admin/people", data={"csrf": t, "do": "add", "email": "x@example.com"}, headers={"Origin": "http://other.test"}); check("a wrong address is explained", r.status_code == 403 and "open at " + APP in r.text)
 check("person added", post(a, "/admin/people", csrf=t, do="add", email="Ed@Example.com", role="editor").status_code == 303)
 evil = "<script>alert(1)</script>"
 e, r = login("ed", sid="e1", tamper={"name": evil}); check("invited person gets in", inside(e))
