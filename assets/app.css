@@ -37,7 +37,31 @@ nav { display: flex; flex-wrap: wrap; gap: .25rem 1.1rem; flex: 1; }
 nav a { text-decoration: none; color: var(--soft); padding: .35rem 0; border-bottom: 1px solid transparent; }
 nav a:hover { color: var(--ink); }
 nav a[aria-current] { color: var(--ink); border-color: var(--silver); }
-.who { display: flex; align-items: center; gap: .75rem; color: var(--soft); font-size: .88rem; }
+
+/* Menus in the header */
+.wide-only { display: flex; gap: 1.1rem; }
+.narrow-only { display: none; }
+.menu { position: relative; margin: 0; }
+.menu > summary { display: flex; align-items: center; gap: .4rem; margin: 0; padding: .35rem 0; border-bottom: 1px solid transparent; list-style: none; }
+.menu > summary::-webkit-details-marker { display: none; }
+.menu > summary::after { content: ""; flex: none; width: .4rem; height: .4rem; margin-top: -.2rem; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); }
+.menu[open] > summary::after { margin-top: .2rem; transform: rotate(225deg); }
+.menu[open] > summary, .menu > summary.here { color: var(--ink); }
+.menu > summary.here { border-color: var(--silver); }
+.drop { position: absolute; z-index: 10; top: calc(100% + .4rem); left: -.75rem; min-width: 11rem; padding: .35rem; background: var(--deep); border: 1px solid var(--line-strong); border-radius: var(--radius); box-shadow: 0 12px 32px rgb(0 0 0 / .45); }
+.drop a, .drop button { display: block; width: 100%; padding: .5rem .65rem; border: 0; border-radius: 4px; background: none; color: var(--soft); font-weight: 400; text-align: left; text-decoration: none; }
+.drop a:hover, .drop button:hover { color: var(--ink); background: rgb(255 255 255 / .07); }
+.drop a[aria-current] { color: var(--ink); background: rgb(255 255 255 / .1); }
+.drop small { display: block; padding: .6rem .65rem .2rem; color: var(--soft); font-size: .74rem; overflow-wrap: anywhere; }
+.drop small:not(:first-child) { margin-top: .35rem; border-top: 1px solid var(--line); }
+.yours { font-size: .88rem; }
+.yours summary span { max-width: 14rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.yours .drop, .narrow-only .drop { left: auto; right: 0; }
+@media (max-width: 820px) {
+  .wide-only { display: none; }
+  .narrow-only { display: block; margin-left: auto; }
+  .narrow-only .drop { width: min(16rem, calc(100vw - 2rem)); max-height: calc(100vh - 6rem); overflow: auto; }
+}
 main { width: min(940px, 100%); margin: 0 auto; padding: clamp(1.5rem, 5vw, 3rem) 1rem; flex: 1; }
 footer { padding: 1.5rem; text-align: center; color: var(--soft); font-size: .78rem; }
 .lone { display: grid; place-content: center; justify-items: center; text-align: center; gap: .25rem; }
@@ -122,6 +146,21 @@ section .inline + .inline { margin-top: 1rem; }
 .what strong, .what small { display: block; overflow-wrap: anywhere; }
 .what strong { font-weight: 600; }
 .go { color: var(--soft); font-size: .88rem; white-space: nowrap; }
+.happened { flex: 1; min-width: 0; padding: .15rem 0; overflow-wrap: anywhere; }
+.happened p { margin: 0; max-width: none; color: #c3d3d3; }
+.happened p strong { color: var(--ink); font-weight: 600; }
+.happened .about { display: flex; flex-wrap: wrap; gap: .3rem; margin: .35rem 0 .3rem; }
+.happened small { display: block; margin: 0; font-size: .8rem; }
+.happened details { margin: .4rem 0; font-size: .88rem; }
+.happened summary { margin: 0; }
+.happened h3 { margin: 1rem 0 .4rem; font-size: .88rem; font-weight: 600; }
+.pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(16rem, 100%), 1fr)); gap: .6rem; }
+.pair > div { padding: .6rem .75rem; border: 1px solid var(--line); border-radius: 4px; background: rgb(255 255 255 / .04); }
+.pair small { margin-bottom: .25rem; color: var(--ink); }
+.pair p { white-space: pre-line; }
+.pair .gone { background: none; }
+.pair .gone p, .pair .gone small { color: var(--soft); }
+.pair img { display: block; max-width: 100%; max-height: 9rem; border-radius: 4px; }
 .date { color: var(--soft); font-size: .88rem; min-width: 4rem; font-variant-numeric: tabular-nums; }
 .tag { font-size: .78rem; color: var(--soft); border: 1px solid var(--line); border-radius: 99px; padding: .1rem .6rem; white-space: nowrap; }
 
@@ -307,13 +346,12 @@ hr { border: 0; border-top: 1px solid var(--line); margin: 1.5rem 0; }
   .preview { grid-template-columns: minmax(0, 1fr); }
   .brand img { height: 42px; }
   nav { order: 3; flex-basis: 100%; }
-  .who { margin-left: auto; }
   .search { flex-wrap: wrap; }
   .search input { flex: 1 1 100%; }
   .search button { flex: 1; }
   .grid .wide { grid-column: 1 / -1; }
   .list .row { flex-wrap: wrap; }
-  .list .row .what { flex-basis: 100%; }
+  .list .row .what, .list .row .happened { flex-basis: 100%; }
   .videos img, .videos .blank { width: 80px; height: 45px; }
   .videos li { display: block; padding-bottom: .5rem; }
   .videos .go { display: inline-block; padding: 0 0 0 8.4rem; }
@@ -349,6 +387,19 @@ tr.next > * { background: #17474a !important; box-shadow: inset 0 1px var(--warm
 .jump a:hover { background: rgb(255 255 255 / .1); }
 .group { scroll-margin-top: 4.5rem; }
 .sheet .group { scroll-margin-top: 0; }
+
+/* The filter stays in reach, because Browse opens partway down the page. */
+.find { position: sticky; top: .5rem; z-index: 4; width: min(19rem, 100%); margin: 0 0 1rem auto; border-radius: var(--radius); background: var(--deep); box-shadow: 0 4px 16px rgb(0 0 0 / .3); }
+.find[hidden], .unmatched { display: none !important; }
+.find input { width: 100%; padding-right: 6rem; border-color: var(--line-strong); }
+.find output { position: absolute; right: 2.4rem; top: 50%; transform: translateY(-50%); color: var(--soft); font-size: .8rem; pointer-events: none; }
+#titles { scroll-margin-top: 4.5rem; }
+@media (max-width: 900px) {
+  .find { width: 100%; }
+  .find ~ #titles .jump { top: 3.9rem; }
+  .find ~ #titles .group { scroll-margin-top: 7.5rem; }
+  .find ~ #titles .sheet .group { scroll-margin-top: 0; }
+}
 @media (min-width: 901px) {
   .jump { position: fixed; left: 1rem; top: 50%; transform: translateY(-50%); flex-direction: column; align-items: stretch; margin: 0; max-height: 80vh; scrollbar-width: thin; }
   .jump a { padding: .4rem .7rem; overflow: hidden; text-overflow: ellipsis; }

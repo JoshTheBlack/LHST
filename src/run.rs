@@ -183,7 +183,7 @@ pub struct Happened {
 }
 
 /// The ID at the end of an entry about a removal. Other entries can end in an ID too, such as those about adding a title.
-fn removal(what: &str) -> Option<&str> {
+pub fn removal(what: &str) -> Option<&str> {
     let removed = ["Removed “", "Moved a row to the trash (", "Took “"].iter().any(|x| what.starts_with(x));
     what.strip_suffix(')').filter(|_| removed)?.rsplit_once('(').map(|(_, id)| id)
 }

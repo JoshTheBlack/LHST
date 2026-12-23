@@ -20,12 +20,27 @@ function localise(root) {
 }
 localise(document);
 
+// ---- Menus close the way people expect ----
+
+const openMenu = () => document.querySelector(".menu[open]");
+document.addEventListener("click", (e) => {
+  const menu = openMenu();
+  if (menu && !menu.contains(e.target)) menu.open = false;
+});
+document.addEventListener("keydown", (e) => {
+  const menu = e.key === "Escape" && openMenu();
+  if (!menu) return;
+  // Otherwise the keyboard's place would be inside something that is no longer visible.
+  if (menu.contains(document.activeElement)) menu.querySelector("summary").focus();
+  menu.open = false;
+});
+
 // ---- Browse opens at whatever airs next ----
 
 // Not when going back or following a link to part of the page, where the browser already knows the place.
 const arrived = performance.getEntriesByType("navigation")[0];
 const next = document.getElementById("next");
-if (next && !location.hash && !(arrived && arrived.type === "back_forward")) {
+if (next && !location.hash && !new URLSearchParams(location.search).get("q") && !(arrived && arrived.type === "back_forward")) {
   next.scrollIntoView({ block: "center" });
 }
 
@@ -243,4 +258,83 @@ if (editor) {
   box.addEventListener("click", (e) => e.target.closest("a") && e.preventDefault());
   fit();
   show();
+}
+
+// ---- Filtering Browse while typing ----
+
+const find = document.querySelector(".find");
+if (find) {
+  const LANE = 38; // The height of a row on the timeline, as drawn by the server.
+  const box = find.querySelector("input");
+  const list = document.getElementById("titles");
+  // Accents and punctuation don't count, so "margos" finds "Margo’s".
+  const plain = (t) => t.normalize("NFD").replace(/[\u0300-\u036f'’‘]/g, "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+  const items = [...list.querySelectorAll("[data-words]")].map((el) => ({ el, words: " " + plain(el.dataset.words), id: (el.closest("a") || el.querySelector("a")).getAttribute("href") }));
+  const total = new Set(items.map((i) => i.id)).size;
+  const groups = [...list.querySelectorAll(".group")].map((el, i) => ({ el, open: el.open, count: el.querySelector("summary small"), all: el.querySelector("summary small").textContent, jump: list.querySelector(`.jump a[href="#group-${i}"]`) }));
+  const lines = [...list.querySelectorAll(".timeline")].map((el) => ({ el, svg: el.querySelector("svg"), height: el.querySelector("svg").getAttribute("height"), at: null }));
+  const inside = (el) => el.querySelectorAll("[data-words]:not(.unmatched)").length;
+  const links = document.querySelectorAll(".views a, .years a, nav[aria-label=Years] a");
+  let on = false;
+
+  // Each word typed has to begin a word of the title. Matching anywhere would find "hbo" in "Neighborhood".
+  const filter = () => {
+    const wanted = plain(box.value).split(" ").filter(Boolean);
+    const starting = wanted.length > 0 && !on;
+    const ending = wanted.length === 0 && on;
+    if (starting) {
+      for (const g of groups) g.open = g.el.open;
+      for (const l of lines) l.at = [l.el.scrollLeft, l.el.scrollTop];
+    }
+    on = wanted.length > 0;
+    for (const i of items) i.el.classList.toggle("unmatched", !wanted.every((w) => i.words.includes(" " + w)));
+    for (const g of groups) {
+      const n = inside(g.el);
+      g.el.classList.toggle("unmatched", on && !n);
+      if (g.jump) g.jump.classList.toggle("unmatched", on && !n);
+      g.count.textContent = on ? n : g.all;
+      // A quarter that is over starts folded up, which would hide what was found in it.
+      if (on) g.el.open = true;
+      else if (ending) g.el.open = g.open;
+    }
+    for (const l of lines) {
+      const bars = [...l.svg.querySelectorAll("a[data-words]")];
+      const left = bars.filter((b) => !b.classList.contains("unmatched"));
+      l.el.classList.toggle("unmatched", on && !left.length);
+      // The rows that are left close up. These are attributes because the page's security policy refuses inline styles.
+      for (const [row, b] of left.entries()) b.setAttribute("transform", `translate(0 ${(row - bars.indexOf(b)) * LANE})`);
+      l.svg.setAttribute("height", on ? left.length * LANE + 8 : l.height);
+      const spacers = l.el.querySelector(".spacers");
+      if (spacers) spacers.classList.toggle("unmatched", on);
+      if (on && left.length) l.el.scrollTo(Math.max(0, Math.min(...left.map((b) => +b.querySelector(".bar").getAttribute("x"))) - 40), 0);
+      else if (ending && l.at) l.el.scrollTo(...l.at);
+    }
+    for (const p of list.querySelectorAll(".part")) p.classList.toggle("unmatched", on && !inside(p));
+    const found = new Set(items.filter((i) => !i.el.classList.contains("unmatched")).map((i) => i.id)).size;
+    find.querySelector("output").textContent = on ? `${found} of ${total}` : "";
+    document.querySelector(".browse > .none").hidden = !on || found > 0;
+    // In the address too, so it is still there after opening a title and coming back.
+    const typed = on ? box.value.trim() : "";
+    const keep = (address) => {
+      const u = new URL(address, location.href);
+      if (typed) u.searchParams.set("q", typed);
+      else u.searchParams.delete("q");
+      return u.href;
+    };
+    history.replaceState(history.state, "", keep(location.href));
+    for (const a of links) a.href = keep(a.href);
+    // The page gets shorter, and what is left has to be in sight rather than above it.
+    if (on && list.getBoundingClientRect().top < 0) list.scrollIntoView({ block: "start", behavior: "instant" });
+  };
+
+  box.addEventListener("input", filter);
+  box.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape" || !box.value) return;
+    e.preventDefault();
+    box.value = "";
+    filter();
+  });
+  find.hidden = total === 0;
+  box.value = new URLSearchParams(location.search).get("q") || "";
+  if (box.value) filter();
 }

@@ -757,6 +757,13 @@ fn details_link(e: &Entry, v: &View) -> Option<String> {
     v.opens_details().then(|| format!("/title/{}/details", e.row.page_id))
 }
 
+/// What the filter on Browse looks through: the title, its season and its tags, such as the platform.
+/// Longer text is left out, because a title would then stay for a reason nobody can see.
+fn findable(e: &Entry) -> String {
+    let tags = e.cells.iter().filter(|(_, c)| matches!(c, Cell::Tags(_))).map(|(_, c)| words(c));
+    std::iter::once(e.row.title.clone()).chain(tags).collect::<Vec<_>>().join(" ")
+}
+
 /// When a title starts, for finding what airs next: its date, and the moment if a time is known.
 fn starts(e: &Entry) -> Option<(Date, Option<jiff::Timestamp>)> {
     let date = day(&e.row.start)?;
@@ -785,7 +792,7 @@ fn gallery(v: &View, g: &Group, have: &HashSet<String>, hosts: &mut Hosts, next:
         div .cards {
             @for e in &g.entries {
                 @let cover = e.cover.as_deref().filter(|_| v.cover).and_then(|c| hosts.allow(c));
-                a .card.later[e.row.start.as_str() > now.as_str()].next[e.row.page_id == next] id=[(e.row.page_id == next).then_some("next")] href=(title_link(e, v)) data-details=[details_link(e, v)] {
+                a .card.later[e.row.start.as_str() > now.as_str()].next[e.row.page_id == next] id=[(e.row.page_id == next).then_some("next")] href=(title_link(e, v)) data-words=(findable(e)) data-details=[details_link(e, v)] {
                     @if e.row.page_id == next { span .flag { "Next up" } }
                     @if let Some(c) = cover { img .cover src=(c) alt="" width="320" height="180" loading="lazy" referrerpolicy="no-referrer"; }
                     @else if v.cover { (stand_in(e, have, hosts)) }
@@ -809,7 +816,7 @@ fn table(v: &View, g: &Group, have: &HashSet<String>, hosts: &mut Hosts, next: &
             thead { tr { @for f in &v.fields { th scope="col" .first[f.name == "Title"] { (f.label) } } } }
             tbody {
                 @for e in &g.entries {
-                    tr .next[e.row.page_id == next] id=[(e.row.page_id == next).then_some("next")] {
+                    tr .next[e.row.page_id == next] id=[(e.row.page_id == next).then_some("next")] data-words=(findable(e)) {
                         @for f in &v.fields {
                             @if f.name == "Title" {
                                 th .first scope="row" { a href=(title_link(e, v)) data-details=[details_link(e, v)] { (icon(e, have, hosts)) span { (e.row.title) } } }
@@ -896,7 +903,7 @@ fn timeline(v: &View, g: &Group, have: &HashSet<String>, hosts: &mut Hosts, next
                         // The bar is only 32 pixels high, so the smallest copy TMDB has will do.
                         @let art = e.cover.as_deref().filter(|_| v.cover).and_then(|c| hosts.allow(c)).map(|c| c.replace("/t/p/w780/", "/t/p/w300/"));
                         @let from = x + if art.is_some() { THUMB } else { 0 };
-                        a .next[e.row.page_id == next] href=(title_link(e, v)) data-details=[details_link(e, v)] {
+                        a .next[e.row.page_id == next] href=(title_link(e, v)) data-words=(findable(e)) data-details=[details_link(e, v)] {
                             // The browser's own tooltip would cover the details.
                             @if !v.opens_details() { title { (e.row.title) ": " (long(&a.to_string())) " → " (long(&b.to_string())) } }
                             rect .bar x=(x) y=(y) width=((days(*b) - days(*a) + 1) * DAY) height=(LANE - 6) rx="5" {}
@@ -911,8 +918,10 @@ fn timeline(v: &View, g: &Group, have: &HashSet<String>, hosts: &mut Hosts, next
             }
         }
         @if !undated.is_empty() {
-            h2 .split { "Not on the timeline" }
-            ul .list.panel { @for e in undated { li { a href=(title_link(e, v)) data-details=[details_link(e, v)] { span .what { strong { (e.row.title) } } span .soft { @if e.row.start.is_empty() { "No date" } @else { (long(&e.row.start)) } } } } } }
+            div .part {
+                h2 .split { "Not on the timeline" }
+                ul .list.panel { @for e in undated { li data-words=(findable(e)) { a href=(title_link(e, v)) data-details=[details_link(e, v)] { span .what { strong { (e.row.title) } } span .soft { @if e.row.start.is_empty() { "No date" } @else { (long(&e.row.start)) } } } } } }
+            }
         }
     }
 }
@@ -1096,7 +1105,13 @@ pub async fn show(State(app): State<Arc<App>>, Visitor(user): Visitor, Query(q):
                     a href=(back_to(&t, &o.id)) aria-current=[(o.id == v.id).then_some("page")] { (o.name) }
                 }
             }
-            (sheets)
+            // Filtering happens in the browser, so the box only appears once the script is there to do it.
+            div .find hidden {
+                input type="search" placeholder="Filter titles" aria-label="Filter titles" autocomplete="off" spellcheck="false" maxlength="100";
+                output {}
+            }
+            p .empty.none hidden { "Nothing in this view matches. It may be in another view or year, and the filter stays on when you switch." }
+            div #titles { (sheets) }
         }
     };
     let links: Vec<(String, String, bool)> = trackers.iter().map(|o| (year(o), o.year.to_string(), o.id == t.id)).collect();
@@ -1133,7 +1148,7 @@ fn drawn(v: &View, groups: &[Group], have: &HashSet<String>, hosts: &mut Hosts, 
         }
         @if groups.is_empty() { p .empty { "Nothing in this view yet." } }
         @else if v.kind == "timeline" {
-            @for g in groups { @if v.group_by.is_some() { h2 .split { (g.name) } } (timeline(v, g, have, hosts, &next)) }
+            @for g in groups { div .part { @if v.group_by.is_some() { h2 .split { (g.name) } } (timeline(v, g, have, hosts, &next)) } }
         } @else {
             div .sheet[!cards] {
                 @for (i, g) in groups.iter().enumerate() {

@@ -1,3 +1,4 @@
+mod activity;
 mod admin;
 mod api;
 mod auth;
@@ -195,7 +196,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/admin/logos/fetch", post(admin::fetch_logos))
         .route("/admin/keys", get(admin::keys).post(admin::change_keys))
         .route("/admin/settings", get(admin::settings).post(admin::change_settings))
-        .route("/admin/activity", get(admin::activity))
+        .route("/admin/activity", get(activity::activity))
         .route("/login", get(auth::login_page))
         .route("/logout", post(auth::logout))
         .route("/auth/start", get(auth::start))

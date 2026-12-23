@@ -301,7 +301,7 @@ impl App {
     }
 }
 
-fn row_button(user: &User, to: &str, action: &str, id: &str, label: &str) -> Markup {
+pub fn row_button(user: &User, to: &str, action: &str, id: &str, label: &str) -> Markup {
     html! { form method="post" action=(to) { (csrf(user)) input type="hidden" name="id" value=(id); button .quiet name="do" value=(action) { (label) } } }
 }
 
@@ -489,11 +489,11 @@ pub async fn trash(State(app): AppState, Editor(user): Editor) -> Res<Html<Strin
     Ok(page(
         &user,
         "Trash",
-        "/admin/trackers",
+        "/admin/trash",
         html! {
-            p .crumb { a href="/admin/trackers" { "← Trackers" } }
             h1 { "Trash" }
-            @if list.is_empty() { p .empty { "Nothing here. Titles you remove can be restored from this page." } }
+            @if !app.own() { p .empty { "Titles are kept in Notion at the moment, so removed ones are in Notion's own trash." } }
+            @else if list.is_empty() { p .empty { "Nothing here. Titles you remove can be restored from this page." } }
             @else {
                 p .soft { "Removed titles stay here until someone deletes them for good." }
                 ul .list.panel {
@@ -934,28 +934,4 @@ pub async fn change_settings(State(app): AppState, s: Submitted) -> Res<Response
         },
     )
     .into_response())
-}
-
-// ---- Activity ----
-
-pub async fn activity(State(app): AppState, a: Admin) -> Res<Html<String>> {
-    let rows = app.activity().await?;
-    Ok(page(
-        &a.0,
-        "Activity",
-        "/admin/activity",
-        html! {
-            h1 { "Activity" }
-            p .soft { "The latest 200 actions. Older entries are removed after 180 days." }
-            ul .list.panel {
-                @for r in &rows {
-                    li .row {
-                        time .date { (date(r.at)) }
-                        span .what { strong { (r.what) } small { (r.who) } }
-                        @if let Some(id) = &r.restores { (row_button(&a.0, "/admin/trash", "restore", id, "Restore")) }
-                    }
-                }
-            }
-        },
-    ))
 }

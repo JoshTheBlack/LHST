@@ -2,7 +2,7 @@
 
 The Lorehounds' calendar of shows and movies. Anyone can browse it. Editors search TMDB, check the details, and add titles.
 
-- Browse opens without signing in, at whatever airs next. Dates appear the way each visitor writes them, and known air times in their own time zone. It can be limited to people who sign in.
+- Browse opens without signing in, at whatever airs next. A box filters it as you type, by title, season or tags such as the platform. Dates appear the way each visitor writes them, and known air times in their own time zone. It can be limited to people who sign in.
 - Views, the title page and the fields are all arranged in the app, by dragging, with a live preview.
 - Titles are compared with TMDB every day. Changes wait for an editor to accept them, field by field.
 - Titles TMDB doesn't have can be added by hand. TMDB is searched for them every week.

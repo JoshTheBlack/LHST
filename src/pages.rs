@@ -73,34 +73,51 @@ fn brand() -> Markup {
     html! { a .brand href="/" { img src="/assets/wordmark.png" alt="The Lorehounds Podcast" width="635" height="285"; } }
 }
 
+/// Pages that are needed less often, grouped into menus.
+const MANAGE: [(&str, &str); 4] = [("/admin/trackers", "Trackers"), ("/admin/trash", "Trash"), ("/admin/layout", "Layout"), ("/admin/logos", "Logos")];
+const ADMIN: [(&str, &str); 3] = [("/admin/people", "People"), ("/admin/settings", "Settings"), ("/admin/activity", "Activity")];
+const YOURS: [(&str, &str); 1] = [("/admin/keys", "API keys")];
+
 pub fn page(user: &User, title: &str, here: &str, body: Markup) -> Html<String> {
     let link = |to: &str, name: &str| html! { a href=(to) aria-current=[(here == to).then_some("page")] { (name) } };
+    let links = |list: &[(&str, &str)]| html! { @for (to, name) in list { (link(to, name)) } };
+    let sign_out = || html! { form method="post" action="/logout" { (csrf(user)) button { "Sign out" } } };
+    // The shared name makes the browser close one menu when another is opened.
+    let menu = |name: &str, list: &[(&str, &str)], last: Option<Markup>| {
+        html! {
+            details .menu name="menu" {
+                summary .here[list.iter().any(|(to, _)| *to == here)] { span { (name) } }
+                div .drop { (links(list)) @if let Some(x) = last { (x) } }
+            }
+        }
+    };
     shell(
         title,
         html! {
             a .skip href="#main" { "Skip to content" }
-            header .top {
+            header .top.signed-in {
                 (brand())
                 nav aria-label="Main" {
                     (link("/", "Browse"))
-                    @if user.editor {
-                        (link("/add", "Add a title"))
-                        a href="/updates" aria-current=[(here == "/updates").then_some("page")] { "Updates" @let n = crate::refresh::WAITING.load(std::sync::atomic::Ordering::Relaxed); @if n > 0 { " " span .count { (n) } } }
-                        (link("/admin/trackers", "Trackers"))
-                        (link("/admin/layout", "Layout"))
-                        (link("/admin/logos", "Logos"))
-                        (link("/admin/keys", "API keys"))
-                    }
-                    @if user.admin {
-                        (link("/admin/people", "People"))
-                        (link("/admin/settings", "Settings"))
-                        (link("/admin/activity", "Activity"))
+                    (link("/add", "Add a title"))
+                    a href="/updates" aria-current=[(here == "/updates").then_some("page")] { "Updates" @let n = crate::refresh::WAITING.load(std::sync::atomic::Ordering::Relaxed); @if n > 0 { " " span .count { (n) } } }
+                    span .wide-only {
+                        (menu("Manage", &MANAGE, None))
+                        @if user.admin { (menu("Admin", &ADMIN, None)) }
                     }
                 }
-                form .who method="post" action="/logout" {
-                    (csrf(user))
-                    span { (user.name) }
-                    button .quiet { "Sign out" }
+                div .wide-only.yours { (menu(&user.name, &YOURS, Some(sign_out()))) }
+                // Small screens get everything in one menu. The styles show one arrangement or the other.
+                details .menu.narrow-only name="menu" {
+                    summary .here[MANAGE.iter().chain(&ADMIN).chain(&YOURS).any(|(to, _)| *to == here)] { span { "Menu" } }
+                    div .drop {
+                        small { "Manage" }
+                        (links(&MANAGE))
+                        @if user.admin { small { "Admin" } (links(&ADMIN)) }
+                        small { (user.name) }
+                        (links(&YOURS))
+                        (sign_out())
+                    }
                 }
             }
             main #main { (body) }
