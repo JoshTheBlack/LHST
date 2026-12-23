@@ -148,9 +148,20 @@ impl App {
             let all = list(&list_of["results"]).iter().filter_map(|e| Some((squash(&s(&e["name"])?), s(&e["id"])?, s(&e["url"]).unwrap_or_default()))).collect();
             *cache = Some((std::time::Instant::now(), all));
         }
-        let want = squash(platform);
-        cache.as_ref()?.1.iter().find(|(n, ..)| *n == want || n.strip_prefix('s') == Some(&want)).map(|(_, id, url)| (id.clone(), url.clone()))
+        cache.as_ref()?.1.iter().filter_map(|e| Some((emoji_rank(&e.0, platform)?, e))).min_by_key(|(rank, _)| *rank).map(|(_, (_, id, url))| (id.clone(), url.clone()))
     }
+}
+
+/// How well an emoji's squashed name suits a platform, lowest best. None if it's for something else.
+fn emoji_rank(name: &str, platform: &str) -> Option<usize> {
+    let own = squash(platform);
+    // The Lorehounds named these emojis after the service rather than the platform option.
+    let other = match own.as_str() {
+        "amazon" => Some("prime"),
+        "hbomax" => Some("hbo"),
+        _ => None,
+    };
+    [Some(own.as_str()), other].into_iter().flatten().position(|n| name == n || name.strip_prefix('s') == Some(n))
 }
 
 fn squash(name: &str) -> String {
@@ -233,6 +244,16 @@ mod tests {
         let mut out = Cursor::new(vec![]);
         RgbaImage::from_pixel(w, h, Rgba(c)).write_to(&mut out, ImageFormat::Png).unwrap();
         out.into_inner()
+    }
+
+    #[test]
+    fn emoji_names() {
+        assert_eq!(emoji_rank(&squash("s_prime"), "Amazon"), Some(1));
+        assert_eq!(emoji_rank(&squash("s_hbo"), "HBO Max"), Some(1));
+        assert_eq!(emoji_rank(&squash("HBO Max"), "HBO Max"), Some(0));
+        assert_eq!(emoji_rank(&squash("s_max"), "HBO Max"), None);
+        assert_eq!(emoji_rank(&squash("s_netflix"), "Netflix"), Some(0));
+        assert_eq!(emoji_rank(&squash("s_prime"), "Netflix"), None);
     }
 
     #[test]

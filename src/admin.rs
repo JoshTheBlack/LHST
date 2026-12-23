@@ -405,6 +405,8 @@ pub const STILL_INVITED: &str = "was removed and can't use the app, but their in
 
 pub async fn trackers(State(app): AppState, user: User) -> Res<Html<String>> {
     let list = app.trackers().await?;
+    // Connected trackers can still be managed here when Notion can't be reached.
+    let available = app.available().await;
     Ok(page(
         &user,
         "Trackers",
@@ -412,12 +414,36 @@ pub async fn trackers(State(app): AppState, user: User) -> Res<Html<String>> {
         html! {
             h1 { "Trackers" }
             p .soft { "Titles go to the tracker for the year they start. Undated titles go to the main one." }
+            h2 { "Connect a tracker" }
+            @match &available {
+                Err(f) => { p .notice.bad role="alert" { (f.message) } }
+                Ok(found) if found.is_empty() => {
+                    p .empty { "No other trackers are shared with this app. To share one, open it in Notion, choose ••• → " strong { "Connections" } ", and add the connection this app uses. It can take a minute to appear here." }
+                }
+                Ok(found) => {
+                    ul .list.panel {
+                        @for t in found {
+                            li { form .row method="post" {
+                                (csrf(&user))
+                                input type="hidden" name="link" value=(t.id);
+                                span .what { strong { @if t.name.is_empty() { "Untitled" } @else { (t.name) } } }
+                                input type="number" name="year" min="2000" max="2100" size="6" required value=[t.year] aria-label={ "Year of " (t.name) };
+                                button name="do" value="add" { "Connect" }
+                            } }
+                        }
+                    }
+                }
+            }
+            details {
+            summary { "Use a link instead" }
             form .inline.panel method="post" {
                 (csrf(&user))
                 label .field { span { "Link to the tracker in Notion" } input name="link" required maxlength="500" placeholder="https://www.notion.so/…"; }
                 label .field.short { span { "Year" } input type="number" name="year" min="2000" max="2100" required; }
                 button .main name="do" value="add" { "Connect" }
             }
+            }
+            @if !list.is_empty() { h2 { "Connected" } }
             @if let Some(next) = list.iter().map(|t| t.year + 1).max() {
                 p { a .button href={ "/admin/trackers/new/" (next) } { "Set up the " (next) " tracker" } }
             }
@@ -439,7 +465,7 @@ pub async fn trackers(State(app): AppState, user: User) -> Res<Html<String>> {
 
 pub async fn connect(app: &App, user: &User, name: &str, source: &str, year: i64) -> Res<()> {
     let fields = app.fields(source).await?;
-    if let Some(missing) = ["Title", "Category", "Air Dates", "Quarter", "Studio/Platform"].iter().find(|n| !fields.iter().any(|f| f.name == **n)) {
+    if let Some(missing) = crate::notion::NEEDED.iter().find(|n| !fields.iter().any(|f| f.name == **n)) {
         return Err(Fail::bad(format!("That database has no “{missing}” field, so it doesn't look like a show tracker.")));
     }
     let all = app.trackers().await?;

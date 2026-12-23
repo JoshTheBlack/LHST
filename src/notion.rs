@@ -182,6 +182,32 @@ pub fn id_from_link(link: &str) -> Option<String> {
     id.bytes().all(|b| b.is_ascii_hexdigit()).then(|| id.to_lowercase())
 }
 
+/// Fields a database must have for titles to be added to it.
+pub const NEEDED: [&str; 5] = ["Title", "Category", "Air Dates", "Quarter", "Studio/Platform"];
+
+/// A tracker the Notion key can reach that isn't connected yet.
+#[derive(Clone, Serialize, ToSchema)]
+pub struct Available {
+    /// Give this as the `link` to connect it.
+    pub id: String,
+    pub name: String,
+    /// The year in its name, if there is one.
+    pub year: Option<i64>,
+}
+
+fn year_in(name: &str) -> Option<i64> {
+    name.split(|c: char| !c.is_ascii_digit()).filter(|n| n.len() == 4).filter_map(|n| n.parse().ok()).find(|y| (2000..=2100).contains(y))
+}
+
+/// What to say about an address with no ID in it.
+fn no_id(link: &str) -> &'static str {
+    if link.contains(".notion.site") {
+        "That's the tracker's public web address, which doesn't say which database it is. Choose the tracker from the list on the Trackers page instead. If it isn't there, open it in Notion and add the app's connection under ••• → Connections."
+    } else {
+        "That doesn't look like a Notion link. Open the tracker in Notion and copy its address."
+    }
+}
+
 impl App {
     async fn notion_send(&self, build: impl Fn(&reqwest::Client) -> reqwest::RequestBuilder) -> Res<Value> {
         let token = self.setting("notion_token").await?.ok_or_else(|| Fail::new(503, "The Notion key has not been set up yet. An administrator can add it under Settings."))?;
@@ -224,11 +250,38 @@ impl App {
 
     /// Name and data source of the database behind a link.
     pub async fn find_database(&self, link: &str) -> Res<(String, String)> {
-        let id = id_from_link(link).ok_or_else(|| Fail::bad("That doesn't look like a Notion link. Open the tracker in Notion and copy its address."))?;
+        let id = id_from_link(link).ok_or_else(|| Fail::bad(no_id(link)))?;
         let d = self.notion_get(&format!("databases/{id}")).await?;
         let source = list(&d["data_sources"]).first().and_then(|x| s(&x["id"])).ok_or_else(|| Fail::bad("That page is not a Notion database."))?;
         let name = list(&d["title"]).iter().filter_map(|t| t["plain_text"].as_str()).collect();
         Ok((name, source))
+    }
+
+    /// Trackers shared with the Notion key that aren't connected yet, newest year first.
+    pub async fn available(&self) -> Res<Vec<Available>> {
+        let known: Vec<String> = self.trackers().await?.into_iter().map(|t| t.source).collect();
+        let (mut out, mut cursor) = (vec![], None::<String>);
+        loop {
+            let mut body = json!({"filter": {"property": "object", "value": "data_source"}, "page_size": 100});
+            if let Some(c) = &cursor {
+                body["start_cursor"] = json!(c);
+            }
+            let r = self.notion_post("search", &body).await?;
+            for d in list(&r["results"]) {
+                let (Some(source), Some(id)) = (s(&d["id"]), s(&d["parent"]["database_id"])) else { continue };
+                if known.contains(&source) || d["in_trash"] == true || NEEDED.iter().any(|n| d["properties"][*n].is_null()) {
+                    continue;
+                }
+                let name: String = list(&d["title"]).iter().filter_map(|t| t["plain_text"].as_str()).collect();
+                out.push(Available { year: year_in(&name), id, name });
+            }
+            cursor = s(&r["next_cursor"]);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        out.sort_by(|a, b| b.year.cmp(&a.year).then_with(|| a.name.cmp(&b.name)));
+        Ok(out)
     }
 
     pub async fn fields(&self, source: &str) -> Res<Vec<Field>> {
@@ -298,7 +351,7 @@ pub fn row(r: &Value) -> Row {
 
 #[cfg(test)]
 mod tests {
-    use super::id_from_link;
+    use super::{id_from_link, no_id, year_in};
 
     #[test]
     fn links() {
@@ -312,6 +365,16 @@ mod tests {
             assert_eq!(id_from_link(l).as_deref(), Some(id), "{l}");
         }
         assert_eq!(id_from_link("https://notion.so/2026showtracker"), None);
+        assert_eq!(id_from_link("https://team.notion.site/2026showtracker"), None);
+        assert!(no_id("https://team.notion.site/2026showtracker").contains("public web address"));
+        assert!(no_id("https://example.com").contains("doesn't look like"));
         assert_eq!(id_from_link("ééééééééééééééééééééééééééééééééééé"), None);
+    }
+
+    #[test]
+    fn years() {
+        assert_eq!(year_in("2027 TV Shows & Movies"), Some(2027));
+        assert_eq!(year_in("Shows (2026)"), Some(2026));
+        assert_eq!(year_in("Room 1408, 20261"), None);
     }
 }

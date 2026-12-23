@@ -143,6 +143,7 @@ pub fn router() -> (axum::Router<Arc<App>>, utoipa::openapi::OpenApi) {
         .routes(routes!(suggestions))
         .routes(routes!(views))
         .routes(routes!(view))
+        .routes(routes!(available_trackers))
         .routes(routes!(disconnect_tracker))
         .routes(routes!(main_tracker))
         .routes(routes!(find_year, set_up_year))
@@ -350,7 +351,7 @@ async fn suggestions(State(app): AppState, _u: KeyUser, Path(page_id): Path<Stri
 
 #[derive(Deserialize, ToSchema)]
 pub struct NewTracker {
-    /// The tracker's address in Notion.
+    /// The tracker's address in Notion, or the `id` of an available tracker. A public notion.site address with a custom name won't work.
     link: String,
     year: i64,
 }
@@ -361,6 +362,12 @@ async fn connect_tracker(State(app): AppState, KeyUser(u): KeyUser, body: Body<N
     let Json(b) = body?;
     app.connect_link(&u, b.link.trim(), b.year).await?;
     Ok(Json(app.trackers().await?))
+}
+
+/// Trackers shared with the app's Notion key that aren't connected yet.
+#[utoipa::path(get, path = "/api/v1/trackers/available", responses((status = 200, body = Vec<crate::notion::Available>), (status = 503, body = Problem)))]
+async fn available_trackers(State(app): AppState, _u: KeyUser) -> Reply<Vec<crate::notion::Available>> {
+    Ok(Json(app.available().await?))
 }
 
 /// Disconnect a tracker from this app. Nothing in Notion changes.
