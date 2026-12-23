@@ -16,6 +16,7 @@ mod notion;
 mod pages;
 mod pictures;
 mod refresh;
+mod run;
 mod store;
 mod sync;
 mod tmdb;
@@ -64,6 +65,10 @@ pub struct App {
     inviting: Mutex<()>,
     rows: Mutex<HashMap<String, board::Sheet>>,
     layouts: Mutex<HashMap<String, Arc<board::Layout>>>,
+    /// What is written on title pages in Notion, for visitors.
+    pages: Mutex<board::Pages>,
+    /// Held while Notion is read for a visitor, so that they can only cause one request at a time.
+    visiting: Mutex<()>,
     emoji: Mutex<Option<(Instant, Vec<Emoji>)>>,
     usage: SyncMutex<HashMap<String, (i64, u32)>>,
     /// Reaches picture storage, which may be on the same private network and so not use https.
@@ -160,6 +165,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/", get(board::show))
         .route("/add", get(pages::home))
         .route("/add/{kind}/{id}", get(pages::choose))
+        .route("/add/{kind}/{id}/other", get(pages::other_season))
         .route("/add/{kind}/{id}/{season}", get(pages::choose_season))
         .route("/review", post(pages::review))
         .route("/preview", post(pages::preview))
@@ -246,6 +252,8 @@ async fn run() -> Result<(), String> {
         inviting: Default::default(),
         rows: Default::default(),
         layouts: Default::default(),
+        pages: Default::default(),
+        visiting: Default::default(),
         emoji: Default::default(),
         usage: Default::default(),
         storage_http: auth::client(false),

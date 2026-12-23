@@ -455,14 +455,14 @@ async fn years(app: &App, user: &User) -> Res<Html<String>> {
     let list = app.trackers().await?;
     let titles = app.all_titles().await?;
     let next = list.iter().map(|t| t.year + 1).max().unwrap_or(crate::board::today().year() as i64);
-    let thrown = app.trash().await?.len();
+    let thrown = app.thrown().await?.len();
     Ok(page(
         user,
         "Trackers",
         "/admin/trackers",
         html! {
             h1 { "Trackers" }
-            p .soft { "One for each year. Titles go to the year they start in, and undated titles go to the main one. Every year shares the same views, which are set up under " a href="/admin/layout" { "Layout" } "." }
+            p .soft { "One for each year. Titles go to the year they start in, and undated titles go to the main one. A show that runs into another year is in both, as one title. " @if !app.in_step().await? { "This year and the next two are added by themselves when a title needs them. " } "Every year shares the same views, which are set up under " a href="/admin/layout" { "Layout" } "." }
             @if !list.is_empty() {
                 ul .list.panel {
                     @for t in &list {
@@ -485,8 +485,7 @@ async fn years(app: &App, user: &User) -> Res<Html<String>> {
 }
 
 pub async fn trash(State(app): AppState, Editor(user): Editor) -> Res<Html<String>> {
-    let list = app.trash().await?;
-    let years = app.trackers().await?;
+    let list = app.thrown().await?;
     Ok(page(
         &user,
         "Trash",
@@ -498,9 +497,9 @@ pub async fn trash(State(app): AppState, Editor(user): Editor) -> Res<Html<Strin
             @else {
                 p .soft { "Removed titles stay here until someone deletes them for good." }
                 ul .list.panel {
-                    @for t in &list {
+                    @for (t, years) in &list {
                         li .row {
-                            span .what { strong { (t.one("Title")) } small { (t.one("Season")) @if let Some(y) = years.iter().find(|y| y.source == t.source) { " · " (y.year) } " · removed " (date(t.removed)) } }
+                            span .what { strong { (t.one("Title")) } small { (t.one("Season")) @if !years.is_empty() { " · " (years.iter().map(i64::to_string).collect::<Vec<_>>().join(" and ")) } " · removed " (date(t.removed)) } }
                             (row_button(&user, "/admin/trash", "restore", &t.id, "Restore"))
                             @if user.admin { (row_button(&user, "/admin/trash", "delete", &t.id, "Delete for good")) }
                         }
@@ -835,14 +834,14 @@ pub async fn settings(State(app): AppState, a: Admin) -> Res<Html<String>> {
             }
             section .panel {
                 h2 { "Titles" small { @if app.own() { "In this app" } @else { "In Notion" } } }
-                @if app.own() {
                     form .inline method="post" {
                         (csrf(&a.0))
                         label .field { span { "Who can open Browse" } select name="value" { option value="yes" { "Everyone" } option value="no" selected[!public] { "Only people who sign in" } } }
                         button name="do" value="browse_public" { "Save" }
                     }
+                @if app.own() {
                     p .soft { "Single fields can be hidden from visitors under " a href="/admin/layout/fields" { "Layout" } "." }
-                } @else { p { "Layout, the public Browse page and TMDB updates start working once titles are kept in this app. Notion can stay in use: changes go both ways until you turn it off." } }
+                } @else { p { "Visitors see every field, up to a few minutes behind Notion. Hiding fields, Layout and TMDB updates start working once titles are kept in this app. Notion can stay in use: changes go both ways until you turn it off." } }
                 p { a .button href="/admin/titles" { @if app.own() { "Where titles live" } @else { "Keep titles in this app" } } }
             }
             section .panel {

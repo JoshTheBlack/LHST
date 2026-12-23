@@ -106,6 +106,14 @@ impl App {
         }
     }
 
+    /// The logo the app holds, without asking Notion for one. A drawn logo is only used if nobody chose their own.
+    pub async fn kept_logo(&self, platform: &str) -> Res<Option<Vec<u8>>> {
+        match self.stored_logo(platform, "custom").await? {
+            Some(png) => Ok(Some(png)),
+            None => self.stored_logo(platform, DRAWN).await,
+        }
+    }
+
     pub async fn save_logo(&self, platform: &str, kind: &str, png: &[u8]) -> Res<()> {
         let kept = self.save_picture(png.to_vec()).await?;
         let id = id_in(&kept).unwrap_or_default();

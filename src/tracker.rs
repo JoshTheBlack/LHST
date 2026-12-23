@@ -66,8 +66,10 @@ pub struct Draft {
     pub existing: Option<Row>,
     /// The tracker this would go to, chosen by start date unless one was asked for.
     pub tracker: Tracker,
-    /// Set when the title starts in a year that has no tracker yet. `tracker` is then only a stand-in.
+    /// Set when the title starts in a year that has no tracker yet, and somebody has to set one up first. `tracker` is then only a stand-in.
     pub missing_year: Option<i64>,
+    /// Years that have no tracker yet and get one when this is added.
+    pub makes_years: Vec<i64>,
 }
 
 #[derive(Clone, Serialize, ToSchema)]
@@ -469,10 +471,32 @@ impl App {
         if main.year == year {
             return Ok((main, None));
         }
-        Ok(match self.trackers().await?.into_iter().find(|t| t.year == year) {
+        Ok(match self.tracker_in(year).await? {
             Some(t) => (t, None),
             None => (main, Some(year)),
         })
+    }
+
+    /// A year's tracker. When there is none and it would be made on demand, this is what it will be like, with no ID yet.
+    async fn tracker_in(&self, year: i64) -> Res<Option<Tracker>> {
+        let all = self.trackers().await?;
+        if let Some(t) = all.iter().find(|t| t.year == year) {
+            return Ok(Some(t.clone()));
+        }
+        let made = self.makes_year(year).await?;
+        Ok(made.then(|| Tracker { id: String::new(), name: Self::name_for(&all, year), year, main: false, source: String::new() }))
+    }
+
+    /// The tracker itself, made now if it only existed as a plan.
+    async fn settled(&self, user: &User, t: Tracker) -> Res<Tracker> {
+        if !t.id.is_empty() {
+            return Ok(t);
+        }
+        // Someone else may have needed the same year a moment ago.
+        match self.trackers().await?.into_iter().find(|x| x.year == t.year) {
+            Some(t) => Ok(t),
+            None => self.make_year(user, t.year).await,
+        }
     }
 
     /// Rows of the newest trackers together, for spotting titles that are already in one of them.
@@ -540,7 +564,17 @@ impl App {
         let (mut label, mut heading) = (String::new(), title.clone());
         let range;
         if let Some(n) = season {
-            let sd = self.season(id, n).await?;
+            let sd = match self.season(id, n).await {
+                // A season is often announced long before TMDB lists it. The show is there, so the rest can be filled in by hand.
+                Err(f) if f.status == 404 => {
+                    note(
+                        "Season",
+                        "TMDB doesn't list this season yet, so what's here is about the show as a whole. The season's own details are offered as updates once TMDB has them.",
+                    );
+                    json!({})
+                }
+                found => found?,
+            };
             let eps = list(&sd["episodes"]);
             let dates: Vec<_> = eps.iter().map(|e| day(&e["air_date"])).collect();
             label = season_label(&d, n);
@@ -577,16 +611,20 @@ impl App {
         let (quarter, year) = range.map_or(("TBD".into(), t_year.to_string()), |(start, _)| quarter_year(start, t_year));
         set("Quarter", quarter);
         set("Year", year);
+        let mut makes_years: Vec<i64> = t.id.is_empty().then_some(t.year).into_iter().collect();
         if let Some((start, end)) = range {
             let begins = start.year() as i64;
             if begins > t_year || begins < t_year - 1 {
                 note("Year", &format!("This is outside {t_year}, the year of the tracker you're adding to."));
             } else if begins == t_year && end.year() > start.year() {
                 let next = end.year() as i64;
-                match self.trackers().await?.iter().any(|x| x.year == next) {
+                match self.tracker_in(next).await? {
                     _ if kind == Kind::Movie => {}
-                    true => note("Year", &format!("This runs into {next}, so it's added to that year's tracker as well.")),
-                    false => note("Year", &format!("This runs into {next}. There's no {next} tracker yet, so it's only added to {t_year}.")),
+                    Some(x) => {
+                        makes_years.extend(x.id.is_empty().then_some(next));
+                        note("Year", &format!("This runs into {next}, so it's added to that year's tracker as well."))
+                    }
+                    None => note("Year", &format!("This runs into {next}. There's no {next} tracker yet, so it's only added to {t_year}.")),
                 }
             }
         } else {
@@ -626,7 +664,7 @@ impl App {
         values.retain(|k, _| fields.iter().any(|f| f.name == *k));
         let existing = self.tracker_rows(&t.source).await?.into_iter().find(|r| r.is(&title, &label, &imdb));
         let cover = s(&d["backdrop_path"]).filter(|p| is_image_path(p)).or(backdrops.first().cloned()).map(|p| tmdb::image(&p, "original"));
-        Ok(Draft { kind, tmdb_id: id, season, heading, values, notes, cover, backdrops, videos, texts, fields, existing, tracker: t, missing_year })
+        Ok(Draft { kind, tmdb_id: id, season, heading, values, notes, cover, backdrops, videos, texts, fields, existing, tracker: t, missing_year, makes_years })
     }
 
     /// Checks every value against the tracker's own fields and converts it to Notion's format.
@@ -669,6 +707,10 @@ impl App {
         let mut all = self.trackers().await?;
         all.retain(|x| x.id != t.id && x.year != t.year && years.contains(&x.year));
         all.reverse();
+        // A mistyped year shouldn't have the app count through centuries.
+        for year in years.take(4).filter(|y| *y != t.year) {
+            all.extend(self.tracker_in(year).await?.filter(|x| x.id.is_empty()));
+        }
         Ok(all)
     }
 
@@ -676,11 +718,26 @@ impl App {
     /// of its own, filed the way the Lorehounds do: in the later year under Q1 of “2026-2027”.
     pub async fn add(&self, user: &User, e: &NewEntry) -> Res<Added> {
         let t = self.target(e).await?;
+        let others = self.also_in(e, &t).await?;
+        // A title that can't be saved shouldn't leave an empty year behind.
+        self.check(e, &self.fields(&t.source).await?)?;
+        let mut new_years: Vec<i64> = t.id.is_empty().then_some(t.year).into_iter().collect();
+        let t = self.settled(user, t).await?;
         // Rows added together share this moment, which is how undoing one finds the others.
         let when = now();
         let mut made = self.add_to(user, e, &t, when).await?;
         let start = e.start();
-        for other in self.also_in(e, &t).await? {
+        let mut there_already = false;
+        for other in others {
+            new_years.extend(other.id.is_empty().then_some(other.year));
+            let other = match self.settled(user, other).await {
+                Ok(o) => o,
+                Err(f) => {
+                    f.log();
+                    made.problem = Some(f.message);
+                    continue;
+                }
+            };
             let mut e = e.clone();
             (e.tracker, e.allow_duplicate) = (Some(other.id.clone()), false);
             if let Some(start) = start {
@@ -691,12 +748,29 @@ impl App {
             match self.add_to(user, &e, &other, when).await {
                 Ok(a) => made.also.push(AlsoAdded { year: other.year, page_id: a.page_id, url: a.url }),
                 // Someone already put it there by hand.
-                Err(f) if f.status == 409 && f.message.contains("already in") => {}
+                Err(f) if f.status == 409 && f.message.contains("already in") => there_already = true,
                 Err(f) => {
                     f.log();
                     made.problem = Some(format!("It couldn't be added to {}: {}", other.name, f.message));
                 }
             }
+        }
+        if self.own() {
+            let tidy = async {
+                if !made.also.is_empty() {
+                    let ids: Vec<&str> = std::iter::once(made.page_id.as_str()).chain(made.also.iter().map(|a| a.page_id.as_str())).collect();
+                    self.join(&ids).await?;
+                }
+                if there_already {
+                    self.join_pairs().await?;
+                }
+                for t in self.trackers().await?.iter().filter(|t| new_years.contains(&t.year)) {
+                    self.fill_year(user, t).await?;
+                }
+                Ok(())
+            };
+            // The title itself is saved, and this is tried again on its own.
+            let _ = tidy.await.map_err(|f: Fail| f.log());
         }
         Ok(made)
     }
@@ -901,9 +975,11 @@ impl App {
         let row = self.db().row("SELECT id, data_source, user_id FROM entries WHERE page_id = ?", vals![page_id]).await?;
         let row = row.filter(|r| !page_id.is_empty() && (user.admin || text(r, "user_id") == user.id));
         row.ok_or_else(|| Fail::new(404, "You can only undo rows you added with this app."))?;
+        let when = now();
         for (key, page, source) in self.added_together(page_id).await? {
             match self.own() {
-                true => self.throw_away(&page, true).await?,
+                // Only the rows added just now. A row for another year may have been there before.
+                true => self.mark_removed(&page, when).await?,
                 false => self.notion_patch(&format!("pages/{page}"), &json!({"in_trash": true})).await.map(|_| ())?,
             }
             self.db().run("DELETE FROM entries WHERE id = ?", vals![key]).await?;
@@ -915,7 +991,7 @@ impl App {
 }
 
 fn season_label(d: &Value, n: u32) -> String {
-    if d["type"] == "Miniseries" { "LtdSeries".into() } else { format!("S{n:02}") }
+    if d["type"] == "Miniseries" && n == 1 { "LtdSeries".into() } else { format!("S{n:02}") }
 }
 
 pub fn web_link(v: &str, https_only: bool) -> Res<()> {

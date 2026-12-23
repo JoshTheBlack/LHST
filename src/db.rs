@@ -101,6 +101,8 @@ const TABLES: &[Table] = &[
             ("created", Int),
             ("checked", Int),
             ("removed", Int),
+            ("poster", Key),
+            ("run", Key),
         ],
         "PRIMARY KEY (id)",
     ),
@@ -116,7 +118,7 @@ const TABLES: &[Table] = &[
 
 /// Columns that databases made by earlier versions don't have yet, with the value for existing rows.
 /// Keys made before access levels existed get the lesser one.
-const ADDED: &[(&str, &str, &str)] = &[("api_keys", "access", "standard")];
+const ADDED: &[(&str, &str, &str)] = &[("api_keys", "access", "standard"), ("titles", "poster", ""), ("titles", "run", "")];
 
 fn bind<'q>(mut q: sqlx::query::Query<'q, Any, sqlx::any::AnyArguments>, args: &[Val]) -> sqlx::query::Query<'q, Any, sqlx::any::AnyArguments> {
     for a in args {

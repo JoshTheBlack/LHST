@@ -50,6 +50,7 @@ pub fn entry(r: &Value) -> Entry {
         row: row(r),
         icon: s(&icon["emoji"]).map(Icon::Emoji).or_else(|| picture(icon).or_else(|| s(&icon["custom_emoji"]["url"])).map(Icon::Image)),
         cover: picture(&r["cover"]),
+        poster: None,
         cells,
     }
 }

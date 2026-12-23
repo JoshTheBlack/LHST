@@ -82,6 +82,8 @@ pub struct Entry {
     pub icon: Option<Icon>,
     /// Address of the cover picture. Ones uploaded to Notion stop working after an hour.
     pub cover: Option<String>,
+    /// Address of TMDB's poster, for showing a title that has no cover.
+    pub poster: Option<String>,
     /// Every field that has a value, as pairs of name and value.
     pub cells: Vec<(String, Cell)>,
 }

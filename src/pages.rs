@@ -169,9 +169,9 @@ pub fn logo_link(slot: &str) -> String {
 }
 
 pub async fn logo(State(app): AppState, _v: Visitor, Path(platform): Path<String>) -> Res<Response> {
-    match app.logo(&platform).await? {
-        Logo::Png { bytes, .. } => Ok(([(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "private, max-age=300")], bytes).into_response()),
-        _ => Ok(StatusCode::NOT_FOUND.into_response()),
+    match app.kept_logo(&platform).await? {
+        Some(bytes) => Ok(([(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "private, max-age=300")], bytes).into_response()),
+        None => Ok(StatusCode::NOT_FOUND.into_response()),
     }
 }
 
@@ -297,6 +297,8 @@ async fn overview(app: &App, user: &User, f: &Find) -> Res<Markup> {
         rows.push(a.row.clone());
     }
     rows.sort_by(|a, b| (a.start.is_empty(), &a.start, &a.title).cmp(&(b.start.is_empty(), &b.start, &b.title)));
+    // A show that runs into another year has a row in both, and is still one show.
+    rows.dedup_by(|b, a| !a.start.is_empty() && !a.season.is_empty() && (&a.start, &a.title, &a.season) == (&b.start, &b.title, &b.season));
     let on_movies = added.as_ref().map_or(f.tab == "movies", |a| is_movie(&a.row));
     let open = added.as_ref().map_or(this_month.as_str(), |a| month(&a.row));
     Ok(html! {
@@ -411,6 +413,7 @@ pub async fn choose(State(app): AppState, Editor(user): Editor, Path((kind, id))
     let d = app.title(Kind::Tv, id).await?;
     let seasons = app.seasons(&d).await?;
     let title = d["name"].as_str().unwrap_or_default();
+    let next = seasons.iter().map(|x| x.number).max().unwrap_or(0) + 1;
     Ok(page(
         &user,
         title,
@@ -434,9 +437,35 @@ pub async fn choose(State(app): AppState, Editor(user): Editor, Path((kind, id))
                     }
                 }
             }
+            // Works without a script, because the number is part of the question and not of the address.
+            form .panel.another action={ "/add/tv/" (id) "/other" } {
+                h2 { "A season TMDB doesn't list" }
+                p .soft { "The form opens with what's known about the show, and you fill in the rest." }
+                div .inline {
+                    @if !f.tracker.is_empty() { input type="hidden" name="tracker" value=(f.tracker); }
+                    label .field.short { span { "Season" } input type="number" name="season" value=(next) min="1" max="200" required; }
+                    button { "Add this season" }
+                }
+            }
         },
     )
     .into_response())
+}
+
+#[derive(Deserialize)]
+pub struct Other {
+    season: u32,
+    #[serde(default)]
+    tracker: String,
+}
+
+pub async fn other_season(_: Editor, Path((kind, id)): Path<(String, u64)>, Query(o): Query<Other>) -> Res<Redirect> {
+    kind_of(&kind)?;
+    if !(1..=200).contains(&o.season) {
+        return Err(Fail::bad("Please enter a season from 1 to 200."));
+    }
+    let q = if o.tracker.is_empty() { String::new() } else { format!("?{}", url::form_urlencoded::Serializer::new(String::new()).append_pair("tracker", &o.tracker).finish()) };
+    Ok(Redirect::to(&format!("/add/{kind}/{id}/{}{q}", o.season)))
 }
 
 pub async fn choose_season(State(app): AppState, Editor(user): Editor, Path((kind, id, season)): Path<(String, u64, u32)>, Query(f): Query<Find>) -> Res<Response> {
@@ -584,6 +613,9 @@ fn editor(user: &User, trackers: &[Tracker], d: &Draft, edited: Option<&NewEntry
                 p { "This starts in " (y) ", and there's no " (y) " tracker yet." }
                 a .button href={ "/admin/trackers/new/" (y) "?next=" (here) } { "Set up the " (y) " tracker" }
             }
+        }
+        @if !d.makes_years.is_empty() {
+            p .notice { "There's no " (d.makes_years.iter().map(i64::to_string).collect::<Vec<_>>().join(" or ")) " tracker yet. It's made when you add this." }
         }
         @if let Some(p) = problem { p .notice.bad role="alert" { (p) } }
         @if let Some(r) = &d.existing {

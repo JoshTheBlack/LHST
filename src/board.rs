@@ -37,6 +37,8 @@ use utoipa::ToSchema;
 const FRESH: Duration = Duration::from_secs(60);
 /// Notion's links to uploaded pictures work for an hour, so rows must not be shown for nearly that long.
 const USABLE: Duration = Duration::from_secs(25 * 60);
+/// How old rows may get before a visitor's look has them read again. Visitors could be anyone, and Notion only allows so many requests.
+const VISITOR_FRESH: Duration = Duration::from_secs(5 * 60);
 /// Views change rarely and take one request each to read.
 const LAYOUT_FRESH: Duration = Duration::from_secs(10 * 60);
 /// Requests spent on one page's contents. Nearly every page needs one.
@@ -57,6 +59,9 @@ impl Sheet {
         Self { at: Instant::now(), entries: Arc::new(entries), orders: HashMap::new(), refreshing: false }
     }
 }
+
+/// What is written on each page, and when it was read.
+pub type Pages = HashMap<String, (Instant, Vec<Block>)>;
 
 pub struct Layout {
     at: Instant,
@@ -246,10 +251,14 @@ pub fn grouped(v: &View, options: &HashMap<String, Vec<String>>, entries: &[Entr
 impl App {
     /// Every row of a tracker, from memory if it was read within the last minute.
     pub async fn entries(&self, source: &str) -> Res<Arc<Vec<Entry>>> {
+        self.entries_within(source, FRESH).await
+    }
+
+    async fn entries_within(&self, source: &str, fresh: Duration) -> Res<Arc<Vec<Entry>>> {
         if self.own() {
             return Ok(Arc::new(self.own_entries(source).await?));
         }
-        if let Some(have) = self.rows.lock().await.get(source).filter(|h| h.at.elapsed() < FRESH) {
+        if let Some(have) = self.rows.lock().await.get(source).filter(|h| h.at.elapsed() < fresh) {
             return Ok(have.entries.clone());
         }
         let sheet = Sheet::new(self.query_rows(source).await?);
@@ -293,10 +302,10 @@ impl App {
     }
 
     /// A view's rows and order, and how old they are.
-    async fn sheet(self: &Arc<Self>, source: &str, view: &str) -> Res<(Arc<Vec<Entry>>, Arc<Vec<String>>, Duration)> {
+    async fn sheet(self: &Arc<Self>, source: &str, view: &str, fresh: Duration) -> Res<(Arc<Vec<Entry>>, Arc<Vec<String>>, Duration)> {
         let have = self.rows.lock().await.get_mut(source).map(|h| {
             let (age, order) = (h.at.elapsed(), h.orders.get(view).cloned());
-            if order.is_some() && age >= FRESH && age < USABLE && !h.refreshing {
+            if order.is_some() && age >= fresh && age < USABLE && !h.refreshing {
                 h.refreshing = true;
                 self.renew(source, view);
             }
@@ -304,7 +313,7 @@ impl App {
         });
         match have {
             Some((entries, Some(order), age)) if age < USABLE => Ok((entries, order, age)),
-            Some((entries, None, age)) if age < FRESH => {
+            Some((entries, None, age)) if age < fresh => {
                 let order = Arc::new(self.view_order(view).await?);
                 // The rows may have been read again meanwhile, and an order only fits the rows it was made with.
                 if let Some(h) = self.rows.lock().await.get_mut(source).filter(|h| Arc::ptr_eq(&h.entries, &entries)) {
@@ -361,7 +370,7 @@ impl App {
     }
 
     /// One view with its rows, and how old they are. Without a view ID, the first one.
-    pub async fn board(self: &Arc<Self>, source: &str, wanted: Option<&str>) -> Res<(View, Vec<Group>, Duration)> {
+    pub async fn board(self: &Arc<Self>, source: &str, wanted: Option<&str>, visitor: bool) -> Res<(View, Vec<Group>, Duration)> {
         let l = self.layout(source).await?;
         let v = match wanted {
             Some(w) => l.views.iter().find(|v| v.id == w),
@@ -371,7 +380,7 @@ impl App {
         if self.own() {
             return Ok((v.clone(), crate::store::arranged(v, &l.options, &self.own_entries(source).await?), Duration::ZERO));
         }
-        let (entries, order, age) = self.sheet(source, &v.id).await?;
+        let (entries, order, age) = self.sheet(source, &v.id, if visitor { VISITOR_FRESH } else { FRESH }).await?;
         Ok((v.clone(), grouped(v, &l.options, &entries, &order), age))
     }
 
@@ -391,6 +400,44 @@ impl App {
         // The Notion connection may see other pages too, and those are not for showing or removing here.
         let on = self.trackers().await?.into_iter().find(|t| p["parent"]["data_source_id"] == t.source.as_str()).filter(|_| p["in_trash"] != true);
         Ok((entry(&p), on.ok_or_else(missing)?))
+    }
+
+    /// Waits for a turn to read from Notion on behalf of someone who isn't signed in. One at a time, and mostly
+    /// answered from memory, so no number of visitors can use up the requests that editors need.
+    async fn visitors_turn(&self) -> Res<Option<tokio::sync::MutexGuard<'_, ()>>> {
+        if self.own() {
+            return Ok(None);
+        }
+        match tokio::time::timeout(Duration::from_secs(15), self.visiting.lock()).await {
+            Ok(turn) => Ok(Some(turn)),
+            Err(_) => Err(Fail::busy(15, "The tracker is busy. Please try again in a moment.")),
+        }
+    }
+
+    /// One title for a visitor while titles are in Notion, from the rows already in memory. An address that
+    /// isn't on a tracker costs nothing.
+    async fn title_for_visitor(&self, page_id: &str) -> Res<(Entry, Tracker)> {
+        for t in self.trackers().await? {
+            let rows = self.entries_within(&t.source, VISITOR_FRESH).await?;
+            if let Some(e) = rows.iter().find(|e| e.row.page_id == page_id) {
+                return Ok((e.clone(), t));
+            }
+        }
+        Err(Fail::new(404, "That title isn't on a connected tracker. It may have been removed."))
+    }
+
+    async fn blocks_for_visitor(&self, page_id: &str) -> Res<Vec<Block>> {
+        let mut pages = self.pages.lock().await;
+        pages.retain(|_, (at, _)| at.elapsed() < LAYOUT_FRESH);
+        if let Some((_, b)) = pages.get(page_id) {
+            return Ok(b.clone());
+        }
+        let b = self.blocks(page_id, 0, &mut PAGE_BUDGET.clone()).await?;
+        // Enough for a year's worth of titles in a small server's memory.
+        if pages.len() < 300 {
+            pages.insert(page_id.into(), (Instant::now(), b.clone()));
+        }
+        Ok(b)
     }
 
     /// Moves any title to the trash, where it can be restored.
@@ -683,6 +730,24 @@ fn icon(e: &Entry, have: &HashSet<String>, hosts: &mut Hosts) -> Markup {
     }
 }
 
+/// What stands in for missing artwork: TMDB's poster over a blurred copy of itself, or else the platform's
+/// logo. It is only ever drawn, so the title still counts as having none.
+fn stand_in(e: &Entry, have: &HashSet<String>, hosts: &mut Hosts) -> Markup {
+    let poster = e.poster.as_deref().and_then(|p| hosts.allow(p));
+    let logo = if poster.is_none() { icon_link(e, have, hosts) } else { None };
+    html! {
+        span .cover.stand {
+            @if let Some(p) = poster {
+                img .back src=(p) alt="" loading="lazy" referrerpolicy="no-referrer";
+                img .front src=(p) alt="" loading="lazy" referrerpolicy="no-referrer";
+            } @else if let Some(l) = logo {
+                img .logo src=(l) alt="" loading="lazy" referrerpolicy="no-referrer";
+                img .mark src="/assets/wordmark.png" alt="" loading="lazy";
+            } @else { img .mark.alone src="/assets/wordmark.png" alt="" loading="lazy"; }
+        }
+    }
+}
+
 fn title_link(e: &Entry, v: &View) -> String {
     format!("/title/{}?v={}", e.row.page_id, v.id)
 }
@@ -723,7 +788,7 @@ fn gallery(v: &View, g: &Group, have: &HashSet<String>, hosts: &mut Hosts, next:
                 a .card.later[e.row.start.as_str() > now.as_str()].next[e.row.page_id == next] id=[(e.row.page_id == next).then_some("next")] href=(title_link(e, v)) data-details=[details_link(e, v)] {
                     @if e.row.page_id == next { span .flag { "Next up" } }
                     @if let Some(c) = cover { img .cover src=(c) alt="" width="320" height="180" loading="lazy" referrerpolicy="no-referrer"; }
-                    @else if v.cover { span .cover.blank {} }
+                    @else if v.cover { (stand_in(e, have, hosts)) }
                     span .inside {
                         @for f in &v.fields {
                             @if f.name == "Title" { strong { (icon(e, have, hosts)) span { (e.row.title) } } }
@@ -924,13 +989,13 @@ impl App {
     /// The year to open on. That is this year for as long as something in the view is still to come or running
     /// and will be over by New Year. Shows that run on into the next year are listed there too, so once only
     /// those are left the next year opens.
-    async fn opening_year(&self, trackers: &[Tracker], v: Option<&View>) -> Option<Tracker> {
+    async fn opening_year(&self, trackers: &[Tracker], v: Option<&View>, fresh: Duration) -> Option<Tracker> {
         let today = today();
         let this_year = today.year() as i64;
         let mut later = None;
         for t in trackers.iter().rev().filter(|t| t.year >= this_year) {
             // A year that can't be read shouldn't stop the page from opening on another.
-            let Ok(rows) = self.entries(&t.source).await else { continue };
+            let Ok(rows) = self.entries_within(&t.source, fresh).await else { continue };
             let shown: Vec<&Entry> = rows.iter().filter(|e| in_view(self.own(), v, e)).collect();
             if shown.iter().any(|e| left_in(e, t.year, today)) {
                 return Some(t.clone());
@@ -964,6 +1029,7 @@ fn left_in(e: &Entry, year: i64, today: Date) -> bool {
 
 pub async fn show(State(app): State<Arc<App>>, Visitor(user): Visitor, Query(q): Query<Which>) -> Res<Response> {
     let user = user.as_ref();
+    let turn = if user.is_none() { app.visitors_turn().await? } else { None };
     let trackers = app.trackers().await?;
     // Views are shared by every year once titles are kept here, so the first tracker's stand for all.
     let mut own = if app.own() { app.own_views().await? } else { vec![] };
@@ -971,7 +1037,7 @@ pub async fn show(State(app): State<Arc<App>>, Visitor(user): Visitor, Query(q):
     let named = (!own.is_empty()).then(|| own.swap_remove(asked));
     let chosen = match trackers.iter().find(|t| t.id == q.t) {
         Some(t) => Some(t.clone()),
-        None => app.opening_year(&trackers, named.as_ref()).await,
+        None => app.opening_year(&trackers, named.as_ref(), if user.is_none() { VISITOR_FRESH } else { FRESH }).await,
     };
     let Some(t) = chosen.or(trackers.first().cloned()) else {
         let body =
@@ -992,7 +1058,8 @@ pub async fn show(State(app): State<Arc<App>>, Visitor(user): Visitor, Query(q):
     if views.views.is_empty() {
         return Ok(shown_to(user, "Browse", "/", &[], html! { h1 { (t.name) } p .empty { "This tracker has no views yet." } }).into_response());
     }
-    let (mut v, mut groups, age) = app.board(&t.source, wanted).await?;
+    let (mut v, mut groups, age) = app.board(&t.source, wanted, user.is_none()).await?;
+    drop(turn);
     if !app.own() {
         // Each look would cost requests to Notion.
         v.details = Some(false);
@@ -1018,7 +1085,7 @@ pub async fn show(State(app): State<Arc<App>>, Visitor(user): Visitor, Query(q):
             div .heading {
                 h1 { (t.name) }
                 @if user.is_some() { (years()) }
-                @if !app.own() { span .soft.read { "Read from Notion " (ago(age)) " · " a href={ (back_to(&t, &v.id)) "&fresh=1" } { "Refresh" } } }
+                @if !app.own() && user.is_some() { span .soft.read { "Read from Notion " (ago(age)) " · " a href={ (back_to(&t, &v.id)) "&fresh=1" } { "Refresh" } } }
                 @else if user.is_some_and(|u| u.editor) { a .button href={ "/admin/layout/view/" (v.id) } { "Edit this view" } }
             }
             @if !q.removed.is_empty() && user.is_some() {
@@ -1088,7 +1155,7 @@ fn drawn(v: &View, groups: &[Group], have: &HashSet<String>, hosts: &mut Hosts, 
 /// How a view would look before it is saved, using the titles of the year Browse opens on.
 pub async fn sample_view(app: &App, v: &View) -> Res<Response> {
     let trackers = app.trackers().await?;
-    let Some(t) = app.opening_year(&trackers, Some(v)).await else { return Ok(html! { p .empty { "Add a title first to see a preview." } }.into_string().into_response()) };
+    let Some(t) = app.opening_year(&trackers, Some(v), FRESH).await else { return Ok(html! { p .empty { "Add a title first to see a preview." } }.into_string().into_response()) };
     let options = app.columns().await?.into_iter().map(|c| (c.name, c.options.into_iter().map(|o| o.name).collect())).collect();
     let mut groups = crate::store::arranged(v, &options, &app.own_entries(&t.source).await?);
     let total: usize = groups.iter().map(|g| g.entries.len()).sum();
@@ -1175,7 +1242,13 @@ pub struct Mode<'a> {
 }
 
 pub async fn title(State(app): State<Arc<App>>, Visitor(user): Visitor, Path(id): Path<String>, Query(q): Query<Which>) -> Res<Response> {
-    let found = app.title_page(&id).await?;
+    if app.own()
+        && let Some(now) = app.moved_to(&id).await?
+    {
+        return Ok(Redirect::to(&title_address(&now, &q.v)).into_response());
+    }
+    let _turn = if user.is_none() { app.visitors_turn().await? } else { None };
+    let found = if user.is_none() && !app.own() { app.title_for_visitor(&id).await? } else { app.title_page(&id).await? };
     let editor = user.as_ref().is_some_and(|u| u.editor);
     title_view(&app, user.as_ref(), found, Mode { view: &q.v, edit: if editor { &q.edit } else { "" }, saved: &q.saved, problem: None, boxes: None }).await
 }
@@ -1184,7 +1257,12 @@ pub async fn title_view(app: &App, user: Option<&User>, (mut e, t): (Entry, Trac
     let kept = if app.own() { Some(app.own_title(&e.row.page_id).await?) } else { None };
     let blocks: Vec<Block> = match &kept {
         Some(k) => serde_json::from_str(&k.notes).unwrap_or_default(),
+        None if user.is_none() => app.blocks_for_visitor(&e.row.page_id).await?,
         None => app.blocks(&e.row.page_id, 0, &mut PAGE_BUDGET.clone()).await?,
+    };
+    let also = match &kept {
+        Some(k) => app.also_listed(k).await?,
+        None => vec![],
     };
     for_visitor(app, user, std::iter::once(&mut e)).await?;
     let editor = user.filter(|u| u.editor);
@@ -1234,7 +1312,7 @@ pub async fn title_view(app: &App, user: Option<&User>, (mut e, t): (Entry, Trac
                     } @else if editor.is_some() { p { a .button href=(to("art")) { "Add artwork" } } }
                 }
             },
-            "@title" => heading(app, &e, editor, &have, &mut hosts, m.view),
+            "@title" => heading(app, &e, !also.is_empty(), (user.is_some(), editor), &have, &mut hosts, m.view),
             "@videos" => {
                 let pencil = to("videos");
                 let pencil = editor.map(|_| pencil.as_str());
@@ -1285,6 +1363,9 @@ pub async fn title_view(app: &App, user: Option<&User>, (mut e, t): (Entry, Trac
     let body = html! {
         div .above {
         p .crumb { a href=(back_to(&t, m.view)) { "← " (t.name) } }
+        @if editor.is_some() && !also.is_empty() {
+            p .soft.also { "Also in " @for (i, (year, id)) in also.iter().enumerate() { @if i > 0 { " and " } a href=(title_address(id, m.view)) { (year) } } ". It's one title, so changes here apply there too, apart from Quarter and Year." }
+        }
         @if let Some(u) = editor.filter(|_| app.own()) {
             div .inline.checked {
                 @if waiting > 0 { a .button.main href={ "/updates?title=" (e.row.page_id) } { "Review " (waiting) @if waiting == 1 { " update" } @else { " updates" } " from TMDB" } }
@@ -1316,6 +1397,7 @@ pub async fn details(State(app): State<Arc<App>>, Visitor(user): Visitor, Path(i
         .filter(|(_, c)| !matches!(c, Cell::Link(_)));
     let body = html! {
         @if let Some(c) = e.cover.as_deref().and_then(|c| hosts.allow(c)) { img .cover src=(c) alt="" width="320" height="180" referrerpolicy="no-referrer"; }
+        @else { (stand_in(&e, &have, &mut hosts)) }
         div .inside {
             strong { (icon(&e, &have, &mut hosts)) span { (e.row.title) } }
             @if let Some(c) = e.cell("Logline") { p { (words(c)) } }
@@ -1327,11 +1409,11 @@ pub async fn details(State(app): State<Arc<App>>, Visitor(user): Visitor, Path(i
 }
 
 /// The title itself, with what can be done to it.
-fn heading(app: &App, e: &Entry, editor: Option<&User>, have: &HashSet<String>, hosts: &mut Hosts, view: &str) -> Markup {
+fn heading(app: &App, e: &Entry, several: bool, (signed_in, editor): (bool, Option<&User>), have: &HashSet<String>, hosts: &mut Hosts, view: &str) -> Markup {
     html! {
         div .heading {
             h1 { (icon(e, have, hosts)) (e.row.title) }
-            @if !app.own() && web_link(&e.row.url, true).is_ok() { a .button href=(e.row.url) target="_blank" rel="noopener noreferrer" { "Open in Notion ↗" } }
+            @if signed_in && !app.own() && web_link(&e.row.url, true).is_ok() { a .button href=(e.row.url) target="_blank" rel="noopener noreferrer" { "Open in Notion ↗" } }
             @if let Some(u) = editor {
                 form .remove method="post" action={ "/title/" (e.row.page_id) } {
                     (csrf(u))
@@ -1340,7 +1422,7 @@ fn heading(app: &App, e: &Entry, editor: Option<&User>, have: &HashSet<String>, 
                     input .hidden #sure type="checkbox" autocomplete="off" aria-label="Remove this title";
                     label .button.ask for="sure" { "Remove" }
                     span .sure {
-                        span { @if app.own() { "Move to the trash?" } @else { "Move to Notion’s trash?" } }
+                        span { @if several { "Move to the trash, in every year?" } @else if app.own() { "Move to the trash?" } @else { "Move to Notion’s trash?" } }
                         button .yes aria-label={ "Yes, remove " (e.row.title) } title="Yes, remove it" { (check()) }
                         label .button.quiet for="sure" { "Keep" }
                     }

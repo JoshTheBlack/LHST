@@ -215,7 +215,7 @@ impl App {
             }
             self.learn_options(&new_values).await?;
             if new_values.contains_key("Air Dates") {
-                self.rehome(&mut k, &new_values.keys().cloned().collect::<Vec<_>>()).await?;
+                self.rehome(user, &mut k, &new_values.keys().cloned().collect::<Vec<_>>()).await?;
             }
             if new_values.contains_key("Studio/Platform") {
                 // Makes sure the new platform has a logo to show.
@@ -224,6 +224,9 @@ impl App {
             }
             self.save_title(&k).await?;
             self.record(&user.name, &format!("Edited “{}” in {}: {}", e.row.title, t.name, changed.join(", "))).await;
+            if ["Air Dates", "Category"].iter().any(|f| new_values.contains_key(*f)) {
+                self.spread(user, &k.id).await?;
+            }
             return Ok(());
         }
         if ["Studio/Platform", "Category"].iter().any(|f| props.contains_key(*f)) {
@@ -252,6 +255,7 @@ impl App {
         };
         let made = made.await;
         self.rows.lock().await.remove(&t.source);
+        self.pages.lock().await.remove(&e.row.page_id);
         if made.is_ok() {
             self.record(&user.name, &format!("Edited “{}” in {}: {}", e.row.title, t.name, changed.join(", "))).await;
         }

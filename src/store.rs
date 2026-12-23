@@ -67,6 +67,8 @@ pub struct Title {
     pub facts: BTreeMap<String, Cell>,
     pub episodes: Vec<Episode>,
     pub cover: String,
+    /// Path of TMDB's poster, when it's sure to be for this season. Only drawn in place of missing artwork.
+    pub poster: String,
     /// An emoji or a picture's address. Empty for the platform's logo.
     pub icon: String,
     pub videos: Vec<String>,
@@ -82,6 +84,8 @@ pub struct Title {
     pub created: i64,
     pub checked: i64,
     pub removed: i64,
+    /// Shared by the rows of a show that is listed in several years. Empty for any other title.
+    pub run: String,
 }
 
 #[derive(Clone, Serialize, Deserialize, ToSchema)]
@@ -105,7 +109,10 @@ fn json<T: Serialize>(v: &T) -> String {
 /// Keeps every query a literal, so no value can ever be formatted into one.
 macro_rules! titles {
     ($rest:literal) => {
-        concat!("SELECT id, source, item, data, facts, episodes, cover, icon, videos, notes, by_hand, seen, updates, ignored, created, checked, removed FROM titles ", $rest)
+        concat!(
+            "SELECT id, source, item, data, facts, episodes, cover, icon, videos, notes, by_hand, seen, updates, ignored, created, checked, removed, poster, run FROM titles ",
+            $rest
+        )
     };
 }
 
@@ -128,6 +135,8 @@ fn title(r: &AnyRow) -> Title {
         created: int(r, "created"),
         checked: int(r, "checked"),
         removed: int(r, "removed"),
+        poster: text(r, "poster"),
+        run: text(r, "run"),
     }
 }
 
@@ -245,6 +254,7 @@ impl Title {
                 i => Some(Icon::Emoji(i.into())),
             },
             cover: (!self.cover.is_empty()).then(|| self.cover.clone()),
+            poster: Some(&self.poster).filter(|p| crate::tmdb::is_image_path(p)).map(|p| crate::tmdb::image(p, "w342")),
             cells,
         }
     }
@@ -587,7 +597,23 @@ impl App {
         self.find_title(id).await?.filter(|t| t.removed == 0).ok_or_else(|| Fail::new(404, "That title isn't on the tracker. It may have been removed."))
     }
 
+    /// The other titles of a run.
+    pub async fn of_run(&self, run: &str, but: &str) -> Res<Vec<Title>> {
+        Ok(self.db().rows(titles!("WHERE run = ? AND id <> ?"), vals![run, but]).await?.iter().map(title).collect())
+    }
+
+    /// Saves a title, and brings its rows in other years in line with it.
     pub async fn save_title(&self, t: &Title) -> Res<()> {
+        self.write_title(t).await?;
+        if !t.run.is_empty() && t.removed == 0 {
+            self.pass_on(t).await?;
+        }
+        self.changed.notify_one();
+        Ok(())
+    }
+
+    /// Saves this one row. Everything else should use `save_title`, or the rows of a run drift apart.
+    pub async fn write_title(&self, t: &Title) -> Res<()> {
         // Written as one statement each way, so a title is never half saved.
         let v = vals![
             &t.source,
@@ -606,14 +632,15 @@ impl App {
             t.created,
             t.checked,
             t.removed,
+            &t.poster,
+            &t.run,
             &t.id
         ];
-        let changed = self.db().run("UPDATE titles SET source = ?, item = ?, data = ?, facts = ?, episodes = ?, cover = ?, icon = ?, videos = ?, notes = ?, by_hand = ?, seen = ?, updates = ?, ignored = ?, created = ?, checked = ?, removed = ? WHERE id = ?", v).await?;
+        let changed = self.db().run("UPDATE titles SET source = ?, item = ?, data = ?, facts = ?, episodes = ?, cover = ?, icon = ?, videos = ?, notes = ?, by_hand = ?, seen = ?, updates = ?, ignored = ?, created = ?, checked = ?, removed = ?, poster = ?, run = ? WHERE id = ?", v).await?;
         // MySQL counts only rows that actually changed, so zero can also mean "already exactly like this".
         if changed == 0 && self.db().row("SELECT id FROM titles WHERE id = ?", vals![&t.id]).await?.is_none() {
-            self.db().run("INSERT INTO titles (source, item, data, facts, episodes, cover, icon, videos, notes, by_hand, seen, updates, ignored, created, checked, removed, id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", v).await?;
+            self.db().run("INSERT INTO titles (source, item, data, facts, episodes, cover, icon, videos, notes, by_hand, seen, updates, ignored, created, checked, removed, poster, run, id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", v).await?;
         }
-        self.changed.notify_one();
         Ok(())
     }
 
@@ -626,34 +653,24 @@ impl App {
         Ok(self.own_titles(source).await?.iter().map(|t| t.entry(&columns, &self.title_link(&t.id))).collect())
     }
 
-    /// Puts a title in the trash or takes it back out.
-    pub async fn throw_away(&self, id: &str, yes: bool) -> Res<()> {
-        self.db().run("UPDATE titles SET removed = ? WHERE id = ?", vals![if yes { now() } else { 0 }, id]).await?;
-        self.changed.notify_one();
-        Ok(())
-    }
-
-    pub async fn restore(&self, by: &User, id: &str) -> Res<()> {
-        let mut t = self.find_title(id).await?.filter(|t| t.removed > 0).ok_or_else(|| Fail::new(404, "That title isn't in the trash."))?;
-        let years = self.trackers().await?;
-        if !years.iter().any(|x| x.source == t.source) {
-            // Its year was removed in the meantime, and would have a new ID even if it was added again.
-            let starts = t.start().map(|d| d.year() as i64);
-            let home =
-                years.iter().find(|x| Some(x.year) == starts).or(years.iter().find(|x| x.main)).ok_or_else(|| Fail::bad("Add a year first, so there's somewhere to put it."))?;
-            t.source = home.source.clone();
-        }
-        t.removed = 0;
-        self.save_title(&t).await?;
-        self.record(&by.name, &format!("Restored “{}” from the trash", t.one("Title"))).await;
-        Ok(())
-    }
-
-    /// Deletes one title in the trash for good, or everything in it.
+    /// Deletes one title in the trash for good, with its rows in other years, or everything in it.
     pub async fn empty_trash(&self, by: &User, id: Option<&str>) -> Res<u64> {
-        self.before_deleting(id).await?;
-        let gone = match id {
-            Some(id) => self.db().run("DELETE FROM titles WHERE removed > 0 AND id = ?", vals![id]).await?,
+        let ids: Option<Vec<String>> = match id {
+            Some(id) => match self.find_title(id).await?.filter(|t| t.removed > 0) {
+                Some(t) => Some(self.thrown_together(t).await?.into_iter().map(|t| t.id).collect()),
+                None => return Ok(0),
+            },
+            None => None,
+        };
+        self.before_deleting(ids.as_deref()).await?;
+        let gone = match ids {
+            Some(ids) => {
+                let mut gone = 0;
+                for id in &ids {
+                    gone += self.db().run("DELETE FROM titles WHERE removed > 0 AND id = ?", vals![id]).await?;
+                }
+                gone
+            }
             None => self.db().run("DELETE FROM titles WHERE removed > 0", &[]).await?,
         };
         if gone > 0 {
@@ -689,7 +706,20 @@ impl App {
 
     // ---- Years ----
 
+    /// Adds a year, with the shows from other years that run into it.
     pub async fn add_year(&self, by: &User, year: i64) -> Res<Tracker> {
+        let t = self.make_year(by, year).await?;
+        // The year is there either way, and a show that couldn't be added to it still can be by hand.
+        let _ = self.fill_year(by, &t).await.map_err(|f| f.log());
+        Ok(t)
+    }
+
+    /// What a new year's tracker is called.
+    pub fn name_for(have: &[Tracker], year: i64) -> String {
+        have.first().map_or(format!("{year} TV Shows & Movies"), |t| crate::year::renamed(&t.name, t, year))
+    }
+
+    pub async fn make_year(&self, by: &User, year: i64) -> Res<Tracker> {
         if !(2000..=2100).contains(&year) {
             return Err(Fail::bad("Please enter a year from 2000 to 2100."));
         }
@@ -698,7 +728,7 @@ impl App {
             return Err(Fail::bad(format!("There's already a {year} tracker.")));
         }
         let id = crypto::id();
-        let name = have.first().map_or(format!("{year} TV Shows & Movies"), |t| crate::year::renamed(&t.name, t, year));
+        let name = Self::name_for(&have, year);
         self.db()
             .run("INSERT INTO trackers (id, name, data_source, year, main) VALUES (?, ?, ?, ?, ?)", vals![&id, &name, format!("own:{id}"), year, i64::from(have.is_empty())])
             .await?;

@@ -12,8 +12,9 @@ use crate::{
     error::{Fail, Res},
     model::{Cell, Run},
     pages::{allow_image, csrf, page, thumbnail},
+    run::FILED,
     store::{Episode, Title, clock},
-    tmdb::{Kind, list, s},
+    tmdb::{Kind, is_image_path, list, s},
     tracker::{Content, Tracker, Values, web_link, youtube_key},
     vals,
 };
@@ -26,7 +27,7 @@ use maud::{Html as Markup, html};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering::Relaxed},
@@ -191,6 +192,8 @@ pub struct Waiting {
     pub page_id: String,
     pub title: String,
     pub season: String,
+    /// The same show's rows in other years. What is decided for one goes for all.
+    pub also: Vec<String>,
     pub changes: Vec<Offer>,
 }
 
@@ -219,6 +222,12 @@ pub struct Clip {
     pub gone: bool,
 }
 
+impl Waiting {
+    pub fn is_for(&self, page_id: &str) -> bool {
+        self.page_id == page_id || self.also.iter().any(|a| a == page_id)
+    }
+}
+
 impl Title {
     fn waiting(&self) -> Waiting {
         let now = self.values();
@@ -227,7 +236,7 @@ impl Title {
             .iter()
             .map(|(f, v)| Offer { field: f.clone(), now: now.get(f).cloned(), new: v.clone(), by_hand: self.by_hand.contains(f), now_video: None, new_video: None })
             .collect();
-        Waiting { page_id: self.id.clone(), title: self.one("Title"), season: self.one("Season"), changes }
+        Waiting { page_id: self.id.clone(), title: self.one("Title"), season: self.one("Season"), also: vec![], changes }
     }
 }
 
@@ -267,11 +276,18 @@ impl App {
         };
         t.facts = facts(kind, &d, &of_season);
         t.episodes = episodes(&of_season);
+        // The show's own poster may be last season's, so a later season only gets one of its own.
+        let first = season.is_none_or(|n| n == 1);
+        t.poster = s(&of_season["poster_path"]).or_else(|| s(&d["poster_path"]).filter(|_| first)).filter(|p| is_image_path(p)).unwrap_or_default();
         let fresh = match (kind, of_season.is_null()) {
             (Kind::Tv, true) => Values::new(),
             _ => self.draft(Some(&home.id), kind, id, season).await?.values,
         };
         t.updates = offers(t, &fresh, why);
+        if !t.run.is_empty() {
+            // Each year's row is filed its own way, by its dates.
+            t.updates.retain(|n, _| !FILED.contains(&n.as_str()));
+        }
         if t.seen.is_none() && !fresh.is_empty() {
             let have = t.values();
             t.by_hand = fresh.iter().filter(|(n, v)| !blank(&flat(have.get(*n))) && flat(have.get(*n)) != flat(Some(v))).map(|(n, _)| n.clone()).collect();
@@ -295,7 +311,7 @@ impl App {
     async fn keep_looked_at(&self, t: &mut Title) -> Res<()> {
         if let Some(live) = self.find_title(&t.id).await? {
             let time = t.one("Air Time");
-            (t.data, t.cover, t.icon, t.videos, t.source, t.removed) = (live.data, live.cover, live.icon, live.videos, live.source, live.removed);
+            (t.data, t.cover, t.icon, t.videos, t.source, t.removed, t.run) = (live.data, live.cover, live.icon, live.videos, live.source, live.removed, live.run);
             if t.one("Air Time").is_empty() && !time.is_empty() {
                 t.set("Air Time", &Content::One(time));
             }
@@ -348,11 +364,14 @@ impl App {
         }
         self.learn_options(&done).await?;
         if done.contains_key("Air Dates") {
-            self.rehome(&mut t, accept).await?;
+            self.rehome(by, &mut t, accept).await?;
         }
         let have = t.values();
         t.updates.retain(|n, v| flat(have.get(n)) != flat(Some(v)));
         self.save_title(&t).await?;
+        if done.contains_key("Air Dates") {
+            self.spread(by, id).await?;
+        }
         self.waiting().await?;
         if !accept.is_empty() {
             self.record(&by.name, &format!("Accepted TMDB's {} for “{}”", accept.join(", "), t.one("Title"))).await;
@@ -363,15 +382,22 @@ impl App {
     }
 
     /// After a title's dates change: refiles it by quarter, and under another year if it no longer starts in this one.
-    pub async fn rehome(&self, t: &mut Title, keep: &[String]) -> Res<()> {
+    pub async fn rehome(&self, by: &User, t: &mut Title, keep: &[String]) -> Res<()> {
         let all = self.trackers().await?;
         let Some(mut home) = all.iter().find(|x| x.source == t.source).map(|x| x.year) else { return Ok(()) };
         if let Some(begins) = t.start().map(|d| d.year() as i64) {
             // A show that starts late in the year before belongs with this one, as the Lorehounds file them.
             let fits = begins == home || begins + 1 == home;
-            if let Some(to) = all.iter().find(|x| x.year == begins).filter(|_| !fits) {
-                t.source = to.source.clone();
-                home = to.year;
+            // A show listed in several years gains and loses rows instead, once it has been saved.
+            if !fits && t.run.is_empty() {
+                let to = match all.into_iter().find(|x| x.year == begins) {
+                    None if self.makes_year(begins).await? => Some(self.add_year(by, begins).await?),
+                    known => known,
+                };
+                if let Some(to) = to {
+                    t.source = to.source;
+                    home = to.year;
+                }
             }
         }
         // A time the app looked up belongs to the old date. The next look finds the new one.
@@ -384,8 +410,22 @@ impl App {
     }
 
     pub async fn waiting(&self) -> Res<Vec<Waiting>> {
-        let mut out: Vec<(String, Waiting)> =
-            self.all_titles().await?.iter().filter(|t| !t.updates.is_empty()).map(|t| (t.start().map_or("9".into(), |d| d.to_string()), t.waiting())).collect();
+        let years = self.trackers().await?;
+        let mut all = self.all_titles().await?;
+        all.retain(|t| !t.updates.is_empty());
+        all.sort_by_key(|t| years.iter().find(|y| y.source == t.source).map(|y| y.year));
+        let mut out: Vec<(String, Waiting)> = vec![];
+        let mut runs: HashMap<String, usize> = HashMap::new();
+        for t in &all {
+            if let Some(i) = runs.get(&t.run) {
+                out[*i].1.also.push(t.id.clone());
+                continue;
+            }
+            if !t.run.is_empty() {
+                runs.insert(t.run.clone(), out.len());
+            }
+            out.push((t.start().map_or("9".into(), |d| d.to_string()), t.waiting()));
+        }
         WAITING.store(out.len(), Relaxed);
         out.sort_by(|a, b| (&a.0, &a.1.title).cmp(&(&b.0, &b.1.title)));
         Ok(out.into_iter().map(|(_, w)| w).collect())
@@ -467,8 +507,12 @@ impl App {
         let day = today();
         let mut due: Vec<Title> = self.all_titles().await?;
         // Finished titles rarely change, so they're only looked at once, for the facts and episodes.
-        due.retain(|t| t.checked == 0 || (t.checked < now() - DAY && t.end().is_none_or(|e| e.saturating_add(jiff::Span::new().days(30)) >= day)));
+        let bare = |t: &Title| t.cover.is_empty() && t.poster.is_empty();
+        due.retain(|t| t.checked == 0 || (t.checked < now() - DAY && (bare(t) || t.end().is_none_or(|e| e.saturating_add(jiff::Span::new().days(30)) >= day))));
         due.sort_by_key(|t| (t.checked, t.start().is_none(), t.start()));
+        // One look does for every year a show is listed in.
+        let mut runs = HashSet::new();
+        due.retain(|t| t.run.is_empty() || runs.insert(t.run.clone()));
         for mut t in due.into_iter().take(8) {
             if let Err(f) = self.look(&mut t, Why::Daily).await {
                 f.log();
@@ -503,6 +547,9 @@ pub async fn keep_up(app: Arc<App>) {
         tokio::time::sleep(Duration::from_secs(60)).await;
         if !app.own() {
             continue;
+        }
+        if let Err(f) = app.join_pairs().await {
+            f.log();
         }
         if let Err(f) = app.look_around().await {
             f.log();
@@ -563,7 +610,7 @@ pub async fn updates(State(app): State<Arc<App>>, Editor(user): Editor, Query(q)
     let mut all = app.waiting_with_clips().await?;
     let total = all.len();
     if !q.title.is_empty() {
-        all.retain(|w| w.page_id == q.title);
+        all.retain(|w| w.is_for(&q.title));
     }
     let page = page(
         &user,
@@ -613,6 +660,8 @@ pub async fn decide(State(app): State<Arc<App>>, s: Submitted) -> Res<Redirect> 
     app.settle(&s.user, s.form.get("id"), &accept, &dismiss).await?;
     Ok(Redirect::to(&match s.form.get("back") {
         "" => "/updates".to_string(),
+        // Goes back to the year they came from, which for a show in several isn't always the one in the list.
+        back if app.own_title(back).await.is_ok() => format!("/title/{back}?saved=fields#fields"),
         _ => format!("/title/{}?saved=fields#fields", s.form.get("id")),
     }))
 }

@@ -776,7 +776,7 @@ impl App {
     }
 
     /// Makes sure Notion has heard that titles were removed, because afterwards nothing remembers their pages.
-    pub async fn before_deleting(&self, id: Option<&str>) -> Res<()> {
+    pub async fn before_deleting(&self, ids: Option<&[String]>) -> Res<()> {
         if !self.in_step().await? {
             return Ok(());
         }
@@ -785,7 +785,7 @@ impl App {
             f.log();
         }
         let links = self.links().await?;
-        let waiting = |t: &Title| id.is_none_or(|i| i == t.id) && links.get(&t.id).is_some_and(|l| !l.page.is_empty() && !l.gone);
+        let waiting = |t: &Title| ids.is_none_or(|i| i.contains(&t.id)) && links.get(&t.id).is_some_and(|l| !l.page.is_empty() && !l.gone);
         if self.trash().await?.iter().any(waiting) {
             const LATER: &str = "Notion hasn't been told about this removal yet. Please try again in a few minutes.";
             return Err(match heard {

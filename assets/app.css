@@ -157,8 +157,18 @@ summary:hover { color: var(--ink); }
 
 .preview { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 6fr); gap: 1.25rem; align-items: start; }
 .card { background: var(--deep); border: 1px solid var(--line-strong); border-radius: var(--radius); overflow: hidden; }
-.card .cover { display: block; width: 100%; aspect-ratio: 16 / 9; object-fit: cover; }
+.card .cover:not(.stand) { display: block; }
+.card .cover { width: 100%; aspect-ratio: 16 / 9; object-fit: cover; }
 .card .cover.blank { display: grid; place-content: center; color: var(--soft); background: var(--field); }
+.stand { display: grid; place-items: center; position: relative; overflow: hidden; background: radial-gradient(120% 140% at 50% 0, #1b5a62, #06343b 60%, #022a30); }
+/* As tall as the pictures beside it. */
+a.card .cover.stand { height: 180px; aspect-ratio: auto; }
+.stand .logo { width: 84px; height: 84px; border-radius: 16px; object-fit: contain; box-shadow: 0 6px 22px rgb(0 0 0 / .35); }
+.stand .mark { position: absolute; right: 10px; bottom: 8px; width: 54px; height: auto; opacity: .4; }
+.stand .mark.alone { position: static; width: 130px; opacity: .55; }
+/* The poster is shown whole, on a blurred copy of itself that fills the sides. */
+.stand .back { position: absolute; inset: -12%; width: 124%; height: 124%; max-width: none; object-fit: cover; filter: blur(16px) brightness(.55) saturate(1.1); }
+.stand .front { position: absolute; top: 0; left: 50%; transform: translateX(-50%); height: 100%; width: auto; box-shadow: 0 0 24px rgb(0 0 0 / .5); }
 .card .inside { padding: 1rem 1.1rem .25rem; }
 .card h2 { align-items: center; margin-bottom: .4rem; gap: .5rem; }
 .card .icon { width: 24px; height: 24px; font-size: 1.2rem; line-height: 24px; flex: none; }
@@ -324,6 +334,7 @@ tr.next > * { background: #17474a !important; box-shadow: inset 0 1px var(--warm
 /* A title's details, opened by pointing at it. The script puts it beside the title. */
 #details { position: fixed; inset: auto; margin: 0; padding: 0; width: min(320px, calc(100vw - 1rem)); max-height: calc(100vh - 1rem); overflow: auto; color: var(--ink); background: var(--deep); border: 1px solid var(--line-strong); border-radius: var(--radius); box-shadow: 0 12px 32px rgb(0 0 0 / .45); font-size: .84rem; }
 #details .cover { display: block; width: 100%; height: auto; aspect-ratio: 2 / 1; object-fit: cover; }
+#details .stand { display: grid; }
 #details .inside { display: grid; gap: .5rem; padding: .75rem .9rem .85rem; }
 #details strong { display: flex; gap: .5rem; font-size: .98rem; line-height: 1.4; }
 #details p { margin: 0; color: #c3d3d3; }
@@ -351,6 +362,7 @@ tr.next > * { background: #17474a !important; box-shadow: inset 0 1px var(--warm
 /* The title page */
 .above { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: .5rem 1rem; margin-bottom: 1rem; }
 .above .crumb { margin: 0; }
+.above .also { order: 1; flex: 1 0 100%; margin: 0; }
 .checked { align-items: center; }
 .checked form { margin: 0; }
 .checked button, .checked .button { margin: 0; padding: .35rem .8rem; font-size: .88rem; }

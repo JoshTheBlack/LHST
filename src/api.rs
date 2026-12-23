@@ -21,7 +21,7 @@ use crate::{
     store::{Column, Episode},
     sync::Report,
     tmdb::{Hit, Kind, Season},
-    tracker::{Added, Draft, NewEntry, Tracker, Values},
+    tracker::{Added, AlsoAdded, Draft, NewEntry, Tracker, Values},
 };
 use axum::{
     Json,
@@ -100,9 +100,9 @@ Endpoints marked “Full access” need a key made with full access, owned by an
 
 1. `GET /api/v1/search?q=<title>` and pick the right result. Check the year, because remakes and namesakes are common. Use its `kind` and `tmdb_id` from here on.
 2. For a show, `GET /api/v1/shows/{tmdb_id}/seasons` and pick the season. Each tracker row is one season. If nobody said which, use the newest one that is airing or coming up, and say which you chose.
-3. `GET /api/v1/draft?kind=<tv|movie>&tmdb_id=<id>&season=<number>` (no `season` for a movie). This suggests a value for most fields. Read `notes`, which flags values that may be wrong; `existing`, which is set when the title is already there; and `missing_year`, which means that year has no tracker yet, so stop and ask.
+3. `GET /api/v1/draft?kind=<tv|movie>&tmdb_id=<id>&season=<number>` (no `season` for a movie). This suggests a value for most fields. Read `notes`, which flags values that may be wrong; `existing`, which is set when the title is already there; `missing_year`, which means that year has no tracker and someone has to set it up, so stop and ask; and `makes_years`, which only lists the trackers that get made by adding this. A season TMDB doesn't list yet works too: ask for its number, then fill in what you know, and leave the rest blank.
 4. `POST /api/v1/entries` with `kind`, `tmdb_id`, `season`, `cover` and `values` from the draft. Change or add to `values` first. Keep the suggestions you have no reason to change.
-5. A show that runs into another year is also added to that year's tracker, as a row of its own. The answer lists those under `also`, and says in `problem` if one couldn't be added. Leave `tracker` out and don't add the second row yourself.
+5. A show that runs into another year is also added to that year's tracker, as a row of its own. The answer lists those under `also`, and says in `problem` if one couldn't be added. Leave `tracker` out and don't add the second row yourself. The rows are one title from then on: a change to either changes both, apart from `Quarter` and `Year`, and removing or restoring one does the same to the other.
 6. Report what you added, with each `url` from the answer, and anything you left blank or weren't sure about.
 
 A 409 saying the title is already in a tracker means just that. Change that row instead of adding a second one.
@@ -323,6 +323,8 @@ pub struct TitlePage {
     /// Videos on the page, in order.
     videos: Vec<String>,
     episodes: Vec<Episode>,
+    /// The same show's rows in other years. Changing one changes them all, apart from `Quarter` and `Year`.
+    also: Vec<AlsoAdded>,
 }
 
 /// A tracker's views.
@@ -336,7 +338,7 @@ async fn views(State(app): AppState, _u: KeyUser, Path(id): Path<String>) -> Rep
 #[utoipa::path(get, path = "/api/v1/trackers/{id}/views/{view}", params(("id" = String, Path), ("view" = String, Path)), responses((status = 200, body = ViewRows), (status = 404, body = Problem)))]
 async fn view(State(app): AppState, _u: KeyUser, Path((id, view)): Path<(String, String)>) -> Reply<ViewRows> {
     let t = app.tracker(Some(&id)).await?;
-    let (view, groups, _) = app.board(&t.source, Some(&view)).await?;
+    let (view, groups, _) = app.board(&t.source, Some(&view), false).await?;
     Ok(Json(ViewRows { view, groups }))
 }
 
@@ -345,8 +347,15 @@ async fn view(State(app): AppState, _u: KeyUser, Path((id, view)): Path<(String,
 async fn entry(State(app): AppState, _u: KeyUser, Path(page_id): Path<String>) -> Reply<TitlePage> {
     let (entry, _) = app.title_page(&page_id).await?;
     let videos = app.page_videos(&entry.row.page_id).await?;
-    let episodes = if app.own() { app.own_title(&page_id).await?.episodes } else { vec![] };
-    Ok(Json(TitlePage { entry, episodes, videos: videos.into_iter().map(|(_, url)| url).collect() }))
+    let (also, episodes) = match app.own() {
+        true => {
+            let t = app.own_title(&page_id).await?;
+            let also = app.also_listed(&t).await?.into_iter().map(|(year, id)| AlsoAdded { year, url: app.title_link(&id), page_id: id });
+            (also.collect(), t.episodes)
+        }
+        false => (vec![], vec![]),
+    };
+    Ok(Json(TitlePage { entry, episodes, also, videos: videos.into_iter().map(|(_, url)| url).collect() }))
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -987,7 +996,7 @@ async fn refresh(State(app): AppState, _u: KeyUser, Path(page_id): Path<String>)
     only_here(&app)?;
     let mut t = app.own_title(&page_id).await?;
     app.look(&mut t, Why::Asked).await?;
-    Ok(Json(app.waiting_with_clips().await?.into_iter().find(|w| w.page_id == page_id)))
+    Ok(Json(app.waiting_with_clips().await?.into_iter().find(|w| w.is_for(&page_id))))
 }
 
 // ---- Trash ----
@@ -997,6 +1006,8 @@ pub struct Thrown {
     page_id: String,
     title: String,
     season: String,
+    /// The years it was in. Restoring it puts it back in all of them.
+    years: Vec<i64>,
     removed: Option<String>,
 }
 
@@ -1004,7 +1015,13 @@ pub struct Thrown {
 #[utoipa::path(get, path = "/api/v1/trash", responses((status = 200, body = Vec<Thrown>), (status = 400, body = Problem)))]
 async fn trash(State(app): AppState, _u: KeyUser) -> Reply<Vec<Thrown>> {
     only_here(&app)?;
-    Ok(Json(app.trash().await?.iter().map(|t| Thrown { page_id: t.id.clone(), title: t.one("Title"), season: t.one("Season"), removed: when(t.removed) }).collect()))
+    Ok(Json(
+        app.thrown()
+            .await?
+            .into_iter()
+            .map(|(t, years)| Thrown { page_id: t.id.clone(), title: t.one("Title"), season: t.one("Season"), years, removed: when(t.removed) })
+            .collect(),
+    ))
 }
 
 /// Delete everything in the trash for good. Full access.

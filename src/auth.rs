@@ -367,8 +367,7 @@ impl FromRequestParts<Arc<App>> for Visitor {
     type Rejection = Response;
     async fn from_request_parts(parts: &mut Parts, app: &Arc<App>) -> Result<Self, Response> {
         let signed_in = app.session_user(&parts.headers).await.map_err(IntoResponse::into_response)?.is_some();
-        // Titles still in Notion stay private: each visit there costs requests, which strangers could use up.
-        let open = app.own() && app.setting("browse_public").await.map_err(IntoResponse::into_response)?.as_deref() != Some("no");
+        let open = app.setting("browse_public").await.map_err(IntoResponse::into_response)?.as_deref() != Some("no");
         if open && !signed_in { Ok(Visitor(None)) } else { User::from_request_parts(parts, app).await.map(|u| Visitor(Some(u))) }
     }
 }
