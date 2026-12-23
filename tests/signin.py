@@ -28,7 +28,7 @@ class Provider(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
 
     def reply(self, code, body):
-        b = json.dumps(body).encode()
+        b = b"" if code == 204 else json.dumps(body).encode()
         self.send_response(code); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
 
     def do_GET(self):
@@ -103,7 +103,7 @@ def check(name, ok):
     passed, failed = passed + bool(ok), failed + (not ok)
     if not ok: print("FAILED:", name)
 
-def inside(s): return s.get(APP + "/", allow_redirects=False).status_code == 200
+def inside(s): return 'action="/logout"' in s.get(APP + "/", allow_redirects=False).text
 def token(s, path="/admin/people"): return re.search(r'name="csrf" value="([^"]+)"', s.get(APP + path).text).group(1)
 def notice(claims, **k):
     base = {"iss": ISS, "aud": "app", "iat": time.time(), "jti": uuid.uuid4().hex, "events": EVENT}; base.update(claims)
@@ -113,10 +113,13 @@ def age(seconds): subprocess.run([*SQL, f"UPDATE sessions SET checked = checked 
 srv = ThreadingHTTPServer(("127.0.0.1", 47913), Provider); threading.Thread(target=srv.serve_forever, daemon=True).start()
 
 # Nothing is open without signing in
-for path in ["/", "/admin/people", "/admin/settings", "/add/movie/1", "/logo/Netflix", "/tracker", "/title/" + "a" * 32]:
+for path in ["/add", "/updates", "/admin/people", "/admin/settings", "/admin/titles", "/admin/trash", "/admin/layout", "/admin/layout/page", "/admin/layout/fields", "/admin/layout/view/x", "/add/movie/1"]:
     check("closed: " + path, requests.get(APP + path, allow_redirects=False).status_code == 303)
 for path in ["/api/v1/me", "/api/v1/entries", "/api/v1/search?q=x"]:
     check("closed: " + path, requests.get(APP + path).status_code == 401)
+x = requests.get(APP + "/"); check("Browse is open, with nothing to change", x.status_code == 200 and "Sign in" in x.text and 'name="csrf"' not in x.text and "/admin/" not in x.text)
+for path in ["/title/" + "a" * 32, "/picture/" + "a" * 40, "/picture/..%2Fusers", "/logo/None"]: check("nothing there for visitors: " + path, requests.get(APP + path, allow_redirects=False).status_code == 404)
+for path in ["/updates", "/admin/titles", "/admin/trash", "/admin/layout", "/admin/layout/page/preview", "/title/" + "a" * 32 + "/refresh"]: check("closed to changes: " + path, requests.post(APP + path, data={"do": "own"}, allow_redirects=False).status_code == 303)
 check("removing a title is closed", requests.post(APP + "/title/" + "a" * 32, allow_redirects=False).status_code == 303)
 check("save is closed", requests.post(APP + "/save", data={}, allow_redirects=False).status_code == 303)
 
@@ -133,7 +136,8 @@ a, r = login("admin")
 check("sign-in works", r.status_code == 303 and r.headers["Location"] == "/admin/people" and inside(a))
 check("cookie is protected", "HttpOnly" in r.headers["Set-Cookie"] and "SameSite=Lax" in r.headers["Set-Cookie"])
 s, r = login("impostor", email="admin@example.com"); check("a second account can't take over an email", r.status_code == 403)
-h = a.get(APP + "/").headers; check("no scripts allowed", "default-src 'none'" in h["Content-Security-Policy"] and "script-src" not in h["Content-Security-Policy"])
+h = a.get(APP + "/").headers; csp = h["Content-Security-Policy"]
+check("only the app's own scripts can run", "default-src 'none'" in csp and "script-src 'self';" in csp and "unsafe" not in csp and "<script>" not in a.get(APP + "/").text)
 check("off-site return refused", "evil" not in requests.get(APP + "/login?next=//evil.test").text)
 
 # Cross-site requests and roles
@@ -148,8 +152,8 @@ check("names are escaped", evil not in a.get(APP + "/admin/people").text and "&l
 check("editor can't open admin pages", e.get(APP + "/admin/people").status_code == 403)
 check("editor can't post admin forms", post(e, "/admin/people", csrf=token(e, "/"), do="add", email="y@example.com", role="admin").status_code == 403)
 te = token(e, "/"); nav = e.get(APP + "/").text
-check("editors see only their pages", all("/admin/" + p in nav for p in ["trackers", "logos", "keys"]) and not any("/admin/" + p in nav for p in ["people", "settings", "activity"]))
-for p in ["people", "settings", "activity"]: check("editor can't open " + p, e.get(APP + "/admin/" + p).status_code == 403)
+check("editors see only their pages", all("/admin/" + p in nav for p in ["trackers", "layout", "logos", "keys"]) and not any("/admin/" + p in nav for p in ["people", "settings", "activity"]))
+for p in ["people", "settings", "activity", "titles"]: check("editor can't open " + p, e.get(APP + "/admin/" + p).status_code == 403)
 for p, d in [("keys", {"do": "add", "name": "x", "days": "30", "access": "full"}), ("settings", {"do": "tmdb_key", "value": "x"})]: check("editor can't change " + p, post(e, "/admin/" + p, csrf=te, **d).status_code == 403)
 check("editor can open trackers and logos", all(e.get(APP + "/admin/" + p).status_code == 200 for p in ["trackers", "logos"]))
 check("editor can change trackers", post(e, "/admin/trackers", csrf=te, do="remove", id="none").status_code == 303)
@@ -160,7 +164,8 @@ check("editing needs a token", post(e, "/title/" + "a" * 32 + "/edit", part="art
 role = lambda r: subprocess.run([*SQL, f"UPDATE users SET role = '{r}' WHERE email = 'ed@example.com'"], check=True, capture_output=True)
 role("viewer")
 check("viewers can look but not change", inside(e) and e.get(APP + "/tracker").status_code == 200)
-check("viewers can't change anything", all(post(e, p, csrf=te, part="art", do="remove", id="x").status_code == 403 for p in ["/title/" + "a" * 32, "/title/" + "a" * 32 + "/edit", "/save", "/undo", "/admin/trackers", "/admin/logos/fetch", "/admin/people"]))
+check("viewers can't change anything", all(post(e, p, csrf=te, part="art", do="remove", id="x").status_code == 403 for p in ["/title/" + "a" * 32, "/title/" + "a" * 32 + "/edit", "/save", "/undo", "/updates", "/title/" + "a" * 32 + "/refresh", "/admin/layout", "/admin/layout/page", "/admin/layout/fields", "/admin/trash", "/admin/titles", "/admin/trackers", "/admin/logos/fetch", "/admin/people"]))
+check("viewers can't open editors' pages", all(e.get(APP + p).status_code == 403 for p in ["/add", "/updates", "/admin/layout", "/admin/trash", "/admin/trackers"]))
 check("viewers can't have keys", e.get(APP + "/admin/keys").status_code == 403 and post(e, "/admin/keys", csrf=te, do="add", name="x", days="30").status_code == 403)
 check("viewers can't upload logos", e.post(APP + "/admin/logos", data={"csrf": te, "platform": "Hulu", "reset": "yes"}, files={"file": ("", b"")}, allow_redirects=False).status_code == 403)
 role("editor")
@@ -197,7 +202,8 @@ check("listing never shows keys", "lhst_" not in api("GET", "keys").text)
 png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
 guarded = [("GET", "people", None), ("POST", "people", {"email": "z@example.com", "admin": True}), ("PATCH", "people/x", {"admin": True}), ("DELETE", "people/x", None), ("POST", "people/x/invitation", {"email": False}),
            ("DELETE", "people/x/invitation", None), ("GET", "keys", None), ("POST", "keys", {"name": "x", "days": 30, "full_access": True}), ("DELETE", "keys/x", None), ("GET", "settings", None),
-           ("PUT", "settings/tmdb_key", {"value": "x"}), ("POST", "storage", {"url": "postgres://x"}), ("GET", "activity", None)]
+           ("PUT", "settings/tmdb_key", {"value": "x"}), ("POST", "storage", {"url": "postgres://x"}), ("GET", "activity", None), ("GET", "import", None), ("POST", "import", None), ("PUT", "titles-in", {"in_app": False}),
+           ("GET", "pictures/storage", None), ("PUT", "pictures/storage", {"endpoint": "http://x", "bucket": "x", "region": "x", "key": "x", "secret": "x"}), ("POST", "pictures/move", {"to_s3": True}), ("DELETE", "trash", None), ("DELETE", "trash/x", None)]
 for m, p, b in guarded: check(f"standard key refused: {m} {p}", api(m, p, L, json=b).status_code == 403)
 spec = requests.get(APP + "/api/openapi.json").json()["paths"]
 for path, methods in spec.items():
@@ -206,6 +212,54 @@ before = a.get(APP + "/logo/Hulu").content
 r = api("PUT", "logos/Hulu", L, data=png); check("a standard key can replace a logo", r.status_code == 204 and a.get(APP + "/logo/Hulu").content != before and api("GET", "logos/Hulu", L).content == a.get(APP + "/logo/Hulu").content)
 check("uploads are checked", api("PUT", "logos/Hulu", L, data=b"<svg onload=alert(1)>").status_code == 400 and api("PUT", "logos/Hulu", L, data=b"").status_code == 400 and api("PUT", "logos/Hulu", L, data=b"x" * (4 << 20)).status_code == 413)
 check("the API can remove a logo", api("DELETE", "logos/Hulu", L).status_code == 204 and a.get(APP + "/logo/Hulu").content == before)
+# Titles kept in the app
+years = api("POST", "years/2026", L, json={}).json(); y26 = years[0]["id"]
+check("a year can be added once", len(years) == 1 and years[0]["main"] and api("POST", "years/2026", L, json={}).status_code == 400)
+row1 = {"kind": "tv", "tmdb_id": 1, "season": 1, "cover": None, "values": {"Title": "Test " + evil, "Category": "Television", "Season": "S01", "Air Dates": {"start": "2026-01-08", "end": "2026-03-05"}, "Quarter": "Q1", "Year": "2026", "Logline": evil}}
+r = api("POST", "entries", L, json=row1); pid = r.json().get("page_id", "x"); check(f"a title can be added {r.text if r.status_code != 200 else str()}", r.status_code == 200)
+check("only once", api("POST", "entries", L, json=row1).status_code == 409)
+pub = requests.get(APP + "/").text; page = requests.get(APP + "/title/" + pid).text
+check("visitors see it, escaped", "&lt;script&gt;" in pub and evil not in pub and "&lt;script&gt;" in page and evil not in page and "/edit" not in page and "csrf" not in page)
+check("editors can change it", "?edit=" in e.get(APP + "/title/" + pid).text or "edit=" in e.get(APP + "/title/" + pid).text)
+check("times are checked", api("PATCH", "entries/" + pid, L, json={"values": {"Air Time": "9pm"}}).status_code == 400 and api("PATCH", "entries/" + pid, L, json={"values": {"Air Time": "21:00"}}).status_code == 204)
+check("times carry their offset", 'datetime="2026-01-08T21:00:00-05:00"' in requests.get(APP + "/title/" + pid).text)
+check("links must be web addresses", api("PATCH", "entries/" + pid, L, json={"values": {"IMDb": "javascript:alert(1)"}}).status_code == 400 and api("PATCH", "entries/" + pid, L, json={"cover": "javascript:alert(1)"}).status_code == 400)
+cells = lambda: dict(api("GET", "entries/" + pid, L).json()["entry"]["cells"])
+fields = api("GET", "fields", L).json(); cov = next(f for f in fields if f["name"] == "Coverage"); cov["public"] = False; cov["options"] = [{"name": "Full secret", "color": "red"}]
+check("fields can be changed", api("PUT", "fields", L, json={"fields": fields + [{"name": "Rating", "label": "Rating", "type": "number"}]}).status_code == 200)
+api("PATCH", "entries/" + pid, L, json={"values": {"Coverage": "Full secret", "Rating": "9"}})
+api("PUT", "page", L, json=[{"what": w} for w in ["@title", "Coverage", "Rating", "Logline"]])
+check("hidden fields stay hidden from visitors", "Full secret" not in requests.get(APP + "/title/" + pid).text and "Full secret" in e.get(APP + "/title/" + pid).text and "Rating" in requests.get(APP + "/title/" + pid).text)
+v = api("POST", "views", L, json={"name": evil, "type": "table", "fields": [{"name": "Coverage"}, {"name": "Rating"}], "group_by": "Coverage"}).json()
+x = requests.get(APP + "/?v=" + v["id"]).text; check("nor in views, or by grouping on them", "Full secret" not in x and "<th>Coverage" not in x and evil not in x and "Rating" in x and "Full secret" in e.get(APP + "/?v=" + v["id"]).text)
+cov["options"][0]["name"] = "Some"; api("PUT", "fields", L, json={"fields": api("GET", "fields", L).json()[:0] + [cov if f["name"] == "Coverage" else f for f in api("GET", "fields", L).json()], "renamed": {"Coverage": {"Full secret": "Some"}}})
+check("renamed options are followed", cells()["Coverage"]["tags"][0]["name"] == "Some")
+check("built-in fields can't go", api("PUT", "fields", L, json={"fields": fields[1:]}).status_code == 400)
+check("views can be deleted", api("DELETE", "views/" + v["id"], L).status_code == 204 and api("DELETE", "views/" + v["id"], L).status_code == 404)
+lt = token(e, "/admin/layout"); vid = api("GET", "views", L).json()[0]["id"]
+f = [("csrf", lt), ("name", "Mine"), ("kind", "gallery"), ("cover", "yes"), ("field", "Title"), ("field", "Logline")]
+send = lambda path, data, s=e: s.post(APP + path, data=data, allow_redirects=False)
+check("previews change nothing", "Mine" not in e.get(APP + "/admin/layout").text and send(f"/admin/layout/view/{vid}/preview", f).status_code == 200 and "Mine" not in e.get(APP + "/admin/layout").text)
+check("the view editor saves", send("/admin/layout/view/" + vid, f + [("do", "save")]).status_code == 303 and [x["name"] for x in api("GET", "views", L).json()[0]["fields"]] == ["Title", "Logline"])
+check("layout changes need a token", send("/admin/layout/view/" + vid, f[1:]).status_code == 403 and send("/admin/layout/page", [("piece", "@title")]).status_code == 403)
+check("the page editor saves", send("/admin/layout/page", [("csrf", lt), ("piece", "@title"), ("piece", "Logline"), ("look", "section"), ("do", "save")]).status_code == 303 and len(api("GET", "page", L).json()) == 2)
+check("editors' layout pages open", all(e.get(APP + p).status_code == 200 for p in ["/admin/layout", "/admin/layout/page", "/admin/layout/fields", "/admin/layout/view/" + vid, "/updates", "/add", "/admin/trash"]))
+check("a year with titles stays", api("DELETE", "trackers/" + y26, L).status_code == 400)
+check("removed titles can come back", api("DELETE", "entries/" + pid, L).status_code == 204 and requests.get(APP + "/title/" + pid).status_code == 404 and api("GET", "trash", L).json()[0]["page_id"] == pid and api("POST", "trash/" + pid, L).status_code == 204 and requests.get(APP + "/title/" + pid).status_code == 200)
+check("editors can't delete for good", post(e, "/admin/trash", csrf=te, do="empty").status_code == 403 and post(e, "/admin/trash", csrf=te, do="delete", id=pid).status_code == 403)
+check("Browse can be closed", api("PUT", "settings/browse_public", json={"value": "no"}).status_code == 204 and all(requests.get(APP + p, allow_redirects=False).status_code == 303 for p in ["/", "/title/" + pid, "/logo/Hulu"]) and inside(e) and api("PUT", "settings/browse_public", json={"value": "yes"}).status_code == 204)
+check("storage is tried before it's saved", api("PUT", "pictures/storage", json={"endpoint": "http://127.0.0.1:1", "bucket": "x", "region": "x", "key": "x", "secret": "x"}).status_code >= 400 and api("GET", "pictures/storage").json()["bucket"] is None)
+
+# Notion stays available as the way back
+check("no way back without a key", api("PUT", "titles-in", json={"in_app": False}).status_code == 400)
+api("PUT", "settings/notion_token", json={"value": "none"})
+check("nor while a year exists only here", api("PUT", "titles-in", json={"in_app": False}).status_code == 400)
+api("DELETE", "entries/" + pid, L); api("DELETE", "trackers/" + y26, L)
+y27 = api("POST", "years/2027", L, json={}).json()[0]["id"]
+check("titles outlive their year", api("POST", "trash/" + pid, L).status_code == 204 and [x["page_id"] for x in api("GET", "entries?tracker=" + y27, L).json()] == [pid])
+api("DELETE", "entries/" + pid, L); api("DELETE", "trackers/" + y27, L)
+check("Notion can be used again, and then Browse is closed", api("PUT", "titles-in", json={"in_app": False}).status_code == 204 and requests.get(APP + "/", allow_redirects=False).status_code == 303 and inside(e))
+check("layout belongs to the app's own storage", api("GET", "views", L).status_code == 400 and e.get(APP + "/admin/layout").status_code == 400)
 r = api("POST", "trackers", L, json={"link": "https://team.notion.site/2026showtracker", "year": 2026})
 check("a public address explains itself", r.status_code == 400 and "public web address" in r.text)
 check("listing available trackers needs a key", requests.get(APP + "/api/v1/trackers/available").status_code == 401)
@@ -311,7 +365,7 @@ else:
     check("inviting needs a token", post(a, "/admin/people", do="invite", id=person("g3@example.com")[1]).status_code == 403 and len(invites) == n)
 
 cookies = dict(a.cookies); r = post(a, "/logout", csrf=t)
-check("sign-out ends the session", r.headers["Location"].startswith(ISS + "/end") and requests.get(APP + "/", cookies=cookies, allow_redirects=False).status_code == 303)
+check("sign-out ends the session", r.headers["Location"].startswith(ISS + "/end") and requests.get(APP + "/updates", cookies=cookies, allow_redirects=False).status_code == 303)
 
 print(f"{passed} passed, {failed} failed")
 sys.exit(bool(failed))

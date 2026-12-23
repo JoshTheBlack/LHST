@@ -9,7 +9,7 @@ use crate::{
     admin::connect,
     auth::{Submitted, User},
     error::{Fail, Res},
-    notion::Row,
+    model::Row,
     pages::{csrf, page as layout},
     tmdb::{list, s},
     tracker::Tracker,
@@ -102,6 +102,22 @@ impl App {
 }
 
 pub async fn page(State(app): State<Arc<App>>, user: User, Path(year): Path<i64>, Query(q): Query<Next>) -> Res<Html<String>> {
+    if app.own() {
+        return Ok(layout(
+            &user,
+            &format!("{year} tracker"),
+            "/admin/trackers",
+            html! {
+                h1 { "Set up the " (year) " tracker" }
+                form .panel method="post" {
+                    (csrf(&user))
+                    input type="hidden" name="next" value=(q.next);
+                    p { "This adds " (year) " with the same views, fields and page layout as every other year. Nothing needs copying." }
+                    button .main { "Add " (year) }
+                }
+            },
+        ));
+    }
     show(&app, &user, year, &q.next, None).await
 }
 
@@ -166,6 +182,10 @@ pub fn renamed(name: &str, from: &Tracker, year: i64) -> String {
 pub async fn change(State(app): State<Arc<App>>, Path(year): Path<i64>, s: Submitted) -> Result<Redirect, axum::response::Response> {
     use axum::response::IntoResponse;
     let next = s.form.get("next").to_string();
+    if app.own() {
+        app.add_year(&s.user, year).await.map_err(IntoResponse::into_response)?;
+        return Ok(Redirect::to(if next.is_empty() { "/admin/trackers" } else { crate::auth::safe_next(&next) }));
+    }
     match set_up(&app, &s.user, year, s.form.get("source")).await {
         Ok(()) => Ok(Redirect::to(if next.is_empty() { "/admin/trackers" } else { crate::auth::safe_next(&next) })),
         Err(f) => {

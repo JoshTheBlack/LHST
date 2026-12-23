@@ -3,6 +3,7 @@
 use crate::{
     App,
     error::{Fail, Res},
+    model::{Cell, Entry, Field, Icon, Row, Run, Tag, rank},
     tmdb::{list, s},
 };
 use serde::Serialize;
@@ -12,89 +13,6 @@ use utoipa::ToSchema;
 
 /// Notion changes behaviour between versions, so requests name the one this code was tested with.
 const VERSION: &str = "2026-03-11";
-
-#[derive(Clone, Serialize, ToSchema)]
-pub struct Field {
-    pub name: String,
-    /// Notion's type name, such as `select` or `rich_text`.
-    #[serde(rename = "type")]
-    pub kind: String,
-    pub options: Vec<String>,
-}
-
-#[derive(Clone, Serialize, ToSchema)]
-pub struct Row {
-    pub page_id: String,
-    pub url: String,
-    pub title: String,
-    pub category: String,
-    pub season: String,
-    pub platform: String,
-    pub start: String,
-    pub end: String,
-    pub imdb: String,
-    pub created: String,
-}
-
-impl Row {
-    pub fn is(&self, title: &str, season: &str, imdb: &str) -> bool {
-        let same_title = self.title.trim().eq_ignore_ascii_case(title.trim());
-        let same_imdb = !imdb.is_empty() && self.imdb.contains(&format!("/{imdb}"));
-        (same_title || same_imdb) && (season.is_empty() || self.season == season)
-    }
-}
-
-/// Part of a text that shares one style.
-#[derive(Clone, Serialize, ToSchema)]
-pub struct Run {
-    pub text: String,
-    pub bold: bool,
-    pub italic: bool,
-    pub link: Option<String>,
-}
-
-#[derive(Clone, Serialize, ToSchema)]
-pub struct Tag {
-    pub name: String,
-    pub color: String,
-}
-
-/// A field's value, in the form it is shown.
-#[derive(Clone, Serialize, ToSchema)]
-#[serde(rename_all = "lowercase")]
-pub enum Cell {
-    Text(Vec<Run>),
-    Tags(Vec<Tag>),
-    Dates { start: String, end: Option<String> },
-    Link(String),
-    Plain(String),
-}
-
-#[derive(Clone, Serialize, ToSchema)]
-#[serde(rename_all = "lowercase")]
-pub enum Icon {
-    Emoji(String),
-    /// Address of a picture. Ones uploaded to Notion stop working after an hour.
-    Image(String),
-}
-
-/// A row with everything Notion shows for it.
-#[derive(Clone, Serialize, ToSchema)]
-pub struct Entry {
-    #[serde(flatten)]
-    pub row: Row,
-    pub icon: Option<Icon>,
-    /// Address of the cover picture. Ones uploaded to Notion stop working after an hour.
-    pub cover: Option<String>,
-    /// Every field that has a value, as pairs of name and value.
-    pub cells: Vec<(String, Cell)>,
-}
-
-impl Entry {
-    pub fn cell(&self, name: &str) -> Option<&Cell> {
-        self.cells.iter().find(|(n, _)| n == name).map(|(_, c)| c)
-    }
-}
 
 pub fn runs(v: &Value) -> Vec<Run> {
     let run = |t: &Value| {
@@ -136,32 +54,6 @@ pub fn entry(r: &Value) -> Entry {
     }
 }
 
-fn rank(name: &str) -> usize {
-    ORDER.iter().position(|o| *o == name).unwrap_or(ORDER.len())
-}
-
-/// Notion shows fields in alphabetical order over the API, so this restores a sensible order for people.
-const ORDER: &[&str] = &[
-    "Title",
-    "Category",
-    "Studio/Platform",
-    "Season",
-    "Air Dates",
-    "Week Day",
-    "Initial Episode Release",
-    "Total Episodes",
-    "Quarter",
-    "Year",
-    "Genre",
-    "Logline",
-    "Podcast",
-    "Coverage",
-    "Trailer",
-    "IMDb",
-    "Wikipedia",
-    "Story Synopsis",
-    "Production Notes",
-];
 const EDITABLE: &[&str] = &["title", "rich_text", "select", "multi_select", "date", "url", "email", "number", "checkbox"];
 
 pub fn plain(p: &Value) -> String {
@@ -212,12 +104,9 @@ impl App {
     async fn notion_send(&self, build: impl Fn(&reqwest::Client) -> reqwest::RequestBuilder) -> Res<Value> {
         let token = self.setting("notion_token").await?.ok_or_else(|| Fail::new(503, "The Notion key has not been set up yet. An administrator can add it under Settings."))?;
         for attempt in 0.. {
-            let r = build(&self.http)
-                .bearer_auth(&token)
-                .header("Notion-Version", VERSION)
-                .send()
-                .await
-                .map_err(|e| Fail::new(504, "Notion did not answer. It may still have saved the change, so check the tracker before trying again.").detail(e))?;
+            let r = build(&self.http).bearer_auth(&token).header("Notion-Version", VERSION).send().await.map_err(|e| {
+                Fail::new(504, "Notion did not answer. It may still have saved the change, so check the tracker before trying again.").detail(crate::error::cause(e))
+            })?;
             let status = r.status().as_u16();
             if status == 429 && attempt < 2 {
                 let wait = r.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()).unwrap_or(1u64);
@@ -285,6 +174,9 @@ impl App {
     }
 
     pub async fn fields(&self, source: &str) -> Res<Vec<Field>> {
+        if self.own() {
+            return self.own_fields().await;
+        }
         let d = self.notion_get(&format!("data_sources/{source}")).await?;
         let mut out: Vec<Field> = d["properties"]
             .as_object()
@@ -293,7 +185,7 @@ impl App {
             .filter_map(|(name, p)| {
                 let kind = s(&p["type"])?;
                 let options = list(&p[&kind]["options"]).iter().filter_map(|o| s(&o["name"])).collect();
-                EDITABLE.contains(&kind.as_str()).then(|| Field { name: name.clone(), kind, options })
+                EDITABLE.contains(&kind.as_str()).then(|| Field { label: name.clone(), name: name.clone(), kind, options })
             })
             .collect();
         out.sort_by_key(|f| (rank(&f.name), f.name.clone()));

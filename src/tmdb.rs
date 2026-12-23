@@ -83,9 +83,9 @@ impl App {
             .query(query)
             .send()
             .await
-            .map_err(|e| Fail::new(502, "TMDB is not responding. Please try again shortly.").detail(e.without_url()))?;
+            .map_err(|e| Fail::new(502, "TMDB is not responding. Please try again shortly.").detail(crate::error::cause(e)))?;
         match r.status().as_u16() {
-            200 => r.json().await.map_err(|e| Fail::new(502, "TMDB sent an answer the app could not read.").detail(e)),
+            200 => r.json().await.map_err(|e| Fail::new(502, "TMDB sent an answer the app could not read.").detail(crate::error::cause(e))),
             401 => Err(Fail::new(502, "TMDB rejected the key. An administrator needs to update it under Settings.")),
             404 => Err(Fail::new(404, "TMDB has no such title or season.")),
             429 => Err(Fail::new(503, "TMDB is busy. Please try again in a moment.")),
@@ -150,7 +150,7 @@ impl App {
         }
         // TMDB serves every SVG logo as a PNG too, so the app never has to handle SVG.
         let path = path.replace(".svg", ".png");
-        let bad = |e: reqwest::Error| Fail::new(502, "TMDB did not return the image.").detail(e);
+        let bad = |e: reqwest::Error| Fail::new(502, "TMDB did not return the image.").detail(crate::error::cause(e));
         let r = self.http.get(image(&path, "w500")).send().await.and_then(|r| r.error_for_status()).map_err(bad)?;
         Ok(r.bytes().await.map_err(bad)?.to_vec())
     }

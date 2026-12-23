@@ -110,7 +110,7 @@ impl App {
         if let Some(b) = body {
             r = r.json(&b);
         }
-        let r = r.send().await.map_err(|e| Fail::new(502, "The sign-in provider isn't answering.").detail(e.without_url()))?;
+        let r = r.send().await.map_err(|e| Fail::new(502, "The sign-in provider isn't answering.").detail(crate::error::cause(e)))?;
         let status = r.status().as_u16();
         if (200..300).contains(&status) {
             return Ok(r.json().await.unwrap_or_default());

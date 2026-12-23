@@ -7,10 +7,16 @@ mod crypto;
 mod db;
 mod edit;
 mod error;
+mod import;
 mod invite;
+mod layout;
 mod logos;
+mod model;
 mod notion;
 mod pages;
+mod pictures;
+mod refresh;
+mod store;
 mod tmdb;
 mod tracker;
 mod year;
@@ -30,7 +36,7 @@ use db::{Db, text};
 use error::{Fail, Res};
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex as SyncMutex, RwLock},
+    sync::{Arc, Mutex as SyncMutex, RwLock, atomic::AtomicBool},
     time::{Duration, Instant},
 };
 use tokio::sync::Mutex;
@@ -59,6 +65,11 @@ pub struct App {
     layouts: Mutex<HashMap<String, Arc<board::Layout>>>,
     emoji: Mutex<Option<(Instant, Vec<Emoji>)>>,
     usage: SyncMutex<HashMap<String, (i64, u32)>>,
+    /// Reaches picture storage, which may be on the same private network and so not use https.
+    pub storage_http: reqwest::Client,
+    /// Whether titles live in this app rather than in Notion.
+    own: AtomicBool,
+    import: SyncMutex<import::Progress>,
 }
 
 impl App {
@@ -109,11 +120,11 @@ async fn headers(State(app): State<Arc<App>>, req: Request, next: Next) -> Respo
     let Outside { images, players } = r.extensions().get::<Outside>().cloned().unwrap_or_default();
     let players = if players { "frame-src https://www.youtube-nocookie.com https://player.vimeo.com; " } else { "" };
     let h = r.headers_mut();
-    // No script-src means no JavaScript at all can run, even if markup were somehow injected.
+    // Only the app's own two script files can run. Script written into a page never does, even if markup were somehow injected.
     // form-action includes the provider because signing out ends on its page.
     let provider = app.provider_origin().unwrap_or_default();
     let csp = format!(
-        "default-src 'none'; style-src 'self'; img-src 'self' data: https://image.tmdb.org {images}; {players}form-action 'self' {provider}; base-uri 'none'; frame-ancestors 'none'"
+        "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'self'; img-src 'self' data: https://image.tmdb.org {images}; {players}form-action 'self' {provider}; base-uri 'none'; frame-ancestors 'none'"
     );
     if let Ok(v) = csp.parse() {
         h.insert(header::CONTENT_SECURITY_POLICY, v);
@@ -138,7 +149,8 @@ fn router(app: Arc<App>) -> Router {
     let (api, doc) = api::router();
     let doc = Arc::new(doc);
     Router::new()
-        .route("/", get(pages::home))
+        .route("/", get(board::show))
+        .route("/add", get(pages::home))
         .route("/add/{kind}/{id}", get(pages::choose))
         .route("/add/{kind}/{id}/{season}", get(pages::choose_season))
         .route("/review", post(pages::review))
@@ -147,8 +159,19 @@ fn router(app: Arc<App>) -> Router {
         .route("/undo", post(pages::undo))
         .route("/logo/{platform}", get(pages::logo))
         .route("/tracker", get(board::show))
+        .route("/picture/{id}", get(pictures::show))
+        .route("/updates", get(refresh::updates).post(refresh::decide))
         .route("/title/{id}", get(board::title).post(board::remove))
         .route("/title/{id}/edit", post(edit::save))
+        .route("/title/{id}/refresh", post(refresh::check))
+        .route("/admin/titles", get(import::show).post(import::change))
+        .route("/admin/trash", get(admin::trash).post(admin::change_trash))
+        .route("/admin/layout", get(layout::views).post(layout::change_views))
+        .route("/admin/layout/page", get(layout::title_page).post(layout::change_page))
+        .route("/admin/layout/page/preview", post(layout::preview_page))
+        .route("/admin/layout/fields", get(layout::fields).post(layout::change_field))
+        .route("/admin/layout/view/{id}", get(layout::view).post(layout::change_view))
+        .route("/admin/layout/view/{id}/preview", post(layout::preview_view))
         .route("/admin/people", get(admin::people).post(admin::change_people))
         .route("/admin/trackers", get(admin::trackers).post(admin::change_trackers))
         .route("/admin/trackers/new/{year}", get(year::page).post(year::change))
@@ -167,6 +190,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/api/openapi.json", get(move || async move { Json((*doc).clone()) }))
         .merge(api)
         .fallback(|| async { Fail::new(404, "There's nothing at this address.") })
+        .layer(middleware::from_fn(layout::explained))
         .layer(DefaultBodyLimit::max(3 << 20))
         .layer(middleware::from_fn_with_state(app.clone(), headers))
         .with_state(app)
@@ -215,7 +239,14 @@ async fn run() -> Result<(), String> {
         layouts: Default::default(),
         emoji: Default::default(),
         usage: Default::default(),
+        storage_http: auth::client(false),
+        own: Default::default(),
+        import: Default::default(),
     });
+    let say = |e: Fail| format!("{} ({})", e.message, e.detail);
+    app.find_titles().await.map_err(say)?;
+    app.gather_logos().await.unwrap_or_else(|f| f.log());
+    tokio::spawn(refresh::keep_up(app.clone()));
     if cfg!(feature = "dev-login") {
         tracing::warn!("DEVELOPMENT BUILD: anyone who can reach this app is signed in as an administrator");
     }

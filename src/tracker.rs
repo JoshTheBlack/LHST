@@ -7,7 +7,9 @@ use crate::{
     db::{int, text},
     error::{Fail, Res},
     logos::{self, Logo},
-    notion::{Field, Row},
+    model::{Field, Row},
+    refresh::Why,
+    store::Title,
     tmdb::{self, Kind, day, is_image_path, list, s},
     vals,
 };
@@ -131,7 +133,7 @@ pub fn mismatches(values: &Values, t: &Tracker) -> Vec<String> {
     let Some(Content::Range { start, .. }) = values.get("Air Dates") else { return vec![] };
     let Ok(start) = start.parse::<Date>() else { return vec![] };
     let (quarter, year) = quarter_year(start, t.year);
-    let day = DAYS[start.weekday().to_monday_zero_offset() as usize];
+    let day = week_day(start);
     [("Quarter", quarter.as_str()), ("Year", year.as_str()), ("Week Day", day)]
         .into_iter()
         .filter_map(|(f, want)| match values.get(f) {
@@ -162,6 +164,10 @@ pub const OTHER: &str = "Other";
 
 const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
+pub fn week_day(d: Date) -> &'static str {
+    DAYS[d.weekday().to_monday_zero_offset() as usize]
+}
+
 fn plus(d: Date, days: usize) -> Date {
     // Stops at the calendar's end instead of failing, since TMDB's dates are outside our control.
     d.saturating_add((days as i64).min(4000).days())
@@ -187,14 +193,14 @@ fn schedule(dates: &[Option<Date>]) -> Option<Schedule> {
     Some(Schedule {
         start,
         end: last.unwrap_or(plus(start, 7 * (dates.len() - first))),
-        week_day: DAYS[start.weekday().to_monday_zero_offset() as usize].into(),
+        week_day: week_day(start).into(),
         initial: format!("{first}ep"),
         note: last.is_none().then_some("TMDB doesn't have every episode date yet. The end date assumes one episode a week."),
     })
 }
 
 /// Shows that began the year before are filed under Q1 of the tracker's year.
-fn quarter_year(start: Date, tracker_year: i64) -> (String, String) {
+pub fn quarter_year(start: Date, tracker_year: i64) -> (String, String) {
     let y = start.year() as i64;
     if y < tracker_year { ("Q1".into(), format!("{y}-{tracker_year}")) } else { (format!("Q{}", (start.month() + 2) / 3), y.to_string()) }
 }
@@ -438,7 +444,7 @@ impl App {
             Some(i) => all.iter().find(|t| t.id == i),
             None => all.iter().find(|t| t.main).or(all.first()),
         };
-        found.cloned().ok_or_else(|| Fail::new(404, "No tracker is connected yet. Add one under Trackers."))
+        found.cloned().ok_or_else(|| Fail::new(404, "There is no year yet. Add one under Trackers."))
     }
 
     /// The tracker for a title: the one asked for, else the one for the year it starts. The second
@@ -660,6 +666,9 @@ impl App {
         {
             return Err(Fail::new(409, format!("“{}” is already in {}.", r.title, t.name)));
         }
+        if self.own() {
+            self.learn_options(&e.values).await?;
+        }
         // Reserving the item first means a double click, or two people adding the same show at
         // once, produces one row. A deliberate duplicate gets a key of its own.
         let key = crypto::hash(&format!("{}\0{item}\0{}", t.source, if e.allow_duplicate { crypto::id() } else { String::new() }));
@@ -673,6 +682,22 @@ impl App {
             return Err(Fail::new(409, "This is being added right now. Give it a moment, then check the tracker."));
         }
         let made = async {
+            if self.own() {
+                let mut x = Title::new(&t.source);
+                x.item = item.clone();
+                e.values.iter().for_each(|(k, v)| x.set(k, v));
+                x.cover = e.cover.clone().unwrap_or_default();
+                x.videos = if e.videos.is_empty() { vec![one("Trailer")] } else { e.videos.clone() };
+                x.videos.retain(|v| !v.is_empty());
+                self.save_title(&x).await?;
+                // Draws and keeps the platform's logo if this is its first title.
+                self.entry_logo(e).await;
+                // The cast, episodes and so on. Missing them now isn't worth losing the title over, and they are looked for again.
+                if let Err(f) = self.look(&mut x, Why::Added).await {
+                    f.log();
+                }
+                return Ok(Added { url: self.title_link(&x.id), page_id: x.id });
+            }
             let icon = self.icon(e, &one("Category")).await?;
             let mut body = json!({"parent": {"type": "data_source_id", "data_source_id": t.source}, "properties": props, "icon": icon});
             if let Some(c) = &e.cover {
@@ -777,6 +802,11 @@ impl App {
             return Ok(None);
         }
         let Some(e) = self.db().row("SELECT data_source, user_id FROM entries WHERE page_id = ?", vals![page_id]).await? else { return Ok(None) };
+        if self.own() {
+            let Some(x) = self.find_title(page_id).await?.filter(|x| x.removed == 0) else { return Ok(None) };
+            let row = x.entry(&self.columns().await?, &self.title_link(page_id)).row;
+            return Ok(Some(JustAdded { row, source: x.source, can_undo: user.admin || text(&e, "user_id") == user.id }));
+        }
         let source = text(&e, "data_source");
         let listed = self.tracker_rows(&source).await.unwrap_or_default().into_iter().find(|r| r.page_id == page_id);
         let row = match listed {
@@ -794,15 +824,18 @@ impl App {
         Ok(Some(JustAdded { row, source, can_undo: user.admin || text(&e, "user_id") == user.id }))
     }
 
-    /// Moves a row to Notion's trash. Limited to rows this app added, so it can never remove anyone's earlier work.
+    /// Moves a row to the trash. Limited to rows this app added, so it can never remove anyone's earlier work.
     pub async fn undo(&self, user: &User, page_id: &str) -> Res<()> {
         let row = self.db().row("SELECT id, data_source, user_id FROM entries WHERE page_id = ?", vals![page_id]).await?;
         let row = row.filter(|r| !page_id.is_empty() && (user.admin || text(r, "user_id") == user.id));
         let row = row.ok_or_else(|| Fail::new(404, "You can only undo rows you added with this app."))?;
-        self.notion_patch(&format!("pages/{page_id}"), &json!({"in_trash": true})).await?;
+        match self.own() {
+            true => self.throw_away(page_id, true).await?,
+            false => self.notion_patch(&format!("pages/{page_id}"), &json!({"in_trash": true})).await.map(|_| ())?,
+        }
         self.db().run("DELETE FROM entries WHERE id = ?", vals![text(&row, "id")]).await?;
         self.rows.lock().await.remove(&text(&row, "data_source"));
-        self.record(&user.name, &format!("Moved a row to Notion's trash ({page_id})")).await;
+        self.record(&user.name, &format!("Moved a row to the trash ({page_id})")).await;
         Ok(())
     }
 }
@@ -857,6 +890,10 @@ pub fn property(f: &Field, value: &Content, new_options: bool) -> Res<Option<Val
             let parts: Vec<_> = chars.chunks(CHUNK).map(|c| json!({"type": "text", "text": {"content": c.iter().collect::<String>()}})).collect();
             json!({kind: parts})
         }
+        ("time", Content::One(v)) => {
+            let ok = v.trim().len() == 5 && v.trim().parse::<jiff::civil::Time>().is_ok();
+            if ok { json!({"time": v.trim()}) } else { return Err(Fail::bad(format!("“{}” should be a time such as 21:00.", f.label))) }
+        }
         ("select", Content::One(v)) => json!({"select": option(v.trim())?}),
         ("multi_select", Content::Many(v)) => json!({"multi_select": v.iter().filter(|v| !v.is_empty()).map(|v| option(v)).collect::<Res<Vec<_>>>()?}),
         ("url", Content::One(v)) => {
@@ -878,7 +915,7 @@ mod tests {
         v.parse().unwrap()
     }
     fn field(kind: &str, options: &[&str]) -> Field {
-        Field { name: "F".into(), kind: kind.into(), options: options.iter().map(|o| o.to_string()).collect() }
+        Field { name: "F".into(), label: "F".into(), kind: kind.into(), options: options.iter().map(|o| o.to_string()).collect() }
     }
 
     #[test]

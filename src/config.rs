@@ -2,7 +2,10 @@
 //! to its name, which is how Docker and Kubernetes hand over secrets without exposing them in
 //! the output of `docker inspect`.
 
-use crate::invite::{self, Provider};
+use crate::{
+    invite::{self, Provider},
+    pictures::Bucket,
+};
 use url::Url;
 
 pub struct Config {
@@ -16,6 +19,7 @@ pub struct Config {
     pub notion_token: Option<String>,
     pub tmdb_key: Option<String>,
     pub invites: Option<invite::Settings>,
+    pub bucket: Option<Bucket>,
 }
 
 pub struct Oidc {
@@ -68,6 +72,20 @@ fn invites(https: bool) -> Result<Option<invite::Settings>, String> {
     Ok(Some(invite::Settings { provider, url, token: required("INVITE_TOKEN")?, days, flow, flow_id, groups }))
 }
 
+fn bucket() -> Result<Option<Bucket>, String> {
+    let Some(endpoint) = var("S3_ENDPOINT")? else { return Ok(None) };
+    let b = Bucket {
+        endpoint,
+        bucket: required("S3_BUCKET")?,
+        // R2 calls its only region "auto". Garage uses whatever its configuration says, which is "garage" unless changed.
+        region: var("S3_REGION")?.unwrap_or_else(|| "auto".into()),
+        key: required("S3_ACCESS_KEY")?,
+        secret: required("S3_SECRET_KEY")?,
+    };
+    b.check().map_err(|f| format!("S3_ENDPOINT and the other S3 settings: {}", f.message))?;
+    Ok(Some(b))
+}
+
 impl Config {
     pub fn load() -> Result<Self, String> {
         let app_url = Url::parse(&required("APP_URL")?).map_err(|e| format!("APP_URL: {e}"))?;
@@ -99,6 +117,7 @@ impl Config {
             admin_emails: var("ADMIN_EMAILS")?.unwrap_or_default().split(',').map(|e| e.trim().to_lowercase()).filter(|e| !e.is_empty()).collect(),
             notion_token: var("NOTION_TOKEN")?,
             tmdb_key: var("TMDB_API_KEY")?,
+            bucket: bucket()?,
             invites: invites(app_url.scheme() == "https")?,
             app_url,
             app_key,

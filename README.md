@@ -1,15 +1,15 @@
 # Lorehounds Show Tracker
 
-Search TMDB, check the details, and add a show or movie to the Lorehounds' Notion tracker.
+The Lorehounds' calendar of shows and movies. Anyone can browse it. Editors search TMDB, check the details, and add titles.
 
+- Browse opens without signing in, at whatever airs next. Dates appear the way each visitor writes them, and known air times in their own time zone. It can be limited to people who sign in.
+- Views, the title page and the fields are all arranged in the app, by dragging, with a live preview.
+- Titles are compared with TMDB every day. Changes wait for an editor to accept them, field by field.
+- Every field can be edited in place, with a trash to undo mistakes.
 - Sign-in through any OpenID Connect provider, limited to people on the app's own list.
-- Every tracker field can be edited, with a preview before anything is sent.
-- Browse every view of the tracker without leaving the app. Views are read from Notion, so changes made there show up here.
-- Edit a title's fields, artwork and trailers in place, or move it to Notion's trash.
-- Stores only people, keys, custom logos and activity. Shows live in Notion.
-- SQLite by default; MySQL, MariaDB and PostgreSQL are supported, with a copy-and-switch option in Settings.
-- Each title goes to the tracker for the year it starts, with guided setup when a new year's tracker is needed.
-- No JavaScript. The container holds one static binary and runs as a non-root user.
+- SQLite by default; MySQL, MariaDB and PostgreSQL are supported, with a copy-and-switch option in Settings. Pictures can go to any S3 storage.
+- Everything can be copied over from a Notion tracker, with Notion kept as a way back.
+- The container holds one static binary and runs as a non-root user. The only scripts are one small file and a copy of [SortableJS](https://github.com/SortableJS/Sortable) kept in this repository. Nothing is loaded from elsewhere.
 
 ## Run it
 
@@ -20,7 +20,34 @@ Search TMDB, check the details, and add a show or movie to the Lorehounds' Notio
    - After sign-out address: `https://<your address>/login`
    - Scopes: `openid email profile offline_access`
 3. Start it with `docker compose up -d` behind a reverse proxy that handles HTTPS. It listens on port 8080.
-4. Sign in as one of the `ADMIN_EMAILS`, then connect a tracker under **Trackers**.
+4. Sign in as one of the `ADMIN_EMAILS`, add a TMDB key under **Settings**, then add the first year under **Trackers**.
+
+## Picture storage
+
+Uploaded artwork and logos are kept in the database until S3 storage is set up, under **Settings → Pictures** or with the `S3_` settings in `.env.example`. The bucket can stay private, because the app passes the pictures on. Pictures already in the database can be moved with one button. Artwork picked from TMDB is linked, not copied.
+
+**Garage**, on the same Docker network as the app:
+
+```sh
+garage bucket create showtracker
+garage key create showtracker
+garage bucket allow --read --write showtracker --key showtracker
+```
+
+Then use the address `http://garage:3900`, the region `garage` (whatever `s3_region` is in Garage's configuration), and the key and secret that were printed.
+
+**Cloudflare R2**: create a bucket and an API token limited to it, with permission to read and write objects. The address is `https://<account id>.r2.cloudflarestorage.com` and the region is `auto`.
+
+To change from one to the other, bring the pictures back into the database, set up the new storage, and move them out again.
+
+## Moving from Notion
+
+An installation that has been using Notion trackers goes on doing so until an administrator switches it.
+
+1. Go to **Settings → Move out of Notion** and copy everything. This only reads from Notion, and can be repeated.
+2. Read the notes it gives you, then switch. Browse opens to the public at this point.
+3. The same page can switch back to Notion. Changes made in the app are kept, but aren't sent to Notion.
+4. Once you're sure, remove the Notion key.
 
 ## Invitations
 
@@ -34,8 +61,8 @@ Administrators can invite people who have no account with the sign-in provider y
 
 Editors and administrators can create a key under **API keys**. The page also gives a message to paste to an AI assistant, which can then add titles from a plain request. To use a key yourself, send it as `Authorization: Bearer <key>`. The API is described at `/api/openapi.json`, which is generated from the code, and can do everything the pages can.
 
-- A standard key covers titles, trackers, setting up a new year, and logos.
-- A full key, which only administrators can create, also covers people, invitations, keys, settings, storage and activity. Anyone holding one can add administrators, so keep it short-lived.
+- A standard key covers titles, updates from TMDB, views, fields, years and logos.
+- A full key, which only administrators can create, also covers people, invitations, keys, settings, storage, copying from Notion, emptying the trash and activity. Anyone holding one can add administrators, so keep it short-lived.
 - Either kind works as the person who made it, and stops working if they are removed.
 
 To replace a logo: `curl -X PUT -H "Authorization: Bearer $KEY" --data-binary @logo.png https://<your address>/api/v1/logos/Netflix`
@@ -44,10 +71,10 @@ To replace a logo: `curl -X PUT -H "Authorization: Bearer $KEY" --data-binary @l
 
 `docker build --build-arg FEATURES=dev-login -t showtracker-dev .` builds a version that signs you in automatically. Never expose it. Published images are built without it.
 
-This product uses the TMDB API but is not endorsed or certified by TMDB.
+This product uses the TMDB API but is not endorsed or certified by TMDB. Air times come from [TVmaze](https://www.tvmaze.com), under CC BY-SA.
 
 ## License
 
-The code is available under the MIT license. That does not cover the Lorehounds' artwork in `assets/`, which belongs to them.
+The code is available under the MIT license, as is SortableJS in `assets/vendor/`. That does not cover the Lorehounds' artwork in `assets/`, which belongs to them.
 
 Streaming and studio logos aren't part of this project. The app fetches them from TMDB, or you can upload your own.

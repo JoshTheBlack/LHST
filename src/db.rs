@@ -79,6 +79,32 @@ const TABLES: &[Table] = &[
     ("entries", &[("id", Key), ("data_source", Key), ("item", Key), ("page_id", Key), ("user_id", Key), ("created", Int)], "PRIMARY KEY (id)"),
     ("logos", &[("platform", Key), ("kind", Key), ("png", Text)], "PRIMARY KEY (platform)"),
     ("invites", &[("user_id", Key), ("remote", Text), ("expires", Int)], "PRIMARY KEY (user_id)"),
+    ("title_fields", &[("name", Key), ("label", Key), ("kind", Key), ("options", Text), ("shown", Int), ("place", Int)], "PRIMARY KEY (name)"),
+    ("title_views", &[("id", Key), ("name", Key), ("kind", Key), ("place", Int), ("setup", Text)], "PRIMARY KEY (id)"),
+    (
+        "titles",
+        &[
+            ("id", Key),
+            ("source", Key),
+            ("item", Key),
+            ("data", Text),
+            ("facts", Text),
+            ("episodes", Text),
+            ("cover", Text),
+            ("icon", Text),
+            ("videos", Text),
+            ("notes", Text),
+            ("by_hand", Text),
+            ("seen", Text),
+            ("updates", Text),
+            ("ignored", Text),
+            ("created", Int),
+            ("checked", Int),
+            ("removed", Int),
+        ],
+        "PRIMARY KEY (id)",
+    ),
+    ("pictures", &[("id", Key), ("mime", Key), ("place", Key), ("data", Text), ("size", Int), ("created", Int)], "PRIMARY KEY (id)"),
     ("activity", &[("id", Key), ("happened", Int), ("who", Key), ("what", Text)], "PRIMARY KEY (id)"),
 ];
 
@@ -198,6 +224,17 @@ impl Db {
             Err(sqlx::Error::Database(e)) if e.is_unique_violation() => Ok(false),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Swaps a table's contents for new ones, or leaves it alone if anything goes wrong.
+    pub async fn replace(&self, clear: &'static str, insert: &'static str, rows: &[Vec<Val>]) -> Res<()> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(AssertSqlSafe(clear)).execute(&mut *tx).await?;
+        for r in rows {
+            bind(sqlx::query(AssertSqlSafe(self.sql(insert))), r).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     pub async fn copy_to(&self, target: &Db) -> Res<u64> {

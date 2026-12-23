@@ -4,6 +4,7 @@ use crate::{
     App,
     db::text,
     error::{Fail, Res},
+    pictures::{KEPT, id_in},
     tmdb::{Kind, list, s},
     tracker::{OTHER, is_studio},
     vals,
@@ -97,13 +98,30 @@ impl App {
 
     async fn stored_logo(&self, platform: &str, kind: &str) -> Res<Option<Vec<u8>>> {
         let r = self.db().row("SELECT png FROM logos WHERE platform = ? AND kind = ?", vals![platform, kind]).await?;
-        Ok(r.and_then(|r| B64.decode(text(&r, "png")).ok()))
+        let Some(kept) = r.map(|r| text(&r, "png")) else { return Ok(None) };
+        match kept.strip_prefix(KEPT) {
+            Some(id) => Ok(Some(self.picture_bytes(id).await?.1)),
+            // Logos saved by earlier versions are in the table itself.
+            None => Ok(B64.decode(kept).ok()),
+        }
     }
 
     pub async fn save_logo(&self, platform: &str, kind: &str, png: &[u8]) -> Res<()> {
+        let kept = self.save_picture(png.to_vec()).await?;
+        let id = id_in(&kept).unwrap_or_default();
         let db = self.db();
         db.run("DELETE FROM logos WHERE platform = ?", vals![platform]).await?;
-        db.run("INSERT INTO logos (platform, kind, png) VALUES (?, ?, ?)", vals![platform, kind, B64.encode(png)]).await?;
+        db.run("INSERT INTO logos (platform, kind, png) VALUES (?, ?, ?)", vals![platform, kind, format!("{KEPT}{id}")]).await?;
+        Ok(())
+    }
+
+    /// Moves logos saved by earlier versions in with the other pictures.
+    pub async fn gather_logos(&self) -> Res<()> {
+        for r in self.db().rows("SELECT platform, kind, png FROM logos", &[]).await? {
+            if let Some(png) = B64.decode(text(&r, "png")).ok().filter(|_| !text(&r, "png").starts_with(KEPT)) {
+                self.save_logo(&text(&r, "platform"), &text(&r, "kind"), &png).await?;
+            }
+        }
         Ok(())
     }
 
@@ -142,6 +160,9 @@ impl App {
     }
 
     async fn workspace_emoji(&self, platform: &str) -> Option<(String, String)> {
+        if self.own() {
+            return None;
+        }
         let mut cache = self.emoji.lock().await;
         if cache.as_ref().is_none_or(|(at, _)| at.elapsed().as_secs() > 600) {
             let list_of = self.notion_get("custom_emojis?page_size=100").await.ok()?;
@@ -179,6 +200,24 @@ fn read(bytes: &[u8]) -> Res<RgbaImage> {
     limits.max_alloc = Some(80 << 20);
     r.limits(limits);
     Ok(r.decode().map_err(bad)?.into_rgba8())
+}
+
+/// Makes very large artwork small enough to load quickly. Anything already reasonable is kept exactly as it was.
+pub fn lighter(bytes: Vec<u8>) -> Vec<u8> {
+    const FINE: usize = 1 << 20;
+    const WIDE: u32 = 1600;
+    if bytes.len() <= FINE {
+        return bytes;
+    }
+    // Large dimensions would need more memory than the app is usually given, so those are kept as they are.
+    let size = ImageReader::new(Cursor::new(&bytes)).with_guessed_format().ok().and_then(|r| r.into_dimensions().ok());
+    let Some((w, h)) = size.filter(|(w, h)| u64::from(*w) * u64::from(*h) <= 3000 * 1700) else { return bytes };
+    let Ok(img) = read(&bytes) else { return bytes };
+    let img = if w > WIDE { imageops::resize(&img, WIDE, (h * WIDE / w).max(1), imageops::FilterType::Triangle) } else { img };
+    let mut out = Cursor::new(vec![]);
+    let made = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 86).encode_image(&DynamicImage::ImageRgba8(img).into_rgb8());
+    let out = out.into_inner();
+    if made.is_ok() && out.len() < bytes.len() { out } else { bytes }
 }
 
 /// How much of a pixel lies inside a centred rounded square. Fading over one pixel keeps the curve smooth.

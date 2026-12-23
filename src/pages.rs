@@ -1,13 +1,14 @@
 //! The pages people use to add shows and movies. All HTML is built here with maud, which escapes every value.
-//! Nothing depends on JavaScript: each step is an ordinary form or link.
+//! Nothing here depends on JavaScript: each step is an ordinary form or link.
 
 use crate::{
     App, Outside,
-    auth::{Fields, Submitted, User},
+    auth::{Editor, Fields, Submitted, User, Visitor},
+    board::today,
     crypto,
     error::{Fail, Res},
     logos::Logo,
-    notion::{Field, Row},
+    model::{Field, Row},
     tmdb::{self, Kind, is_image_path},
     tracker::{Content, Draft, MAX_VIDEOS, NewEntry, Tracker, Values, Video, youtube_key},
 };
@@ -31,10 +32,13 @@ const FIRST_IMAGES: usize = 12;
 /// Trailers shown before "More videos" is opened.
 const FIRST_VIDEOS: usize = 5;
 
-/// Browsers keep the stylesheet for a day, so its address changes whenever its content does.
-static STYLE_VERSION: LazyLock<String> = LazyLock::new(|| crypto::hash(include_str!("../assets/app.css")).chars().filter(char::is_ascii_alphanumeric).take(12).collect());
+/// Browsers keep the stylesheet and script for a day, so their address changes whenever they do.
+static VERSION: LazyLock<String> = LazyLock::new(|| crypto::hash(concat!(include_str!("../assets/app.css"), include_str!("../assets/app.js"))).chars().take(12).collect());
 
-fn shell(title: &str, body: Markup) -> Html<String> {
+/// Dragging comes from SortableJS, kept in this repository so that nothing is ever loaded from elsewhere.
+const SORTABLE: &str = "sortable-1.15.7.min.js";
+
+fn shell(title: &str, body: Markup, arranging: bool) -> Html<String> {
     Html(
         html! {
             (DOCTYPE)
@@ -44,7 +48,9 @@ fn shell(title: &str, body: Markup) -> Html<String> {
                     meta name="viewport" content="width=device-width, initial-scale=1";
                     meta name="color-scheme" content="dark";
                     title { (title) " · Lorehounds Show Tracker" }
-                    link rel="stylesheet" href={ "/assets/app.css?v=" (*STYLE_VERSION) };
+                    link rel="stylesheet" href={ "/assets/app.css?v=" (*VERSION) };
+                    @if arranging { script src={ "/assets/" (SORTABLE) } defer {} }
+                    script src={ "/assets/app.js?v=" (*VERSION) } defer {}
                     link rel="icon" href="/assets/icon.png";
                 }
                 body { (body) }
@@ -54,6 +60,19 @@ fn shell(title: &str, body: Markup) -> Html<String> {
     )
 }
 
+fn credits() -> Markup {
+    html! {
+        footer {
+            "This product uses the TMDB API but is not endorsed or certified by TMDB. Streaming logos come from JustWatch. Air times come from "
+            a href="https://www.tvmaze.com" rel="noopener noreferrer" { "TVmaze" } "."
+        }
+    }
+}
+
+fn brand() -> Markup {
+    html! { a .brand href="/" { img src="/assets/wordmark.png" alt="The Lorehounds Podcast" width="635" height="285"; } }
+}
+
 pub fn page(user: &User, title: &str, here: &str, body: Markup) -> Html<String> {
     let link = |to: &str, name: &str| html! { a href=(to) aria-current=[(here == to).then_some("page")] { (name) } };
     shell(
@@ -61,13 +80,17 @@ pub fn page(user: &User, title: &str, here: &str, body: Markup) -> Html<String> 
         html! {
             a .skip href="#main" { "Skip to content" }
             header .top {
-                a .brand href="/" { img src="/assets/wordmark.png" alt="The Lorehounds Podcast" width="635" height="285"; }
+                (brand())
                 nav aria-label="Main" {
-                    (link("/", "Add a title"))
-                    (link("/tracker", "Browse"))
-                    (link("/admin/trackers", "Trackers"))
-                    (link("/admin/logos", "Logos"))
-                    @if user.editor { (link("/admin/keys", "API keys")) }
+                    (link("/", "Browse"))
+                    @if user.editor {
+                        (link("/add", "Add a title"))
+                        a href="/updates" aria-current=[(here == "/updates").then_some("page")] { "Updates" @let n = crate::refresh::WAITING.load(std::sync::atomic::Ordering::Relaxed); @if n > 0 { " " span .count { (n) } } }
+                        (link("/admin/trackers", "Trackers"))
+                        (link("/admin/layout", "Layout"))
+                        (link("/admin/logos", "Logos"))
+                        (link("/admin/keys", "API keys"))
+                    }
                     @if user.admin {
                         (link("/admin/people", "People"))
                         (link("/admin/settings", "Settings"))
@@ -81,10 +104,27 @@ pub fn page(user: &User, title: &str, here: &str, body: Markup) -> Html<String> 
                 }
             }
             main #main { (body) }
-            footer {
-                "This product uses the TMDB API but is not endorsed or certified by TMDB. Streaming logos come from JustWatch."
-            }
+            (credits())
         },
+        here == "/admin/layout",
+    )
+}
+
+/// What people see without signing in: the logo, the years and a way to sign in.
+pub fn public_page(title: &str, years: &[(String, String, bool)], body: Markup) -> Html<String> {
+    shell(
+        title,
+        html! {
+            a .skip href="#main" { "Skip to content" }
+            header .top {
+                (brand())
+                nav aria-label="Years" { @for (to, name, here) in years { a href=(to) aria-current=[here.then_some("page")] { (name) } } }
+                a .button href="/login" { "Sign in" }
+            }
+            main #main { (body) }
+            (credits())
+        },
+        false,
     )
 }
 
@@ -93,7 +133,7 @@ pub fn csrf(user: &User) -> Markup {
 }
 
 pub fn message(title: &str, text: &str) -> Html<String> {
-    shell(title, html! { main .lone { div .panel { h1 { (title) } p { (text) } p { a .button href="/" { "Back to the start" } } } } })
+    shell(title, html! { main .lone { div .panel { h1 { (title) } p { (text) } p { a .button href="/" { "Back to the start" } } } } }, false)
 }
 
 pub fn login(next: &str) -> Html<String> {
@@ -104,16 +144,19 @@ pub fn login(next: &str) -> Html<String> {
             main .lone {
                 img .mark src="/assets/wordmark.png" alt="The Lorehounds Podcast" width="635" height="285";
                 h1 { "Show tracker" }
-                p .soft { "Find a show or movie and add it to the Notion tracker." }
+                p .soft { "For the people who keep the tracker up to date." }
                 a .button.main href={ "/auth/start?next=" (next) } { "Sign in" }
             }
         },
+        false,
     )
 }
 
 pub async fn asset(Path(file): Path<String>) -> Response {
     let (kind, bytes): (_, &'static [u8]) = match file.as_str() {
         "app.css" => ("text/css; charset=utf-8", include_bytes!("../assets/app.css")),
+        "app.js" => ("text/javascript; charset=utf-8", include_bytes!("../assets/app.js")),
+        SORTABLE => ("text/javascript; charset=utf-8", include_bytes!("../assets/vendor/sortable-1.15.7.min.js")),
         "wordmark.png" => ("image/png", include_bytes!("../assets/wordmark.png")),
         "icon.png" => ("image/png", include_bytes!("../assets/icon.png")),
         _ => return Fail::new(404, "There's nothing at this address.").into_response(),
@@ -125,7 +168,7 @@ pub fn logo_link(slot: &str) -> String {
     format!("/logo/{}", url::form_urlencoded::byte_serialize(slot.as_bytes()).collect::<String>().replace('+', "%20"))
 }
 
-pub async fn logo(State(app): AppState, _u: User, Path(platform): Path<String>) -> Res<Response> {
+pub async fn logo(State(app): AppState, _v: Visitor, Path(platform): Path<String>) -> Res<Response> {
     match app.logo(&platform).await? {
         Logo::Png { bytes, .. } => Ok(([(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "private, max-age=300")], bytes).into_response()),
         _ => Ok(StatusCode::NOT_FOUND.into_response()),
@@ -157,15 +200,21 @@ fn poster(path: Option<&String>) -> Markup {
     }
 }
 
-pub async fn home(State(app): AppState, user: User, Query(f): Query<Find>) -> Res<Html<String>> {
+pub async fn home(State(app): AppState, Editor(user): Editor, Query(f): Query<Find>) -> Res<Html<String>> {
     if app.trackers().await?.is_empty() {
         return Ok(page(
             &user,
             "Welcome",
-            "/",
+            "/add",
             html! {
-                h1 { "Connect your tracker" }
-                div .panel {
+                h1 { @if app.own() { "Add the first year" } @else { "Connect your tracker" } }
+                @if app.own() {
+                    div .panel {
+                        p { "Titles are grouped by the year they start. Add one to begin." }
+                        a .button.main href={ "/admin/trackers/new/" (today().year()) } { "Set up " (today().year()) }
+                        @if user.admin { p .soft { "Searching also needs a TMDB key, under " a href="/admin/settings" { "Settings" } "." } }
+                    }
+                } @else { div .panel {
                     @if user.admin {
                         p { "Two things are needed before titles can be added:" }
                         ol {
@@ -173,7 +222,7 @@ pub async fn home(State(app): AppState, user: User, Query(f): Query<Find>) -> Re
                             li { a href="/admin/trackers" { "Choose the Notion tracker" } }
                         }
                     } @else { p { a href="/admin/trackers" { "Connect the Notion tracker" } " to get started. If that asks for a key, an administrator needs to add it under Settings." } }
-                }
+                } }
             },
         ));
     }
@@ -183,10 +232,10 @@ pub async fn home(State(app): AppState, user: User, Query(f): Query<Find>) -> Re
     Ok(page(
         &user,
         "Add a title",
-        "/",
+        "/add",
         html! {
             h1 { "Add a show or movie" }
-            form .search method="get" action="/" role="search" {
+            form .search method="get" action="/add" role="search" {
                 input type="search" name="q" value=(f.q) placeholder="Search by title" aria-label="Title" required maxlength="100" autofocus[f.q.is_empty()];
                 button .main { "Search" }
             }
@@ -223,7 +272,7 @@ pub async fn home(State(app): AppState, user: User, Query(f): Query<Find>) -> Re
 async fn overview(app: &App, user: &User, f: &Find) -> Res<Markup> {
     let trackers = app.trackers().await?;
     let added = app.just_added(user, &f.added).await?;
-    let today = jiff::tz::TimeZone::UTC.to_datetime(jiff::Timestamp::now()).date();
+    let today = today();
     let this_month = today.strftime("%Y-%m").to_string();
     // A title added to an earlier month must still be visible in the list.
     let past = !f.past.is_empty() || added.as_ref().is_some_and(|a| !a.row.start.is_empty() && month(&a.row) < this_month.as_str());
@@ -256,8 +305,8 @@ async fn overview(app: &App, user: &User, f: &Find) -> Res<Markup> {
                             strong { a href={ "/title/" (a.row.page_id) } { (a.row.title) } }
                             small { "Added" @if let Some(t) = trackers.iter().find(|t| t.source == a.source) { " to " (t.name) } @if !a.row.season.is_empty() { " · " (a.row.season) } }
                         }
-                        @if crate::tracker::web_link(&a.row.url, true).is_ok() { a .button href=(a.row.url) target="_blank" rel="noopener noreferrer" { "Open in Notion ↗" } }
-                        a .button href="/" { "Add another" }
+                        @if !app.own() && crate::tracker::web_link(&a.row.url, true).is_ok() { a .button href=(a.row.url) target="_blank" rel="noopener noreferrer" { "Open in Notion ↗" } }
+                        a .button href="/add" { "Add another" }
                         @if a.can_undo {
                             form method="post" action="/undo" { (csrf(user)) input type="hidden" name="page_id" value=(a.row.page_id); button .quiet { "Undo" } }
                         }
@@ -274,7 +323,7 @@ async fn overview(app: &App, user: &User, f: &Find) -> Res<Markup> {
 fn tracker_row(r: &Row) -> Markup {
     html! {
         li { a href={ "/title/" (r.page_id) } {
-            time .date datetime=(r.start) { @if r.start.is_empty() { "TBD" } @else { (pretty(&r.start)) } }
+            time .date datetime=(r.start) data-local=[(!r.start.is_empty()).then_some("short")] { @if r.start.is_empty() { "TBD" } @else { (pretty(&r.start)) } }
             span .what { strong { (r.title) } small { (r.platform) @if !r.season.is_empty() { " · " (r.season) } } }
             span .go { "View →" }
         } }
@@ -317,8 +366,8 @@ fn index(rows: &[Row], from: &str, open: &str, on_movies: bool, past: bool) -> M
                 @for (class, rows) in [("tv", &tv), ("movies", &movies)] {
                     div .tab.(class) {
                         p .earlier {
-                            @if past { a href={ "/?tab=" (class) "#index" } { "Hide earlier months" } }
-                            @else { a href={ "/?past=1&tab=" (class) "#index" } { "Show the past year" } }
+                            @if past { a href={ "/add?tab=" (class) "#index" } { "Hide earlier months" } }
+                            @else { a href={ "/add?past=1&tab=" (class) "#index" } { "Show the past year" } }
                         }
                         @if rows.is_empty() { p .empty { "Nothing here yet." } }
                         @for group in rows.chunk_by(|a, b| month(a) == month(b)) {
@@ -350,7 +399,7 @@ fn kind_of(path: &str) -> Res<Kind> {
     }
 }
 
-pub async fn choose(State(app): AppState, user: User, Path((kind, id)): Path<(String, u64)>, Query(f): Query<Find>) -> Res<Response> {
+pub async fn choose(State(app): AppState, Editor(user): Editor, Path((kind, id)): Path<(String, u64)>, Query(f): Query<Find>) -> Res<Response> {
     if kind_of(&kind)? == Kind::Movie {
         let d = app.draft(Some(&f.tracker), Kind::Movie, id, None).await?;
         return Ok(editor(&user, &app.trackers().await?, &d, None, None));
@@ -363,7 +412,7 @@ pub async fn choose(State(app): AppState, user: User, Path((kind, id)): Path<(St
         title,
         "",
         html! {
-            p .crumb { a href="/" { "← Search" } }
+            p .crumb { a href="/add" { "← Search" } }
             h1 { (title) }
             p .soft { "Which season are you adding?" }
             @if seasons.is_empty() { p .empty { "TMDB doesn't list any seasons for this show yet." } }
@@ -386,7 +435,7 @@ pub async fn choose(State(app): AppState, user: User, Path((kind, id)): Path<(St
     .into_response())
 }
 
-pub async fn choose_season(State(app): AppState, user: User, Path((kind, id, season)): Path<(String, u64, u32)>, Query(f): Query<Find>) -> Res<Response> {
+pub async fn choose_season(State(app): AppState, Editor(user): Editor, Path((kind, id, season)): Path<(String, u64, u32)>, Query(f): Query<Find>) -> Res<Response> {
     let kind = kind_of(&kind)?;
     let d = app.draft(Some(&f.tracker), kind, id, Some(season)).await?;
     Ok(editor(&user, &app.trackers().await?, &d, None, None))
@@ -460,7 +509,7 @@ fn video_picker(d: &Draft, chosen: &[String]) -> Markup {
     html! {
         section .panel {
             h2 { "Trailers" small { (d.videos.len()) " to choose from" } }
-            p .soft { "Ticked videos play on the title's Notion page, in this order. The first also goes in the Trailer field. Choose up to " (MAX_VIDEOS) "." }
+            p .soft { "Ticked videos play on the title's page, in this order. The first also goes in the Trailer field. Choose up to " (MAX_VIDEOS) "." }
             @if let Some(n) = d.notes.get("Trailer").filter(|_| chosen.len() == 1 && d.videos.first().is_some_and(|v| v.url == chosen[0])) { p .notice { (n) } }
             (video_list(&d.videos, d.kind, chosen))
             label .field { span { "Or link to another video" }
@@ -523,7 +572,7 @@ fn editor(user: &User, trackers: &[Tracker], d: &Draft, edited: Option<&NewEntry
     };
     let small = |f: &&Field| !matches!(f.kind.as_str(), "rich_text" | "multi_select") && f.kind != "url";
     let body = html! {
-        p .crumb { a href="/" { "← Search" } }
+        p .crumb { a href="/add" { "← Search" } }
         h1 { (d.heading) }
         p .soft { "Everything here can be changed, and nothing is sent until you've seen a preview." }
         @if let Some(y) = d.missing_year {
@@ -580,7 +629,7 @@ fn editor(user: &User, trackers: &[Tracker], d: &Draft, edited: Option<&NewEntry
                     }
                 }
             }
-            div .actions { button .main { "Preview" } a .button href="/" { "Cancel" } }
+            div .actions { button .main { "Preview" } a .button href="/add" { "Cancel" } }
         }
     };
     allow_image(page(user, &d.heading, "", body).into_response(), cover)
@@ -597,19 +646,19 @@ pub fn input(f: &Field, values: &Values, notes: &BTreeMap<String, String>) -> Ma
     match f.kind.as_str() {
         "select" => {
             let new = !one.is_empty() && !f.options.iter().any(|o| o == one);
-            html! { label .field { span { (f.name) }
+            html! { label .field { span { (f.label) }
                 select name=(name) {
                     option value="" { "–" }
                     @if new { option value={ "+" (one) } selected { (one) " (new)" } }
                     @for o in &f.options { option value=(o) selected[o == one] { (o) } }
                 }
-                @if new { em { "“" (one) "” isn't an option in Notion yet. Saving will create it." } }
+                @if new { em { "“" (one) "” isn't one of the choices yet. Saving will create it." } }
                 (note)
             } }
         }
         "multi_select" => {
             let many: &[String] = if let Some(Content::Many(v)) = values.get(&f.name) { v } else { &[] };
-            html! { fieldset { legend { (f.name) }
+            html! { fieldset { legend { (f.label) }
                 div .chips { @for o in &f.options { label { input type="checkbox" name={ "m:" (f.name) } value=(o) checked[many.contains(o)]; span { (o) } } } }
                 (note)
             } }
@@ -619,7 +668,7 @@ pub fn input(f: &Field, values: &Values, notes: &BTreeMap<String, String>) -> Ma
                 Some(Content::Range { start, end }) => (start.as_str(), end.as_deref().unwrap_or_default()),
                 _ => ("", ""),
             };
-            html! { fieldset .wide { legend { (f.name) }
+            html! { fieldset .wide { legend { (f.label) }
                 div .pair {
                     label .field { span { "First" } input type="date" name={ "s:" (f.name) } value=(start); }
                     label .field { span { "Last" } input type="date" name={ "e:" (f.name) } value=(end); }
@@ -627,16 +676,16 @@ pub fn input(f: &Field, values: &Values, notes: &BTreeMap<String, String>) -> Ma
                 (note)
             } }
         }
-        "rich_text" => html! { label .field { span { (f.name) } textarea name=(name) rows="3" maxlength="10000" { (one) } (note) } },
-        "url" => html! { label .field { span { (f.name) } input type="url" name=(name) value=(one) placeholder="https://"; (note) } },
-        "checkbox" => html! { label .tick { input type="checkbox" name=(name) value="true" checked[one == "true"]; span { (f.name) } } },
-        kind => html! { label .field.wide[required] { span { (f.name) }
-            input type=(match kind { "email" => "email", "number" => "number", _ => "text" }) name=(name) value=(one) required[required] maxlength="300"; (note)
+        "rich_text" => html! { label .field { span { (f.label) } textarea name=(name) rows="3" maxlength="10000" { (one) } (note) } },
+        "url" => html! { label .field { span { (f.label) } input type="url" name=(name) value=(one) placeholder="https://"; (note) } },
+        "checkbox" => html! { label .tick { input type="checkbox" name=(name) value="true" checked[one == "true"]; span { (f.label) } } },
+        kind => html! { label .field.wide[required] { span { (f.label) }
+            input type=(match kind { "email" => "email", "number" => "number", "time" => "time", _ => "text" }) name=(name) value=(one) required[required] maxlength="300"; @if kind == "time" { em .hint { "US Eastern. Visitors see it in their own time zone." } } (note)
         } },
     }
 }
 
-/// Field values from a form, and the names of fields given an option Notion doesn't have yet.
+/// Field values from a form, and the names of fields given an option the field doesn't have yet.
 /// Values are only sorted here; checking happens before saving.
 pub fn values(f: &Fields) -> Res<(Values, Vec<String>)> {
     let mut values = Values::new();
@@ -773,7 +822,7 @@ async fn preview_page(app: &App, user: &User, t: &Tracker, e: &NewEntry, fields:
                 @for f in fields {
                     @let v = e.values.get(&f.name).map(show).unwrap_or_default();
                     div .missing[v.is_empty()] {
-                        dt { (f.name) }
+                        dt { (f.label) }
                         dd { @if v.is_empty() { "Blank" } @else { (v) } @if e.new_options.contains(&f.name) { " (new option)" } }
                     }
                 }
@@ -808,7 +857,7 @@ pub async fn save(State(app): AppState, s: Submitted) -> Res<Response> {
     let e = entry(&s.form)?;
     match app.add(&s.user, &e).await {
         // Redirecting means reloading the page can't send the form again.
-        Ok(a) => Ok(Redirect::to(&format!("/?added={}", a.page_id)).into_response()),
+        Ok(a) => Ok(Redirect::to(&format!("/add?added={}", a.page_id)).into_response()),
         Err(f) if f.status == 409 && f.message.contains("already in") => {
             let t = app.target(&e).await?;
             let fields = app.fields(&t.source).await?;
@@ -823,7 +872,7 @@ pub async fn save(State(app): AppState, s: Submitted) -> Res<Response> {
 
 pub async fn undo(State(app): AppState, s: Submitted) -> Res<Redirect> {
     app.undo(&s.user, s.form.get("page_id")).await?;
-    Ok(Redirect::to("/"))
+    Ok(Redirect::to("/add"))
 }
 
 #[cfg(test)]

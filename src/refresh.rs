@@ -1,0 +1,590 @@
+//! Keeping titles in step with TMDB.
+//!
+//! What only TMDB knows, such as the cast, is simply kept up to date. Fields people can edit are never
+//! changed behind their backs: a difference waits until an editor accepts or dismisses it.
+
+use crate::{
+    App,
+    auth::{Editor, Submitted, User, now},
+    board::{Mode, dated, title_address, title_view, today},
+    edit::flat,
+    error::{Fail, Res},
+    model::{Cell, Run},
+    pages::{csrf, page},
+    store::{Episode, Title, clock},
+    tmdb::{Kind, list, s},
+    tracker::{Content, Tracker, Values},
+};
+use axum::{
+    extract::{Path, Query, State},
+    response::{Html, IntoResponse, Redirect, Response},
+};
+use jiff::civil::Date;
+use maud::{Html as Markup, html};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    },
+    time::Duration,
+};
+use utoipa::ToSchema;
+
+const DAY: i64 = 86400;
+
+/// How many titles have updates waiting, for the navigation. Kept here so that pages don't have to read every title.
+pub static WAITING: AtomicUsize = AtomicUsize::new(0);
+
+/// Why a title is being compared with TMDB.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Why {
+    /// It was just added, so every difference is the choice of whoever added it.
+    Added,
+    /// The daily look. Only news counts: what TMDB has changed, and gaps it can now fill.
+    Daily,
+    /// Someone asked, so every difference is offered.
+    Asked,
+}
+
+fn blank(v: &str) -> bool {
+    matches!(v, "" | "TBD" | "--")
+}
+
+/// Fields worth offering on the first look at a title that was here before the app kept track of
+/// TMDB. The rest differ from TMDB mostly because someone wrote them their own way.
+const FACTUAL: [&str; 4] = ["Air Dates", "Total Episodes", "Initial Episode Release", "Week Day"];
+
+/// Whether two runs start and end within a day of each other. TMDB often lists a US release under the day before.
+fn nearly(a: Option<&Content>, b: Option<&Content>) -> bool {
+    let (Some(Content::Range { start: a, end: x }), Some(Content::Range { start: b, end: y })) = (a, b) else { return false };
+    let close = |a: &str, b: &str| match (a.parse::<Date>(), b.parse::<Date>()) {
+        (Ok(a), Ok(b)) => a.until(b).is_ok_and(|s| s.get_days().abs() <= 1),
+        _ => false,
+    };
+    close(a, b) && close(x.as_ref().unwrap_or(a), y.as_ref().unwrap_or(b))
+}
+
+/// The TMDB values to offer for a title, given what it has now.
+fn offers(t: &Title, fresh: &Values, why: Why) -> Values {
+    let now = t.values();
+    let mut out = Values::new();
+    for (name, value) in fresh {
+        let (new, have) = (flat(Some(value)), flat(now.get(name)));
+        // TMDB going quiet about something is no reason to clear it.
+        if blank(&new) || new == have || why == Why::Added {
+            continue;
+        }
+        let news = match (&t.seen, why) {
+            (_, Why::Asked) => true,
+            _ if blank(&have) => true,
+            // Still waiting from an earlier look.
+            _ if t.updates.get(name).is_some_and(|u| flat(Some(u)) == new) => true,
+            (Some(seen), _) => flat(seen.get(name)) != new,
+            // Whoever filed a finished title knew when it aired here. TMDB is often a day out.
+            (None, _) => FACTUAL.contains(&name.as_str()) && t.end().is_none_or(|e| e >= today()),
+        };
+        let dismissed = why != Why::Asked && t.ignored.get(name).is_some_and(|i| flat(Some(i)) == new);
+        if news && !dismissed {
+            out.insert(name.clone(), value.clone());
+        }
+    }
+    if t.seen.is_none() && why == Why::Daily && nearly(now.get("Air Dates"), fresh.get("Air Dates")) {
+        for f in ["Air Dates", "Week Day"] {
+            if !blank(&flat(now.get(f))) {
+                out.remove(f);
+            }
+        }
+    }
+    // Different words for the same schedule. The dates say it better, and these follow from them.
+    if !out.contains_key("Air Dates") && t.start().is_some() && why != Why::Asked {
+        for f in ["Quarter", "Year", "Week Day"] {
+            if !blank(&flat(now.get(f))) {
+                out.remove(f);
+            }
+        }
+    }
+    out
+}
+
+fn words(v: String) -> Cell {
+    Cell::Text(vec![Run { text: v, bold: false, italic: false, link: None }])
+}
+
+fn people(list_of: &Value, take: usize) -> String {
+    list(list_of).iter().filter_map(|p| s(&p["name"])).take(take).collect::<Vec<_>>().join(", ")
+}
+
+/// What TMDB says about a title that nobody edits.
+fn facts(kind: Kind, d: &Value, season: &Value) -> BTreeMap<String, Cell> {
+    let mut out = BTreeMap::new();
+    let mut put = |name: &str, v: String| {
+        if !v.is_empty() {
+            out.insert(name.to_string(), words(v));
+        }
+    };
+    let status = s(&d["status"]).unwrap_or_default();
+    put("Status", if status == "Returning Series" { "Returning".into() } else { status });
+    let minutes = |m: u64| if m >= 60 { format!("{}h {:02}m", m / 60, m % 60) } else { format!("{m} min") };
+    if kind == Kind::Tv {
+        let mut each: Vec<u64> = list(&season["episodes"]).iter().filter_map(|e| e["runtime"].as_u64()).filter(|m| *m > 0).collect();
+        each.sort_unstable();
+        put("Runtime", each.get(each.len() / 2).map_or(String::new(), |m| format!("{} an episode", minutes(*m))));
+        put("Created By", people(&d["created_by"], 6));
+        put("Age Rating", list(&d["content_ratings"]["results"]).iter().find(|r| r["iso_3166_1"] == "US").and_then(|r| s(&r["rating"])).unwrap_or_default());
+    } else {
+        put("Runtime", d["runtime"].as_u64().filter(|m| *m > 0).map_or(String::new(), minutes));
+        let directors: Vec<String> = list(&d["credits"]["crew"]).iter().filter(|c| c["job"] == "Director").filter_map(|c| s(&c["name"])).collect();
+        put("Directed By", directors.join(", "));
+        put("Film Collection", s(&d["belongs_to_collection"]["name"]).unwrap_or_default());
+        let us = list(&d["release_dates"]["results"]).iter().find(|r| r["iso_3166_1"] == "US").map(|r| list(&r["release_dates"])).unwrap_or_default();
+        put("Age Rating", us.iter().find_map(|r| s(&r["certification"])).unwrap_or_default());
+    }
+    // A season's own cast is closer to the truth than the whole show's.
+    let cast = [&season["credits"]["cast"], &d["credits"]["cast"]].into_iter().map(|c| people(c, 8)).find(|c| !c.is_empty()).unwrap_or_default();
+    put("Cast", cast);
+    let code = s(&d["original_language"]).unwrap_or_default();
+    let spoken = list(&d["spoken_languages"]).iter().find(|l| l["iso_639_1"] == code.as_str()).and_then(|l| s(&l["english_name"]));
+    put("Original Language", spoken.unwrap_or_default());
+
+    if kind == Kind::Movie {
+        // Type 4 is a digital release: buying, renting or streaming.
+        let us = list(&d["release_dates"]["results"]).iter().find(|r| r["iso_3166_1"] == "US").map(|r| list(&r["release_dates"])).unwrap_or_default();
+        if let Some(day) = us.iter().filter(|r| r["type"] == 4).filter_map(|r| crate::tmdb::day(&r["release_date"])).min() {
+            out.insert("Digital Release".into(), Cell::Dates { start: day.to_string(), end: None });
+        }
+    } else {
+        let next = &d["next_episode_to_air"];
+        // TMDB gives the show's next episode, which may be from another season than this row's.
+        if let (Some(day), true) = (s(&next["air_date"]), next["season_number"] == season["season_number"] && !next.is_null()) {
+            out.insert("Next Episode".into(), Cell::Dates { start: day, end: None });
+        }
+    }
+    if let Some(link) = s(&d["homepage"]).filter(|l| crate::tracker::web_link(l, false).is_ok()) {
+        out.insert("Official Site".into(), Cell::Link(link));
+    }
+    out
+}
+
+fn episodes(season: &Value) -> Vec<Episode> {
+    list(&season["episodes"])
+        .iter()
+        .take(200)
+        .map(|e| Episode {
+            number: e["episode_number"].as_u64().unwrap_or_default() as u32,
+            name: s(&e["name"]).unwrap_or_default(),
+            date: s(&e["air_date"]),
+            minutes: e["runtime"].as_u64().filter(|m| *m > 0),
+            kind: s(&e["episode_type"]).unwrap_or_default(),
+        })
+        .collect()
+}
+
+/// One title's waiting updates.
+#[derive(Serialize, ToSchema)]
+pub struct Waiting {
+    pub page_id: String,
+    pub title: String,
+    pub season: String,
+    pub changes: Vec<Offer>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct Offer {
+    pub field: String,
+    #[schema(value_type = Option<Content>)]
+    pub now: Option<Content>,
+    pub new: Content,
+    /// Whether a person set the present value, going against TMDB.
+    pub by_hand: bool,
+}
+
+impl Title {
+    fn waiting(&self) -> Waiting {
+        let now = self.values();
+        let changes = self.updates.iter().map(|(f, v)| Offer { field: f.clone(), now: now.get(f).cloned(), new: v.clone(), by_hand: self.by_hand.contains(f) }).collect();
+        Waiting { page_id: self.id.clone(), title: self.one("Title"), season: self.one("Season"), changes }
+    }
+}
+
+impl App {
+    /// Which TMDB title and season this is, looking it up the first time.
+    async fn identify(&self, t: &mut Title) -> Res<Option<(Kind, u64, Option<u32>)>> {
+        if t.item.is_empty() {
+            let e = t.entry(&self.columns().await?, "");
+            let Some((kind, id)) = self.on_tmdb(&e).await? else { return Ok(None) };
+            t.item = match kind {
+                // Limited series and shows without a label have one season.
+                Kind::Tv => format!("tv:{id}:{}", e.row.season.trim_start_matches('S').parse().unwrap_or(1)),
+                Kind::Movie => format!("movie:{id}"),
+            };
+        }
+        let mut p = t.item.split(':');
+        let kind = if p.next() == Some("tv") { Kind::Tv } else { Kind::Movie };
+        let Some(Ok(id)) = p.next().map(str::parse) else { return Ok(None) };
+        Ok(Some((kind, id, p.next().and_then(|n| n.parse().ok()))))
+    }
+
+    /// Compares one title with TMDB and saves the outcome. Returns how many changes are waiting.
+    pub async fn look(&self, t: &mut Title, why: Why) -> Res<usize> {
+        let trackers = self.trackers().await?;
+        let home = trackers.iter().find(|x| x.source == t.source).cloned().ok_or_else(|| Fail::new(404, "This title's year is gone."))?;
+        let Some((kind, id, season)) = self.identify(t).await? else {
+            t.checked = now();
+            self.keep_looked_at(t).await?;
+            return if why == Why::Asked { Err(Fail::new(404, "TMDB doesn't seem to have this title. Check its IMDb link.")) } else { Ok(0) };
+        };
+        let more = if kind == Kind::Tv { "content_ratings,credits" } else { "credits,release_dates" };
+        let d = self.tmdb(&format!("{}/{id}", kind.path()), &[("append_to_response", more)]).await?;
+        let of_season = match season {
+            // A season TMDB hasn't listed yet isn't an error, just nothing to learn.
+            Some(n) => self.tmdb(&format!("tv/{id}/season/{n}"), &[("append_to_response", "credits")]).await.unwrap_or_default(),
+            None => Value::Null,
+        };
+        t.facts = facts(kind, &d, &of_season);
+        t.episodes = episodes(&of_season);
+        let fresh = match (kind, of_season.is_null()) {
+            (Kind::Tv, true) => Values::new(),
+            _ => self.draft(Some(&home.id), kind, id, season).await?.values,
+        };
+        t.updates = offers(t, &fresh, why);
+        if t.seen.is_none() && !fresh.is_empty() {
+            let have = t.values();
+            t.by_hand = fresh.iter().filter(|(n, v)| !blank(&flat(have.get(*n))) && flat(have.get(*n)) != flat(Some(v))).map(|(n, _)| n.clone()).collect();
+        }
+        if !fresh.is_empty() {
+            t.seen = Some(fresh);
+        }
+        if t.one("Air Time").is_empty()
+            && !t.by_hand.iter().any(|f| f == "Air Time")
+            && let (Some(n), Some(time)) = (season, self.air_time(&t.one("IMDb"), season, t.start()).await)
+        {
+            tracing::info!(season = n, "found an air time");
+            t.set("Air Time", &Content::One(time));
+        }
+        t.checked = now();
+        self.keep_looked_at(t).await?;
+        Ok(t.updates.len())
+    }
+
+    /// Saves what a look found, without undoing anything a person changed while it was running.
+    async fn keep_looked_at(&self, t: &mut Title) -> Res<()> {
+        if let Some(live) = self.find_title(&t.id).await? {
+            let time = t.one("Air Time");
+            (t.data, t.cover, t.icon, t.videos, t.source, t.removed) = (live.data, live.cover, live.icon, live.videos, live.source, live.removed);
+            if t.one("Air Time").is_empty() && !time.is_empty() {
+                t.set("Air Time", &Content::One(time));
+            }
+            let have = t.values();
+            t.updates.retain(|n, v| flat(have.get(n)) != flat(Some(v)));
+        }
+        self.save_title(t).await
+    }
+
+    /// When a season's first episode starts, in Eastern time. TMDB only has dates, so this asks TVmaze,
+    /// which needs no key and is sent nothing but the show's IMDb number.
+    async fn air_time(&self, imdb: &str, season: Option<u32>, starts: Option<Date>) -> Option<String> {
+        let id: String = imdb.split("/title/tt").nth(1)?.chars().take_while(char::is_ascii_digit).collect();
+        if id.is_empty() {
+            return None;
+        }
+        let found = self.http.get(format!("https://api.tvmaze.com/lookup/shows?imdb=tt{id}")).send().await.ok()?;
+        // The answer is a redirect to the show. The app follows none, so only the number is taken from it.
+        let show: u64 = found.headers().get("location")?.to_str().ok()?.rsplit('/').next()?.parse().ok()?;
+        let e: Value = self.http.get(format!("https://api.tvmaze.com/shows/{show}/episodebynumber?season={}&number=1", season?)).send().await.ok()?.json().await.ok()?;
+        eastern_time(&e, starts?)
+    }
+
+    /// Accepts some of a title's waiting updates and dismisses others. Any in neither list keep waiting.
+    pub async fn settle(&self, by: &User, id: &str, accept: &[String], dismiss: &[String]) -> Res<()> {
+        let mut t = self.own_title(id).await?;
+        if let Some(gone) = accept.iter().find(|f| !t.updates.contains_key(*f)) {
+            return Err(Fail::new(409, format!("There is no update waiting for “{gone}”. Someone may have dealt with it already.")));
+        }
+        let mut done = Values::new();
+        for f in accept {
+            if let Some(v) = t.updates.remove(f) {
+                t.set(f, &v);
+                t.ignored.remove(f);
+                t.by_hand.retain(|h| h != f);
+                done.insert(f.clone(), v);
+            }
+        }
+        for f in dismiss {
+            if let Some(v) = t.updates.remove(f) {
+                t.ignored.insert(f.clone(), v);
+            }
+        }
+        // The trailer that plays on the page is the one in the field.
+        if let Some(Content::One(link)) = done.get("Trailer")
+            && !t.videos.contains(link)
+        {
+            t.videos.insert(0, link.clone());
+            t.videos.truncate(crate::tracker::MAX_VIDEOS);
+        }
+        self.learn_options(&done).await?;
+        if done.contains_key("Air Dates") {
+            self.rehome(&mut t, accept).await?;
+        }
+        let have = t.values();
+        t.updates.retain(|n, v| flat(have.get(n)) != flat(Some(v)));
+        self.save_title(&t).await?;
+        self.waiting().await?;
+        if !accept.is_empty() {
+            self.record(&by.name, &format!("Accepted TMDB's {} for “{}”", accept.join(", "), t.one("Title"))).await;
+        } else if !dismiss.is_empty() {
+            self.record(&by.name, &format!("Dismissed TMDB's {} for “{}”", dismiss.join(", "), t.one("Title"))).await;
+        }
+        Ok(())
+    }
+
+    /// After a title's dates change: refiles it by quarter, and under another year if it no longer starts in this one.
+    pub async fn rehome(&self, t: &mut Title, keep: &[String]) -> Res<()> {
+        let all = self.trackers().await?;
+        let Some(mut home) = all.iter().find(|x| x.source == t.source).map(|x| x.year) else { return Ok(()) };
+        if let Some(begins) = t.start().map(|d| d.year() as i64) {
+            // A show that starts late in the year before belongs with this one, as the Lorehounds file them.
+            let fits = begins == home || begins + 1 == home;
+            if let Some(to) = all.iter().find(|x| x.year == begins).filter(|_| !fits) {
+                t.source = to.source.clone();
+                home = to.year;
+            }
+        }
+        // A time the app looked up belongs to the old date. The next look finds the new one.
+        if !keep.iter().chain(&t.by_hand).any(|f| f == "Air Time") {
+            t.data.remove("Air Time");
+            t.checked = 0;
+        }
+        t.follow_dates(home, keep);
+        self.learn_options(&t.values()).await
+    }
+
+    pub async fn waiting(&self) -> Res<Vec<Waiting>> {
+        let mut out: Vec<(String, Waiting)> =
+            self.all_titles().await?.iter().filter(|t| !t.updates.is_empty()).map(|t| (t.start().map_or("9".into(), |d| d.to_string()), t.waiting())).collect();
+        WAITING.store(out.len(), Relaxed);
+        out.sort_by(|a, b| (&a.0, &a.1.title).cmp(&(&b.0, &b.1.title)));
+        Ok(out.into_iter().map(|(_, w)| w).collect())
+    }
+
+    /// Looks at every title that is due, a few at a time.
+    async fn look_around(&self) -> Res<()> {
+        let day = today();
+        let mut due: Vec<Title> = self.all_titles().await?;
+        // Finished titles rarely change, so they're only looked at once, for the facts and episodes.
+        due.retain(|t| t.checked == 0 || (t.checked < now() - DAY && t.end().is_none_or(|e| e.saturating_add(jiff::Span::new().days(30)) >= day)));
+        due.sort_by_key(|t| (t.checked, t.start().is_none(), t.start()));
+        for mut t in due.into_iter().take(8) {
+            if let Err(f) = self.look(&mut t, Why::Daily).await {
+                f.log();
+                // Tried again tomorrow, so one bad title can't hold up the rest.
+                if f.status == 404 {
+                    t.checked = now();
+                    self.keep_looked_at(&mut t).await?;
+                } else {
+                    return Ok(());
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+        Ok(())
+    }
+}
+
+/// The start of a TVmaze episode as Eastern time, if TVmaze really has one. A show often airs on different
+/// days in different countries, so a time for any other day than the tracker's would be for another audience.
+fn eastern_time(e: &Value, starts: Date) -> Option<String> {
+    // Without a time of its own, TVmaze's moment is just noon.
+    s(&e["airtime"])?;
+    let at: jiff::Timestamp = e["airstamp"].as_str()?.parse().ok()?;
+    let here = crate::board::eastern().to_datetime(at);
+    (here.date() == starts).then(|| here.strftime("%H:%M").to_string())
+}
+
+/// Runs for as long as the app does.
+pub async fn keep_up(app: Arc<App>) {
+    let mut tidied = 0;
+    loop {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        if !app.own() {
+            continue;
+        }
+        if let Err(f) = app.look_around().await {
+            f.log();
+        }
+        let _ = app.waiting().await;
+        if now() - tidied > DAY {
+            tidied = now();
+            if let Err(f) = app.tidy_pictures().await {
+                f.log();
+            }
+        }
+    }
+}
+
+// ---- Pages ----
+
+fn value(name: &str, v: Option<&Content>) -> Markup {
+    html! {
+        @match v {
+            None => { span .soft { "Blank" } }
+            Some(Content::One(v)) if v.is_empty() => { span .soft { "Blank" } }
+            Some(Content::One(v)) if name == "Air Time" => { (clock(v)) " ET" }
+            Some(Content::One(v)) => { (v) }
+            Some(Content::Many(v)) => { (v.join(", ")) }
+            Some(Content::Range { start, end }) => { (dated(start)) @if let Some(e) = end { " → " (dated(e)) } }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct Which {
+    #[serde(default)]
+    title: String,
+}
+
+pub async fn updates(State(app): State<Arc<App>>, Editor(user): Editor, Query(q): Query<Which>) -> Res<Html<String>> {
+    let mut all = app.waiting().await?;
+    let total = all.len();
+    if !q.title.is_empty() {
+        all.retain(|w| w.page_id == q.title);
+    }
+    Ok(page(
+        &user,
+        "Updates",
+        "/updates",
+        html! {
+            h1 { "Updates from TMDB" }
+            p .soft { "TMDB is checked every day. Tick what should change, then apply. Anything left unticked is dismissed, and isn't offered again unless TMDB changes it." }
+            @if !q.title.is_empty() && total > all.len() { p { a href="/updates" { "Show all " (total) } } }
+            @if all.is_empty() { p .empty { "Nothing is waiting. Every title agrees with TMDB, or differs on purpose." } }
+            @for w in &all {
+                form .panel.update method="post" {
+                    (csrf(&user))
+                    input type="hidden" name="id" value=(w.page_id);
+                    input type="hidden" name="back" value=(q.title);
+                    h2 { a href={ "/title/" (w.page_id) } { (w.title) } small { (w.season) } }
+                    div .changes {
+                        @for o in &w.changes {
+                            label {
+                                input type="checkbox" name="accept" value=(o.field) checked[!o.by_hand];
+                                input type="hidden" name="offered" value=(o.field);
+                                span .name { (o.field) @if o.by_hand { small { "Set by an editor" } } }
+                                span .from { (value(&o.field, o.now.as_ref())) }
+                                span .to { (value(&o.field, Some(&o.new))) }
+                            }
+                        }
+                    }
+                    div .actions { button .main name="do" value="apply" { "Apply" } button name="do" value="dismiss" { "Dismiss all" } }
+                }
+            }
+        },
+    ))
+}
+
+pub async fn decide(State(app): State<Arc<App>>, s: Submitted) -> Res<Redirect> {
+    let all = |name: &str| -> Vec<String> { s.form.0.iter().filter(|(k, _)| k == name).map(|(_, v)| v.clone()).collect() };
+    let accept = if s.form.get("do") == "apply" { all("accept") } else { vec![] };
+    // Only what was on the page can be dismissed, so an update that arrived since still gets seen.
+    let dismiss: Vec<String> = all("offered").into_iter().filter(|f| !accept.contains(f)).collect();
+    app.settle(&s.user, s.form.get("id"), &accept, &dismiss).await?;
+    Ok(Redirect::to(&match s.form.get("back") {
+        "" => "/updates".to_string(),
+        _ => format!("/title/{}?saved=fields#fields", s.form.get("id")),
+    }))
+}
+
+/// Checks one title because someone asked.
+pub async fn check(State(app): State<Arc<App>>, Path(id): Path<String>, s: Submitted) -> Res<Response> {
+    if !app.own() {
+        return Err(Fail::bad("Titles can be checked against TMDB once they have been moved out of Notion."));
+    }
+    let mut t = app.own_title(&id).await?;
+    match app.look(&mut t, Why::Asked).await {
+        Ok(0) => Ok(Redirect::to(&format!("{}&saved=checked", title_address(&id, s.form.get("v")))).into_response()),
+        Ok(_) => Ok(Redirect::to(&format!("/updates?title={id}")).into_response()),
+        Err(f) => {
+            f.log();
+            let found: (_, Tracker) = app.title_page(&id).await?;
+            title_view(&app, Some(&s.user), found, Mode { view: s.form.get("v"), edit: "", saved: "", problem: Some(&f.message), boxes: None }).await
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn one(v: &str) -> Content {
+        Content::One(v.into())
+    }
+    fn set(v: &[(&str, &str)]) -> Values {
+        v.iter().map(|(k, v)| (k.to_string(), one(v))).collect()
+    }
+    fn title(v: &[(&str, &str)]) -> Title {
+        let mut t = Title::new("s");
+        v.iter().for_each(|(k, v)| t.set(k, &one(v)));
+        t
+    }
+    fn names(v: Values) -> Vec<String> {
+        v.into_keys().collect()
+    }
+
+    #[test]
+    fn only_news_is_offered() {
+        let mut t = title(&[("Logline", "Ours"), ("Total Episodes", "8eps"), ("Season", "S01"), ("Trailer", "")]);
+        let tmdb = set(&[("Logline", "Theirs"), ("Total Episodes", "10eps"), ("Season", "S01"), ("Trailer", "https://a.test"), ("Genre", "")]);
+        assert_eq!(names(offers(&t, &tmdb, Why::Daily)), ["Total Episodes", "Trailer"], "the first look leaves people's wording alone");
+        assert_eq!(names(offers(&t, &tmdb, Why::Asked)), ["Logline", "Total Episodes", "Trailer"]);
+        assert!(offers(&t, &tmdb, Why::Added).is_empty());
+        let run = |a: &str, b: &str| Content::Range { start: a.into(), end: Some(b.into()) };
+        let mut wed = title(&[("Week Day", "Wed")]);
+        wed.set("Air Dates", &run("2099-12-02", "2100-02-03"));
+        let mut tue = set(&[("Week Day", "Tue")]);
+        tue.insert("Air Dates".into(), run("2099-12-01", "2100-02-02"));
+        assert!(offers(&wed, &tue, Why::Daily).is_empty(), "a day out is how TMDB lists US releases");
+        tue.insert("Air Dates".into(), run("2099-12-08", "2100-02-09"));
+        assert_eq!(names(offers(&wed, &tue, Why::Daily)), ["Air Dates", "Week Day"]);
+        let mut old = title(&[("Total Episodes", "8eps")]);
+        old.set("Air Dates", &Content::Range { start: "2020-01-01".into(), end: None });
+        assert_eq!(names(offers(&old, &set(&[("Total Episodes", "10eps"), ("Trailer", "https://a.test")]), Why::Daily)), ["Trailer"], "only gaps are filled once it has aired");
+
+        t.seen = Some(tmdb.clone());
+        t.updates = set(&[("Total Episodes", "10eps")]);
+        assert_eq!(names(offers(&t, &tmdb, Why::Daily)), ["Total Episodes", "Trailer"], "an unanswered update keeps waiting");
+        t.updates.clear();
+        t.ignored = set(&[("Trailer", "https://a.test")]);
+        assert!(offers(&t, &tmdb, Why::Daily).is_empty(), "dismissed, and TMDB hasn't changed it");
+        let later = set(&[("Logline", "Reworded"), ("Trailer", "https://b.test"), ("Total Episodes", "TBD")]);
+        assert_eq!(names(offers(&t, &later, Why::Daily)), ["Logline", "Trailer"], "TMDB changed these, and never clears a value");
+    }
+
+    #[test]
+    fn facts_are_read() {
+        let d = json!({"status": "Returning Series", "created_by": [{"name": "A"}, {"name": "B"}], "homepage": "javascript:alert(1)", "original_language": "en",
+            "spoken_languages": [{"iso_639_1": "en", "english_name": "English"}], "content_ratings": {"results": [{"iso_3166_1": "US", "rating": "TV-MA"}]},
+            "next_episode_to_air": {"air_date": "2027-01-20", "season_number": 2}});
+        let season = json!({"season_number": 2, "episodes": [{"episode_number": 1, "runtime": 61, "episode_type": "finale"}], "credits": {"cast": [{"name": "C"}]}});
+        let f = facts(Kind::Tv, &d, &season);
+        let text = |n: &str| crate::board::words(&f[n]);
+        assert_eq!(
+            (text("Status"), text("Created By"), text("Cast"), text("Runtime"), text("Age Rating")),
+            ("Returning".into(), "A, B".into(), "C".into(), "1h 01m an episode".into(), "TV-MA".into())
+        );
+        assert!(f.contains_key("Next Episode") && !f.contains_key("Official Site"), "links that aren't web addresses are dropped");
+        assert!(!facts(Kind::Tv, &d, &json!({"season_number": 1})).contains_key("Next Episode"), "that episode is from another season");
+        assert_eq!(episodes(&season)[0].kind, "finale");
+    }
+
+    #[test]
+    fn times_are_eastern() {
+        let day = |d: &str| d.parse::<Date>().unwrap();
+        assert_eq!(eastern_time(&json!({"airtime": "21:00", "airstamp": "2027-01-21T02:00:00+00:00"}), day("2027-01-20")).as_deref(), Some("21:00"));
+        assert_eq!(eastern_time(&json!({"airtime": "06:00", "airstamp": "2026-01-01T06:00:00+00:00"}), day("2026-01-11")), None, "the British date, not ours");
+        assert_eq!(eastern_time(&json!({"airtime": "20:00", "airstamp": "2027-07-01T19:00:00+00:00"}), day("2027-07-01")).as_deref(), Some("15:00"), "British evening");
+        assert_eq!(eastern_time(&json!({"airtime": "", "airstamp": "2027-01-21T12:00:00+00:00"}), day("2027-01-21")), None);
+    }
+}

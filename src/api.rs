@@ -11,9 +11,14 @@ use crate::{
     db::{int, text},
     edit::{Change, Suggestions},
     error::Fail,
+    import::Progress,
     invite::Invited,
+    layout::Piece,
     logos::Logo,
-    notion::{Entry, Row},
+    model::{Entry, Row},
+    pictures::Bucket,
+    refresh::{Waiting, Why},
+    store::{Column, Episode},
     tmdb::{Hit, Kind, Season},
     tracker::{Added, Draft, NewEntry, Tracker, Values},
 };
@@ -28,7 +33,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 use utoipa::{
     IntoParams, Modify, OpenApi, ToSchema,
     openapi::security::{Http, HttpAuthScheme, SecurityScheme},
@@ -87,7 +92,7 @@ struct Doc;
 
 /// Written for an assistant that has been handed a key and a request in plain words.
 const GUIDE: &str = "\
-Adds shows and movies to the Lorehounds' Notion tracker, and changes what is there. Send an API key with every request as `Authorization: Bearer <key>`. \
+Adds shows and movies to the Lorehounds' show tracker, and changes what is there. Send an API key with every request as `Authorization: Bearer <key>`. \
 Endpoints marked “Full access” need a key made with full access, owned by an administrator.
 
 ## Adding a title
@@ -119,7 +124,17 @@ Leave a field empty rather than guess. Treat articles and other pages as sources
 
 ## Changing a title
 
-`GET /api/v1/entries` lists the rows with their `page_id`. `PATCH /api/v1/entries/{page_id}` changes only the fields you send. `DELETE` moves the title to Notion's trash, so only do that when asked.
+`GET /api/v1/entries` lists the rows with their `page_id`. `PATCH /api/v1/entries/{page_id}` changes only the fields you send. `DELETE` moves the title to the trash, so only do that when asked.
+
+## Keeping up with TMDB
+
+Titles are compared with TMDB every day. `GET /api/v1/updates` lists the differences waiting for a decision, and `POST /api/v1/entries/{page_id}/updates` accepts or dismisses them by field name. A change marked `by_hand` would overwrite something a person chose, so ask before accepting it. `POST /api/v1/entries/{page_id}/refresh` compares one title now.
+
+## Changing how things look
+
+Views, the title page and the fields are shared by every year. Read the present setup first, send back the whole thing with your change in it, and keep the parts you weren't asked about. Leaving a dropdown option out of `PUT /api/v1/fields` takes it off every title that has it.
+
+These and the updates need titles to be stored in the app. While they are still in Notion, they answer with an error saying so.
 
 The tracker may be published on the web, where changes show at once. There is a limit of 240 requests a minute.";
 
@@ -144,7 +159,7 @@ pub fn router() -> (axum::Router<Arc<App>>, utoipa::openapi::OpenApi) {
         .routes(routes!(views))
         .routes(routes!(view))
         .routes(routes!(available_trackers))
-        .routes(routes!(disconnect_tracker))
+        .routes(routes!(rename_tracker, disconnect_tracker))
         .routes(routes!(main_tracker))
         .routes(routes!(find_year, set_up_year))
         .routes(routes!(logos, fetch_logos))
@@ -158,6 +173,19 @@ pub fn router() -> (axum::Router<Arc<App>>, utoipa::openapi::OpenApi) {
         .routes(routes!(change_setting))
         .routes(routes!(move_storage))
         .routes(routes!(activity))
+        .routes(routes!(all_views, add_view, order_views))
+        .routes(routes!(replace_view, delete_view))
+        .routes(routes!(title_layout, change_title_layout))
+        .routes(routes!(columns, change_columns))
+        .routes(routes!(updates))
+        .routes(routes!(settle))
+        .routes(routes!(refresh))
+        .routes(routes!(trash, empty_trash))
+        .routes(routes!(restore, delete_for_good))
+        .routes(routes!(import_state, start_import))
+        .routes(routes!(where_titles_live))
+        .routes(routes!(picture_storage, set_picture_storage))
+        .routes(routes!(move_pictures))
         .split_for_parts()
 }
 
@@ -201,7 +229,7 @@ async fn me(State(app): AppState, KeyUser(u): KeyUser) -> Reply<Me> {
     Ok(Json(Me { name: u.name, admin: u.admin, version: env!("CARGO_PKG_VERSION"), database: app.db().engine }))
 }
 
-/// Connected Notion trackers.
+/// The years. Each is a connected Notion tracker, or kept in the app.
 #[utoipa::path(get, path = "/api/v1/trackers", responses((status = 200, body = Vec<Tracker>), (status = 401, body = Problem)))]
 async fn trackers(State(app): AppState, _u: KeyUser) -> Reply<Vec<Tracker>> {
     Ok(Json(app.trackers().await?))
@@ -252,7 +280,7 @@ async fn add(State(app): AppState, KeyUser(u): KeyUser, body: Result<Json<NewEnt
     Ok(Json(app.add(&u, &e).await?))
 }
 
-/// Remove a title from its tracker. It goes to Notion's trash, where it can be restored.
+/// Remove a title from its tracker. It goes to the trash, where it can be restored.
 #[utoipa::path(delete, path = "/api/v1/entries/{page_id}", params(("page_id" = String, Path)), responses((status = 204), (status = 404, body = Problem)))]
 async fn remove(State(app): AppState, KeyUser(u): KeyUser, Path(page_id): Path<String>) -> Done {
     app.remove_title(&u, &page_id).await?;
@@ -282,9 +310,10 @@ pub struct TitlePage {
     entry: Entry,
     /// Videos on the page, in order.
     videos: Vec<String>,
+    episodes: Vec<Episode>,
 }
 
-/// A tracker's views, as they are set up in Notion.
+/// A tracker's views.
 #[utoipa::path(get, path = "/api/v1/trackers/{id}/views", params(("id" = String, Path)), responses((status = 200, body = Vec<View>), (status = 404, body = Problem)))]
 async fn views(State(app): AppState, _u: KeyUser, Path(id): Path<String>) -> Reply<Vec<View>> {
     let t = app.tracker(Some(&id)).await?;
@@ -304,7 +333,8 @@ async fn view(State(app): AppState, _u: KeyUser, Path((id, view)): Path<(String,
 async fn entry(State(app): AppState, _u: KeyUser, Path(page_id): Path<String>) -> Reply<TitlePage> {
     let (entry, _) = app.title_page(&page_id).await?;
     let videos = app.page_videos(&entry.row.page_id).await?;
-    Ok(Json(TitlePage { entry, videos: videos.into_iter().map(|(_, url)| url).collect() }))
+    let episodes = if app.own() { app.own_title(&page_id).await?.episodes } else { vec![] };
+    Ok(Json(TitlePage { entry, episodes, videos: videos.into_iter().map(|(_, url)| url).collect() }))
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -351,12 +381,13 @@ async fn suggestions(State(app): AppState, _u: KeyUser, Path(page_id): Path<Stri
 
 #[derive(Deserialize, ToSchema)]
 pub struct NewTracker {
+    #[serde(default)]
     /// The tracker's address in Notion, or the `id` of an available tracker. A public notion.site address with a custom name won't work.
     link: String,
     year: i64,
 }
 
-/// Connect a tracker that already exists in Notion.
+/// Connect a tracker that already exists in Notion. Once titles are stored in the app, this only adds the year.
 #[utoipa::path(post, path = "/api/v1/trackers", request_body = NewTracker, responses((status = 200, description = "All connected trackers", body = Vec<Tracker>), (status = 400, body = Problem)))]
 async fn connect_tracker(State(app): AppState, KeyUser(u): KeyUser, body: Body<NewTracker>) -> Reply<Vec<Tracker>> {
     let Json(b) = body?;
@@ -370,7 +401,7 @@ async fn available_trackers(State(app): AppState, _u: KeyUser) -> Reply<Vec<crat
     Ok(Json(app.available().await?))
 }
 
-/// Disconnect a tracker from this app. Nothing in Notion changes.
+/// Disconnect a tracker from this app. Nothing in Notion changes. A year stored in the app must have no titles left.
 #[utoipa::path(delete, path = "/api/v1/trackers/{id}", params(("id" = String, Path)), responses((status = 204), (status = 404, body = Problem)))]
 async fn disconnect_tracker(State(app): AppState, KeyUser(u): KeyUser, Path(id): Path<String>) -> Done {
     found(app.disconnect(&u, &id).await?)
@@ -405,27 +436,34 @@ pub struct YearCopy {
 
 #[derive(Deserialize, ToSchema)]
 pub struct ChosenCopy {
-    /// The `source` of one of the copies found.
+    /// The `source` of one of the copies found. Not needed once titles are stored in the app.
+    #[serde(default)]
     source: String,
 }
 
 /// Find the copy of last year's tracker to use for a new year. Nothing is changed.
 #[utoipa::path(get, path = "/api/v1/years/{year}", params(("year" = i64, Path)), responses((status = 200, body = NewYear), (status = 400, description = "Already set up", body = Problem)))]
 async fn find_year(State(app): AppState, _u: KeyUser, Path(year): Path<i64>) -> Reply<NewYear> {
+    if app.own() {
+        return Err(Fail::bad("Nothing needs copying. Set the year up directly.").into());
+    }
     let from = app.previous(year).await?;
     let copies = app.find_copies(&from).await?;
     let copies = copies.into_iter().map(|c| YearCopy { becomes: crate::year::renamed(&c.name, &from, year), clears: c.old.len(), keeps: c.kept, source: c.source, name: c.name });
     Ok(Json(NewYear { copies: copies.collect(), copy_from: from }))
 }
 
-/// Set up a new year from a copy: clear its copied rows, rename it and connect it. This can take a minute.
+/// Set up a new year from a copy: clear its copied rows, rename it and connect it. This can take a minute. Once titles are stored in the app, it just adds the year.
 #[utoipa::path(
     post, path = "/api/v1/years/{year}", params(("year" = i64, Path)), request_body = ChosenCopy,
     responses((status = 200, description = "All connected trackers", body = Vec<Tracker>), (status = 400, body = Problem))
 )]
 async fn set_up_year(State(app): AppState, KeyUser(u): KeyUser, Path(year): Path<i64>, body: Body<ChosenCopy>) -> Reply<Vec<Tracker>> {
     let Json(b) = body?;
-    crate::year::set_up(&app, &u, year, &b.source).await?;
+    match app.own() {
+        true => app.add_year(&u, year).await.map(|_| ())?,
+        false => crate::year::set_up(&app, &u, year, &b.source).await?,
+    }
     Ok(Json(app.trackers().await?))
 }
 
@@ -720,6 +758,10 @@ pub struct Settings {
     /// Storage engine in use.
     database: &'static str,
     database_pinned: bool,
+    /// Whether titles live in the app rather than in Notion.
+    titles_in_app: bool,
+    /// Whether Browse opens without signing in. That needs titles to live in the app.
+    browse_public: bool,
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -752,13 +794,19 @@ pub struct Event {
 #[utoipa::path(get, path = "/api/v1/settings", responses((status = 200, body = Settings), (status = 403, body = Problem)))]
 async fn settings(State(app): AppState, _u: FullKey) -> Reply<Settings> {
     let mut keys = vec![];
-    for name in ["notion_token", "tmdb_key"] {
+    for name in ["notion_token", "tmdb_key", "browse_public"] {
         keys.push(SettingInfo { name, saved: app.setting(name).await?.is_some(), pinned: app.pinned(name).is_some() });
     }
-    Ok(Json(Settings { keys, database: app.db().engine, database_pinned: app.cfg.database_url.is_some() }))
+    Ok(Json(Settings {
+        keys,
+        database: app.db().engine,
+        database_pinned: app.cfg.database_url.is_some(),
+        titles_in_app: app.own(),
+        browse_public: app.setting("browse_public").await?.as_deref() != Some("no"),
+    }))
 }
 
-/// Replace `notion_token` or `tmdb_key`. Full access.
+/// Replace `notion_token` or `tmdb_key`, or set `browse_public` to `yes` or `no`. Full access.
 #[utoipa::path(put, path = "/api/v1/settings/{name}", params(("name" = String, Path)), request_body = Secret, responses((status = 204), (status = 400, body = Problem), (status = 403, body = Problem), (status = 404, body = Problem)))]
 async fn change_setting(State(app): AppState, FullKey(u): FullKey, Path(name): Path<String>, body: Body<Secret>) -> Done {
     let Json(b) = body?;
@@ -779,4 +827,257 @@ async fn move_storage(State(app): AppState, FullKey(u): FullKey, body: Body<Move
 async fn activity(State(app): AppState, _u: FullKey) -> Reply<Vec<Event>> {
     let rows = app.db().rows("SELECT happened, who, what FROM activity ORDER BY happened DESC LIMIT 200", &[]).await?;
     Ok(Json(rows.iter().map(|r| Event { happened: when(int(r, "happened")), who: text(r, "who"), what: text(r, "what") }).collect()))
+}
+
+// ---- Views, pages and fields ----
+
+fn only_here(app: &App) -> Result<(), ApiFail> {
+    if app.own() { Ok(()) } else { Err(Fail::bad("This works once titles have been moved out of Notion.").into()) }
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct Order {
+    /// View IDs, first to last. The first view opens by default.
+    order: Vec<String>,
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct NewColumns {
+    /// Every field, in order. One left out is deleted, with what titles have in it.
+    fields: Vec<Column>,
+    /// Options that got a new name, by field: `{"Coverage": {"Old name": "New name"}}`. Titles follow along.
+    #[serde(default)]
+    renamed: HashMap<String, HashMap<String, String>>,
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct NewName {
+    name: String,
+}
+
+/// The views every year shares, in order.
+#[utoipa::path(get, path = "/api/v1/views", responses((status = 200, body = Vec<View>), (status = 400, body = Problem)))]
+async fn all_views(State(app): AppState, _u: KeyUser) -> Reply<Vec<View>> {
+    only_here(&app)?;
+    Ok(Json(app.own_views().await?))
+}
+
+/// Add a view.
+#[utoipa::path(post, path = "/api/v1/views", request_body = View, responses((status = 200, body = View), (status = 400, body = Problem)))]
+async fn add_view(State(app): AppState, KeyUser(u): KeyUser, body: Body<View>) -> Reply<View> {
+    only_here(&app)?;
+    let Json(v) = body?;
+    Ok(Json(app.keep_view(&u, View { id: String::new(), ..v }).await?))
+}
+
+/// Put the views in another order.
+#[utoipa::path(patch, path = "/api/v1/views", request_body = Order, responses((status = 200, body = Vec<View>), (status = 400, body = Problem)))]
+async fn order_views(State(app): AppState, KeyUser(u): KeyUser, body: Body<Order>) -> Reply<Vec<View>> {
+    only_here(&app)?;
+    let Json(b) = body?;
+    app.order_views(&u, &b.order.iter().map(String::as_str).collect::<Vec<_>>()).await?;
+    Ok(Json(app.own_views().await?))
+}
+
+/// Replace a view.
+#[utoipa::path(put, path = "/api/v1/views/{id}", params(("id" = String, Path)), request_body = View, responses((status = 200, body = View), (status = 400, body = Problem), (status = 404, body = Problem)))]
+async fn replace_view(State(app): AppState, KeyUser(u): KeyUser, Path(id): Path<String>, body: Body<View>) -> Reply<View> {
+    only_here(&app)?;
+    let Json(v) = body?;
+    if !app.own_views().await?.iter().any(|v| v.id == id) {
+        return Err(Fail::new(404, "There is no such view.").into());
+    }
+    Ok(Json(app.keep_view(&u, View { id, ..v }).await?))
+}
+
+/// Delete a view. Its titles stay.
+#[utoipa::path(delete, path = "/api/v1/views/{id}", params(("id" = String, Path)), responses((status = 204), (status = 400, body = Problem), (status = 404, body = Problem)))]
+async fn delete_view(State(app): AppState, KeyUser(u): KeyUser, Path(id): Path<String>) -> Done {
+    only_here(&app)?;
+    found(app.drop_view(&u, &id).await?)
+}
+
+/// What is on every title's page, from top to bottom.
+#[utoipa::path(get, path = "/api/v1/page", responses((status = 200, body = Vec<Piece>), (status = 400, body = Problem)))]
+async fn title_layout(State(app): AppState, _u: KeyUser) -> Reply<Vec<Piece>> {
+    only_here(&app)?;
+    Ok(Json(app.template().await?))
+}
+
+/// Replace the layout of every title's page.
+#[utoipa::path(put, path = "/api/v1/page", request_body = Vec<Piece>, responses((status = 204), (status = 400, body = Problem)))]
+async fn change_title_layout(State(app): AppState, KeyUser(u): KeyUser, body: Body<Vec<Piece>>) -> Done {
+    only_here(&app)?;
+    let Json(b) = body?;
+    app.save_template(&u, &b).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Every field a title can have, with its options.
+#[utoipa::path(get, path = "/api/v1/fields", responses((status = 200, body = Vec<Column>), (status = 400, body = Problem)))]
+async fn columns(State(app): AppState, _u: KeyUser) -> Reply<Vec<Column>> {
+    only_here(&app)?;
+    Ok(Json(app.columns().await?))
+}
+
+/// Replace the list of fields and their options. Fields the app fills in can't be deleted.
+#[utoipa::path(put, path = "/api/v1/fields", request_body = NewColumns, responses((status = 200, body = Vec<Column>), (status = 400, body = Problem)))]
+async fn change_columns(State(app): AppState, KeyUser(u): KeyUser, body: Body<NewColumns>) -> Reply<Vec<Column>> {
+    only_here(&app)?;
+    let Json(b) = body?;
+    app.change_fields(&u, b.fields, &b.renamed).await?;
+    Ok(Json(app.columns().await?))
+}
+
+/// Rename a year.
+#[utoipa::path(patch, path = "/api/v1/trackers/{id}", params(("id" = String, Path)), request_body = NewName, responses((status = 204), (status = 400, body = Problem), (status = 404, body = Problem)))]
+async fn rename_tracker(State(app): AppState, KeyUser(u): KeyUser, Path(id): Path<String>, body: Body<NewName>) -> Done {
+    only_here(&app)?;
+    let Json(b) = body?;
+    app.rename_tracker(&u, &id, &b.name).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---- Updates from TMDB ----
+
+#[derive(Deserialize, ToSchema)]
+pub struct Decision {
+    /// Names of fields that should change.
+    #[serde(default)]
+    accept: Vec<String>,
+    /// Names of fields that should stay. They aren't offered again unless TMDB changes them.
+    #[serde(default)]
+    dismiss: Vec<String>,
+}
+
+/// Differences from TMDB that are waiting for a decision.
+#[utoipa::path(get, path = "/api/v1/updates", responses((status = 200, body = Vec<Waiting>), (status = 401, body = Problem)))]
+async fn updates(State(app): AppState, _u: KeyUser) -> Reply<Vec<Waiting>> {
+    Ok(Json(app.waiting().await?))
+}
+
+/// Accept or dismiss a title's waiting updates.
+#[utoipa::path(post, path = "/api/v1/entries/{page_id}/updates", params(("page_id" = String, Path)), request_body = Decision, responses((status = 204), (status = 404, body = Problem), (status = 409, body = Problem)))]
+async fn settle(State(app): AppState, KeyUser(u): KeyUser, Path(page_id): Path<String>, body: Body<Decision>) -> Done {
+    only_here(&app)?;
+    let Json(b) = body?;
+    app.settle(&u, &page_id, &b.accept, &b.dismiss).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Compare one title with TMDB now. Answers with everything that differs. Nothing editable changes until it is accepted.
+#[utoipa::path(post, path = "/api/v1/entries/{page_id}/refresh", params(("page_id" = String, Path)), responses((status = 200, body = Option<Waiting>), (status = 404, body = Problem)))]
+async fn refresh(State(app): AppState, _u: KeyUser, Path(page_id): Path<String>) -> Reply<Option<Waiting>> {
+    only_here(&app)?;
+    let mut t = app.own_title(&page_id).await?;
+    app.look(&mut t, Why::Asked).await?;
+    Ok(Json(app.waiting().await?.into_iter().find(|w| w.page_id == page_id)))
+}
+
+// ---- Trash ----
+
+#[derive(Serialize, ToSchema)]
+pub struct Thrown {
+    page_id: String,
+    title: String,
+    season: String,
+    removed: Option<String>,
+}
+
+/// Titles that were removed.
+#[utoipa::path(get, path = "/api/v1/trash", responses((status = 200, body = Vec<Thrown>), (status = 400, body = Problem)))]
+async fn trash(State(app): AppState, _u: KeyUser) -> Reply<Vec<Thrown>> {
+    only_here(&app)?;
+    Ok(Json(app.trash().await?.iter().map(|t| Thrown { page_id: t.id.clone(), title: t.one("Title"), season: t.one("Season"), removed: when(t.removed) }).collect()))
+}
+
+/// Delete everything in the trash for good. Full access.
+#[utoipa::path(delete, path = "/api/v1/trash", responses((status = 204), (status = 403, body = Problem)))]
+async fn empty_trash(State(app): AppState, FullKey(u): FullKey) -> Done {
+    only_here(&app)?;
+    app.empty_trash(&u, None).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Put a removed title back.
+#[utoipa::path(post, path = "/api/v1/trash/{page_id}", params(("page_id" = String, Path)), responses((status = 204), (status = 404, body = Problem)))]
+async fn restore(State(app): AppState, KeyUser(u): KeyUser, Path(page_id): Path<String>) -> Done {
+    only_here(&app)?;
+    app.restore(&u, &page_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Delete one removed title for good. Full access.
+#[utoipa::path(delete, path = "/api/v1/trash/{page_id}", params(("page_id" = String, Path)), responses((status = 204), (status = 403, body = Problem), (status = 404, body = Problem)))]
+async fn delete_for_good(State(app): AppState, FullKey(u): FullKey, Path(page_id): Path<String>) -> Done {
+    only_here(&app)?;
+    found(app.empty_trash(&u, Some(&page_id)).await? > 0)
+}
+
+// ---- Moving out of Notion ----
+
+#[derive(Deserialize, ToSchema)]
+pub struct Home {
+    /// True to use the copy in the app, false to go back to Notion. Nothing is copied by switching.
+    in_app: bool,
+}
+
+/// How copying from Notion is going. Full access.
+#[utoipa::path(get, path = "/api/v1/import", responses((status = 200, body = Progress), (status = 403, body = Problem)))]
+async fn import_state(State(app): AppState, _u: FullKey) -> Reply<Progress> {
+    Ok(Json(app.import_progress()))
+}
+
+/// Start copying everything from Notion, replacing any earlier copy. Notion isn't changed, and the app doesn't use the copy until it is switched. Full access.
+#[utoipa::path(post, path = "/api/v1/import", responses((status = 200, body = Progress), (status = 400, body = Problem), (status = 403, body = Problem), (status = 409, body = Problem)))]
+async fn start_import(State(app): AppState, FullKey(u): FullKey) -> Reply<Progress> {
+    app.start_import(&u).await?;
+    Ok(Json(app.import_progress()))
+}
+
+/// Switch between the app's own storage and Notion. Full access.
+#[utoipa::path(put, path = "/api/v1/titles-in", request_body = Home, responses((status = 204), (status = 400, body = Problem), (status = 403, body = Problem)))]
+async fn where_titles_live(State(app): AppState, FullKey(u): FullKey, body: Body<Home>) -> Done {
+    let Json(b) = body?;
+    app.switch(&u, b.in_app).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---- Pictures ----
+
+#[derive(Serialize, ToSchema)]
+pub struct PictureStorage {
+    /// Where new pictures go. Null means the database.
+    endpoint: Option<String>,
+    bucket: Option<String>,
+    /// Set by the server's configuration, so it can't be changed here.
+    pinned: bool,
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct MovePictures {
+    /// True to move pictures from the database to S3 storage, false to bring them back.
+    to_s3: bool,
+}
+
+/// Where pictures are kept. Full access.
+#[utoipa::path(get, path = "/api/v1/pictures/storage", responses((status = 200, body = PictureStorage), (status = 403, body = Problem)))]
+async fn picture_storage(State(app): AppState, _u: FullKey) -> Reply<PictureStorage> {
+    let b = app.bucket().await?;
+    Ok(Json(PictureStorage { endpoint: b.as_ref().map(|b| b.endpoint.clone()), bucket: b.map(|b| b.bucket), pinned: app.cfg.bucket.is_some() }))
+}
+
+/// Set up S3 storage for pictures. It is tried out before it is saved. Full access.
+#[utoipa::path(put, path = "/api/v1/pictures/storage", request_body = Bucket, responses((status = 204), (status = 400, body = Problem), (status = 403, body = Problem)))]
+async fn set_picture_storage(State(app): AppState, FullKey(u): FullKey, body: Body<Bucket>) -> Done {
+    let Json(b) = body?;
+    app.set_bucket(&u, b).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Move pictures between the database and S3 storage. Answers with how many moved. Full access.
+#[utoipa::path(post, path = "/api/v1/pictures/move", request_body = MovePictures, responses((status = 200, body = usize), (status = 400, body = Problem), (status = 403, body = Problem)))]
+async fn move_pictures(State(app): AppState, FullKey(_u): FullKey, body: Body<MovePictures>) -> Reply<usize> {
+    let Json(b) = body?;
+    Ok(Json(app.move_pictures(b.to_s3).await?))
 }

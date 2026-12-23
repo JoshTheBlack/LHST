@@ -32,6 +32,18 @@ impl Fail {
     }
 }
 
+/// Why a request failed, all the way down. The address is left out, because some carry things that don't belong in a log.
+pub fn cause(e: reqwest::Error) -> String {
+    let e = e.without_url();
+    let mut out = e.to_string();
+    let mut next = std::error::Error::source(&e);
+    while let Some(inner) = next {
+        out += &format!(": {inner}");
+        next = inner.source();
+    }
+    out
+}
+
 impl From<sqlx::Error> for Fail {
     fn from(e: sqlx::Error) -> Self {
         Self::new(500, "Something went wrong while saving or reading data.").detail(e)

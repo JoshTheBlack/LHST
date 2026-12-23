@@ -6,7 +6,7 @@
 
 use aws_lc_rs::{
     aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey},
-    digest, rand,
+    digest, hmac as mac, rand,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 
@@ -61,6 +61,14 @@ fn hex(bytes: &[u8]) -> String {
 /// A fast hash is fine because the inputs are random, not human-chosen.
 pub fn hash(value: &str) -> String {
     hex(digest::digest(&digest::SHA256, value.as_bytes()).as_ref())
+}
+
+pub fn hash_bytes(value: &[u8]) -> String {
+    hex(digest::digest(&digest::SHA256, value).as_ref())
+}
+
+pub fn hmac(key: &[u8], text: &str) -> Vec<u8> {
+    mac::sign(&mac::Key::new(mac::HMAC_SHA256, key), text.as_bytes()).as_ref().to_vec()
 }
 
 pub fn pkce_challenge(verifier: &str) -> String {

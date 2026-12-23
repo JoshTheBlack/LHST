@@ -1,0 +1,299 @@
+//! Artwork and logos the app keeps itself: in any S3-compatible storage when one is set up, else in the database.
+//!
+//! Browsers always get pictures from this app and never from the storage, so a bucket can stay private.
+
+use crate::{
+    App,
+    auth::now,
+    crypto::{hash, hash_bytes, hmac},
+    db::text,
+    error::{Fail, Res},
+    vals,
+};
+use axum::{
+    extract::{Path, State},
+    http::header,
+    response::{IntoResponse, Response},
+};
+use base64::{Engine, engine::general_purpose::STANDARD as B64};
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use url::Url;
+
+/// The largest file kept, which is far more than artwork needs once it has been made smaller.
+const LARGEST: usize = 12 << 20;
+
+#[derive(Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct Bucket {
+    pub endpoint: String,
+    pub bucket: String,
+    pub region: String,
+    pub key: String,
+    pub secret: String,
+}
+
+fn down(e: impl ToString) -> Fail {
+    Fail::new(502, "The picture storage is not responding. Please try again shortly.").detail(e)
+}
+
+/// Percent-encodes one part of a path the way request signing expects.
+fn encoded(part: &str) -> String {
+    part.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+impl Bucket {
+    pub fn check(&self) -> Res<()> {
+        let u = Url::parse(&self.endpoint).ok().filter(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some() && u.username().is_empty() && u.query().is_none());
+        if u.is_none() {
+            return Err(Fail::bad("The storage address must look like https://storage.example.com."));
+        }
+        if [&self.bucket, &self.region, &self.key, &self.secret].iter().any(|v| v.is_empty() || v.len() > 300) || self.bucket.contains('/') {
+            return Err(Fail::bad("Please fill in every storage field."));
+        }
+        Ok(())
+    }
+
+    /// Signs and sends one request, using AWS Signature Version 4 with the bucket in the path. Garage, MinIO, R2 and AWS all accept that.
+    async fn send(&self, http: &reqwest::Client, method: reqwest::Method, name: &str, body: Vec<u8>, mime: Option<&str>) -> Res<reqwest::Response> {
+        let base = Url::parse(&self.endpoint).map_err(down)?;
+        let path = format!("{}/{}/{}", base.path().trim_end_matches('/'), encoded(&self.bucket), name.split('/').map(encoded).collect::<Vec<_>>().join("/"));
+        let host = match base.port() {
+            Some(p) => format!("{}:{p}", base.host_str().unwrap_or_default()),
+            None => base.host_str().unwrap_or_default().to_string(),
+        };
+        let stamp = jiff::tz::TimeZone::UTC.to_datetime(jiff::Timestamp::now()).strftime("%Y%m%dT%H%M%SZ").to_string();
+        let digest = hash_bytes(&body);
+        let auth = self.authorization(method.as_str(), &path, &host, &stamp, &digest);
+        let mut r = http
+            .request(method, format!("{}{path}", base.origin().ascii_serialization()))
+            .header("x-amz-date", stamp)
+            .header("x-amz-content-sha256", digest)
+            .header(header::AUTHORIZATION, auth)
+            .body(body);
+        if let Some(m) = mime {
+            r = r.header(header::CONTENT_TYPE, m);
+        }
+        r.send().await.map_err(|e| down(crate::error::cause(e)))
+    }
+
+    fn authorization(&self, method: &str, path: &str, host: &str, stamp: &str, digest: &str) -> String {
+        let signed = "host;x-amz-content-sha256;x-amz-date";
+        let request = format!("{method}\n{path}\n\nhost:{host}\nx-amz-content-sha256:{digest}\nx-amz-date:{stamp}\n\n{signed}\n{digest}");
+        let date = &stamp[..8];
+        let scope = format!("{date}/{}/s3/aws4_request", self.region);
+        let text = format!("AWS4-HMAC-SHA256\n{stamp}\n{scope}\n{}", hash(&request));
+        let key = [date, &self.region, "s3", "aws4_request"].iter().fold(format!("AWS4{}", self.secret).into_bytes(), |k, part| hmac(&k, part));
+        let signature: String = hmac(&key, &text).iter().map(|b| format!("{b:02x}")).collect();
+        format!("AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed}, Signature={signature}", self.key)
+    }
+
+    async fn put(&self, http: &reqwest::Client, id: &str, mime: &str, bytes: Vec<u8>) -> Res<()> {
+        let r = self.send(http, reqwest::Method::PUT, &object(id), bytes, Some(mime)).await?;
+        if r.status().is_success() { Ok(()) } else { Err(refused(r.status().as_u16())) }
+    }
+
+    async fn get(&self, http: &reqwest::Client, id: &str) -> Res<Vec<u8>> {
+        let r = self.send(http, reqwest::Method::GET, &object(id), vec![], None).await?;
+        if !r.status().is_success() {
+            return Err(refused(r.status().as_u16()));
+        }
+        Ok(r.bytes().await.map_err(|e| down(crate::error::cause(e)))?.to_vec())
+    }
+
+    async fn delete(&self, http: &reqwest::Client, id: &str) -> Res<()> {
+        let r = self.send(http, reqwest::Method::DELETE, &object(id), vec![], None).await?;
+        if r.status().is_success() || r.status() == 404 { Ok(()) } else { Err(refused(r.status().as_u16())) }
+    }
+
+    /// Writes, reads and removes a small file, so mistakes show up before anything depends on it.
+    pub async fn try_out(&self, http: &reqwest::Client) -> Res<()> {
+        self.check()?;
+        let (id, what) = (crate::crypto::id(), b"Lorehounds Show Tracker storage check".to_vec());
+        self.put(http, &id, "text/plain", what.clone()).await?;
+        let back = self.get(http, &id).await?;
+        self.delete(http, &id).await?;
+        if back == what { Ok(()) } else { Err(down("the storage returned something else")) }
+    }
+}
+
+fn object(id: &str) -> String {
+    format!("pictures/{id}")
+}
+
+fn refused(status: u16) -> Fail {
+    Fail::new(
+        502,
+        match status {
+            403 | 401 => "The picture storage refused the key. Check the key, its secret, the region and that it may use the bucket.",
+            404 => "The picture storage has no such bucket or file.",
+            _ => "The picture storage had a problem. Please try again shortly.",
+        },
+    )
+    .detail(status)
+}
+
+/// The kind of picture, going by how the file starts rather than by what anyone calls it. SVG isn't here because it can carry scripts.
+pub fn mime_of(b: &[u8]) -> Option<&'static str> {
+    match b {
+        [0x89, b'P', b'N', b'G', ..] => Some("image/png"),
+        [0xff, 0xd8, 0xff, ..] => Some("image/jpeg"),
+        [b'G', b'I', b'F', b'8', ..] => Some("image/gif"),
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => Some("image/webp"),
+        [_, _, _, _, b'f', b't', b'y', b'p', b'a', b'v', b'i', b'f' | b's', ..] => Some("image/avif"),
+        _ => None,
+    }
+}
+
+impl App {
+    pub async fn bucket(&self) -> Res<Option<Bucket>> {
+        if let Some(b) = &self.cfg.bucket {
+            return Ok(Some(b.clone()));
+        }
+        Ok(self.setting("s3").await?.and_then(|v| serde_json::from_str(&v).ok()))
+    }
+
+    /// Keeps a picture and returns its address on this site. The same picture is only kept once.
+    pub async fn save_picture(&self, bytes: Vec<u8>) -> Res<String> {
+        let mime = mime_of(&bytes)
+            .filter(|_| bytes.len() <= LARGEST)
+            .ok_or_else(|| Fail::bad("That isn't a picture the app can keep. Use a PNG, JPEG, WebP, AVIF or GIF file up to 12 MB."))?;
+        let id = hash_bytes(&bytes)[..40].to_string();
+        let db = self.db();
+        if db.row("SELECT id FROM pictures WHERE id = ?", vals![&id]).await?.is_some() {
+            // Counts as new again, so the clean-up can't take it before whatever needs it is saved.
+            db.run("UPDATE pictures SET created = ? WHERE id = ?", vals![now(), &id]).await?;
+            return Ok(address(&id));
+        }
+        let size = bytes.len() as i64;
+        let (place, data) = match self.bucket().await? {
+            Some(b) => {
+                b.put(&self.storage_http, &id, mime, bytes).await?;
+                ("s3", String::new())
+            }
+            None => ("database", B64.encode(&bytes)),
+        };
+        db.claim("INSERT INTO pictures (id, mime, place, data, size, created) VALUES (?, ?, ?, ?, ?, ?)", vals![&id, mime, place, data, size, now()]).await?;
+        Ok(address(&id))
+    }
+
+    pub async fn picture_bytes(&self, id: &str) -> Res<(String, Vec<u8>)> {
+        let missing = || Fail::new(404, "That picture is no longer here.");
+        let r = self.db().row("SELECT mime, place, data FROM pictures WHERE id = ?", vals![id]).await?.ok_or_else(missing)?;
+        let bytes = if text(&r, "place") == "s3" {
+            let b = self.bucket().await?.ok_or_else(|| Fail::new(503, "This picture is in storage that is no longer set up."))?;
+            b.get(&self.storage_http, id).await?
+        } else {
+            B64.decode(text(&r, "data")).map_err(|_| missing())?
+        };
+        Ok((text(&r, "mime"), bytes))
+    }
+
+    /// Moves pictures kept in the database to S3 storage, or back. Each is written before the old copy goes.
+    pub async fn move_pictures(&self, to_s3: bool) -> Res<usize> {
+        let b = self.bucket().await?.ok_or_else(|| Fail::bad("Set up S3 storage first."))?;
+        let from = if to_s3 { "database" } else { "s3" };
+        let mut moved = 0;
+        // One at a time by ID, so a large collection is never all in memory.
+        for r in self.db().rows("SELECT id FROM pictures WHERE place = ?", vals![from]).await? {
+            let id = text(&r, "id");
+            let (mime, bytes) = self.picture_bytes(&id).await?;
+            if to_s3 {
+                b.put(&self.storage_http, &id, &mime, bytes).await?;
+                self.db().run("UPDATE pictures SET place = 's3', data = '' WHERE id = ?", vals![&id]).await?;
+            } else {
+                self.db().run("UPDATE pictures SET place = 'database', data = ? WHERE id = ?", vals![B64.encode(&bytes), &id]).await?;
+                b.delete(&self.storage_http, &id).await?;
+            }
+            moved += 1;
+        }
+        Ok(moved)
+    }
+
+    /// Removes pictures nothing uses any more. New ones are left for a day, in case they are about to be used.
+    pub async fn tidy_pictures(&self) -> Res<()> {
+        let old = self.db().rows("SELECT id, place FROM pictures WHERE created < ?", vals![now() - 86400]).await?;
+        if old.is_empty() {
+            return Ok(());
+        }
+        let mut used = String::new();
+        for r in self.db().rows("SELECT cover, icon, notes FROM titles", &[]).await? {
+            for c in ["cover", "icon", "notes"] {
+                used += &text(&r, c);
+                used.push('\n');
+            }
+        }
+        for r in self.db().rows("SELECT png FROM logos WHERE png LIKE ?", vals![format!("{KEPT}%")]).await? {
+            used += &text(&r, "png");
+            used.push('\n');
+        }
+        for r in old {
+            let id = text(&r, "id");
+            if !used.contains(&id) {
+                if text(&r, "place") == "s3"
+                    && let Some(b) = self.bucket().await?
+                {
+                    b.delete(&self.storage_http, &id).await?;
+                }
+                self.db().run("DELETE FROM pictures WHERE id = ?", vals![&id]).await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// How the logos table refers to a picture kept here.
+pub const KEPT: &str = "picture:";
+
+pub fn address(id: &str) -> String {
+    format!("/picture/{id}")
+}
+
+/// The ID in a picture's address, if it is one of this app's.
+pub fn id_in(address: &str) -> Option<&str> {
+    address.strip_prefix("/picture/").filter(|i| i.len() == 40 && i.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+pub async fn show(State(app): State<Arc<App>>, Path(id): Path<String>) -> Res<Response> {
+    if id_in(&address(&id)).is_none() {
+        return Err(Fail::new(404, "There's nothing at this address."));
+    }
+    let (mime, bytes) = app.picture_bytes(&id).await?;
+    // The address is made from the picture itself, so what is behind it never changes.
+    Ok(([(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "public, max-age=31536000, immutable".into())], bytes).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requests_are_signed_as_amazon_documents() {
+        // The worked "GET Object" example from Amazon's Signature Version 4 guide, without its Range header.
+        let b = Bucket {
+            endpoint: "https://examplebucket.s3.amazonaws.com".into(),
+            bucket: "b".into(),
+            region: "us-east-1".into(),
+            key: "AKIAIOSFODNN7EXAMPLE".into(),
+            secret: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(),
+        };
+        let empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        assert_eq!(hash_bytes(b""), empty);
+        let a = b.authorization("GET", "/test.txt", "examplebucket.s3.amazonaws.com", "20130524T000000Z", empty);
+        assert!(
+            a.starts_with("AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=")
+        );
+        assert_eq!(a.rsplit('=').next().unwrap().len(), 64);
+        assert_eq!(encoded("a b/é"), "a%20b%2F%C3%A9");
+    }
+
+    #[test]
+    fn only_pictures_are_kept() {
+        assert_eq!(mime_of(b"\x89PNG\r\n"), Some("image/png"));
+        assert_eq!(mime_of(b"RIFF1234WEBPVP8 "), Some("image/webp"));
+        for bad in [&b"<svg xmlns=''/>"[..], b"<html>", b"", b"RIFF1234WAVE"] {
+            assert_eq!(mime_of(bad), None);
+        }
+        assert_eq!(id_in(&format!("/picture/{}", "a".repeat(40))), Some("a".repeat(40).as_str()));
+        assert_eq!(id_in("/picture/../../etc"), None);
+    }
+}

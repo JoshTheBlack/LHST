@@ -102,8 +102,12 @@ fn login_failed(detail: impl ToString) -> Fail {
     Fail::new(400, "Sign-in could not be completed. Please try again.").detail(detail)
 }
 
-fn provider_down(e: impl ToString) -> Fail {
-    Fail::new(502, "The sign-in service is not responding. Please try again shortly.").detail(e)
+fn provider_down(e: reqwest::Error) -> Fail {
+    provider_wrong(crate::error::cause(e))
+}
+
+fn provider_wrong(detail: impl ToString) -> Fail {
+    Fail::new(502, "The sign-in service is not responding. Please try again shortly.").detail(detail)
 }
 
 /// Subjects are only unique within one provider, so the issuer is part of the identity.
@@ -121,12 +125,12 @@ impl App {
         let url = format!("{}/.well-known/openid-configuration", issuer.trim_end_matches('/'));
         let meta: Discovery = self.get_provider_json(&url).await?;
         if meta.issuer.trim_end_matches('/') != issuer.trim_end_matches('/') {
-            return Err(provider_down("the discovery document names a different issuer"));
+            return Err(provider_wrong("the discovery document names a different issuer"));
         }
         if self.cfg.https() {
             let all = [Some(&meta.authorization_endpoint), Some(&meta.token_endpoint), Some(&meta.jwks_uri), meta.userinfo_endpoint.as_ref()];
             if all.into_iter().flatten().any(|u| !u.starts_with("https://")) {
-                return Err(provider_down("the discovery document lists an address without https"));
+                return Err(provider_wrong("the discovery document lists an address without https"));
             }
         }
         let keys = self.get_provider_json(&meta.jwks_uri).await?;
@@ -353,6 +357,19 @@ impl FromRequestParts<Arc<App>> for User {
     }
 }
 
+/// Whoever is looking at Browse, signed in or not. While Browse is closed to the public, only people signed in.
+pub struct Visitor(pub Option<User>);
+
+impl FromRequestParts<Arc<App>> for Visitor {
+    type Rejection = Response;
+    async fn from_request_parts(parts: &mut Parts, app: &Arc<App>) -> Result<Self, Response> {
+        let signed_in = app.session_user(&parts.headers).await.map_err(IntoResponse::into_response)?.is_some();
+        // Titles still in Notion stay private: each visit there costs requests, which strangers could use up.
+        let open = app.own() && app.setting("browse_public").await.map_err(IntoResponse::into_response)?.as_deref() != Some("no");
+        if open && !signed_in { Ok(Visitor(None)) } else { User::from_request_parts(parts, app).await.map(|u| Visitor(Some(u))) }
+    }
+}
+
 pub struct Admin(pub User);
 
 impl FromRequestParts<Arc<App>> for Admin {
@@ -495,7 +512,7 @@ pub async fn start(State(app): State<Arc<App>>, Query(q): Query<Next>) -> Res<Re
     if p.meta.scopes_supported.iter().any(|s| s == "offline_access") {
         scope.push_str(" offline_access");
     }
-    let mut url = url::Url::parse(&p.meta.authorization_endpoint).map_err(provider_down)?;
+    let mut url = url::Url::parse(&p.meta.authorization_endpoint).map_err(login_failed)?;
     url.query_pairs_mut().extend_pairs([
         ("response_type", "code"),
         ("client_id", &app.cfg.oidc.client_id),

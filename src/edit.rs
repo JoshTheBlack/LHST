@@ -6,7 +6,7 @@ use crate::{
     board::{self, Mode, words},
     error::{Fail, Res},
     logos::{self, Logo},
-    notion::{Cell, Entry, Field},
+    model::{Cell, Entry, Field},
     pages::{art_picker, cover_of, csrf, input, thumbnail, values, video_list},
     tmdb::{Kind, list, s},
     tracker::{Content, MAX_VIDEOS, OTHER, Tracker, Values, Video, cleared, property, video_block, videos, web_link, youtube_key},
@@ -45,7 +45,7 @@ pub struct Change {
 }
 
 /// A value in a form that can be compared. Browsers change line endings and leave out empty choices.
-fn flat(v: Option<&Content>) -> String {
+pub fn flat(v: Option<&Content>) -> String {
     match v {
         None => String::new(),
         Some(Content::One(v)) if v == "false" => String::new(),
@@ -79,7 +79,15 @@ fn same_video(a: &str, b: &str) -> bool {
 
 impl App {
     /// The TMDB title a row is about: remembered from when it was added, else by IMDb link, else by name.
-    async fn on_tmdb(&self, e: &Entry) -> Res<Option<(Kind, u64)>> {
+    pub async fn on_tmdb(&self, e: &Entry) -> Res<Option<(Kind, u64)>> {
+        if self.own()
+            && let Some(t) = self.find_title(&e.row.page_id).await?.filter(|t| !t.item.is_empty())
+        {
+            let mut p = t.item.split(':');
+            if let (Some(kind), Some(Ok(id))) = (p.next(), p.next().map(str::parse)) {
+                return Ok(Some((if kind == "tv" { Kind::Tv } else { Kind::Movie }, id)));
+            }
+        }
         let kept = self.db().row("SELECT item FROM entries WHERE page_id = ?", vals![&e.row.page_id]).await?.map(|r| crate::db::text(&r, "item")).unwrap_or_default();
         let mut parts = kept.split(':');
         if let (Some(kind), Some(Ok(id))) = (parts.next(), parts.next().map(str::parse)) {
@@ -117,18 +125,22 @@ impl App {
 
     /// The icon for a platform, or nothing when the title should keep the one it has.
     async fn platform_icon(&self, category: &str, platform: &str) -> Option<Value> {
+        let logo = self.platform_logo(category, platform).await?;
+        self.icon_from(logo, category).await.map_err(|f| f.log()).ok()
+    }
+
+    /// A platform's logo, drawn and kept if there wasn't one.
+    async fn platform_logo(&self, category: &str, platform: &str) -> Option<Logo> {
         if platform.is_empty() || platform == OTHER {
             return None;
         }
         let kind = if category.contains("Movie") { Kind::Movie } else { Kind::Tv };
         let find = async {
             let slot = logos::slot(kind, platform);
-            let mut logo = self.logo(&slot).await?;
-            if matches!(logo, Logo::None) {
-                let maker = self.maker_by_name(kind, platform).await?;
-                logo = self.draw_logo(&slot, maker.as_deref(), true).await?;
+            match self.logo(&slot).await? {
+                Logo::None => self.draw_logo(&slot, self.maker_by_name(kind, platform).await?.as_deref(), true).await,
+                logo => Ok(logo),
             }
-            self.icon_from(logo, category).await
         };
         // A missing logo is never worth losing someone's edits over.
         find.await.map_err(|f: Fail| f.log()).ok()
@@ -136,13 +148,18 @@ impl App {
 
     /// Writes only what differs from the title as it is now, which keeps formatting in fields nobody touched.
     pub async fn change_title(&self, user: &User, e: &Entry, t: &Tracker, fields: &[Field], c: Change) -> Res<()> {
-        let now = current(e, fields);
+        let now = match self.own() {
+            true => self.own_title(&e.row.page_id).await?.values(),
+            false => current(e, fields),
+        };
+        let mut new_values = Values::new();
         let (mut props, mut changed) = (serde_json::Map::new(), vec![]);
         let mut put = |name: &str, value: &Content| -> Res<()> {
             let f = fields.iter().find(|f| f.name == name).ok_or_else(|| Fail::bad(format!("The tracker has no field called “{name}”.")))?;
             if flat(now.get(name)) != flat(Some(value)) {
                 props.insert(name.into(), property(f, value, c.new_options.iter().any(|n| n == name))?.map_or_else(|| cleared(f), Ok)?);
                 changed.push(name.to_string());
+                new_values.insert(name.into(), value.clone());
             }
             Ok(())
         };
@@ -183,6 +200,37 @@ impl App {
             changed.push("artwork".into());
         }
         if changed.is_empty() {
+            return Ok(());
+        }
+        if self.own() {
+            let mut k = self.own_title(&e.row.page_id).await?;
+            for (name, v) in &new_values {
+                k.set(name, v);
+                // Remembered, so TMDB's value is offered but never ticked by default.
+                k.by_hand.retain(|h| h != name);
+                let theirs = k.seen.as_ref().map(|s| flat(s.get(name))).unwrap_or_default();
+                if theirs != flat(Some(v)) {
+                    k.by_hand.push(name.clone());
+                }
+            }
+            let have = k.values();
+            k.updates.retain(|n, v| flat(have.get(n)) != flat(Some(v)));
+            k.videos.retain(|v| !gone.iter().any(|(_, g)| g == v));
+            k.videos.extend(added);
+            if let Some(c) = body.get("cover") {
+                k.cover = s(&c["external"]["url"]).unwrap_or_default();
+            }
+            self.learn_options(&new_values).await?;
+            if new_values.contains_key("Air Dates") {
+                self.rehome(&mut k, &new_values.keys().cloned().collect::<Vec<_>>()).await?;
+            }
+            if new_values.contains_key("Studio/Platform") {
+                // Makes sure the new platform has a logo to show.
+                let _ = self.platform_logo(&k.one("Category"), &k.one("Studio/Platform")).await;
+                k.icon.clear();
+            }
+            self.save_title(&k).await?;
+            self.record(&user.name, &format!("Edited “{}” in {}: {}", e.row.title, t.name, changed.join(", "))).await;
             return Ok(());
         }
         if ["Studio/Platform", "Category"].iter().any(|f| props.contains_key(*f)) {
@@ -273,7 +321,7 @@ pub fn video_form(user: &User, e: &Entry, s: &Suggestions, there: &[(String, Str
         form .panel method="post" action={ "/title/" (e.row.page_id) "/edit" } {
             (opening(user, "videos", view))
             h2 { "Trailers" small { (s.videos.len()) " on TMDB" } }
-            p .soft { "Ticked videos play on this page and in Notion, up to " (MAX_VIDEOS) ". New ones go after those already there. If the Trailer field’s video is taken off, the first one left replaces it." }
+            p .soft { "Ticked videos play on this page, up to " (MAX_VIDEOS) ". New ones go after those already there. If the Trailer field’s video is taken off, the first one left replaces it." }
             @if !there.is_empty() {
                 ul .list.videos {
                     @for (id, u) in there {
@@ -283,7 +331,7 @@ pub fn video_form(user: &User, e: &Entry, s: &Suggestions, there: &[(String, Str
                                 (thumbnail(u))
                                 span .what { strong { (known(u).map_or("Video", |v| &v.name)) } small { "On the page now" } }
                             }
-                            // Lets the app tell an unticked video from one added in Notion in the meantime.
+                            // Lets the app tell an unticked video from one added in the meantime.
                             input type="hidden" name="had" value=(id);
                             a .go href=(u) target="_blank" rel="noopener noreferrer" { "Watch ↗" }
                         }
@@ -302,7 +350,7 @@ pub fn video_form(user: &User, e: &Entry, s: &Suggestions, there: &[(String, Str
 pub fn fields_form(user: &User, e: &Entry, fields: &[Field], was: &Values, now: &Values, view: &str, back: &str) -> Markup {
     let styled = |f: &&Field| matches!(e.cell(&f.name), Some(Cell::Text(r)) if f.kind == "rich_text" && r.iter().any(|r| r.bold || r.italic || r.link.is_some()));
     let notes: BTreeMap<String, String> =
-        fields.iter().filter(styled).map(|f| (f.name.clone(), "This has bold, italics or links in Notion. Changing it here turns it into plain text.".into())).collect();
+        fields.iter().filter(styled).map(|f| (f.name.clone(), "This has bold, italics or links. Changing it here turns it into plain text.".into())).collect();
     let small = |f: &&Field| !matches!(f.kind.as_str(), "rich_text" | "multi_select" | "url");
     html! {
         form .panel method="post" action={ "/title/" (e.row.page_id) "/edit" } {
@@ -339,7 +387,7 @@ fn mine(posted: Values, was: &Values, now: &Values, fields: &[Field]) -> (Values
 pub async fn save(State(app): State<Arc<App>>, Path(id): Path<String>, s: Submitted) -> Res<Response> {
     let (e, t) = app.title_page(&id).await?;
     let fields = app.fields(&t.source).await?;
-    let now = current(&e, &fields);
+    let now = if app.own() { app.own_title(&id).await?.values() } else { current(&e, &fields) };
     let part = match s.form.get("part") {
         "art" => "art",
         "videos" => "videos",
@@ -363,10 +411,8 @@ pub async fn save(State(app): State<Arc<App>>, Path(id): Path<String>, s: Submit
             boxes.extend(values.clone());
             (c.values, c.new_options) = (values, new_options);
             if !clashes.is_empty() {
-                clash = Some(format!(
-                    "Someone changed {} in Notion while you were editing. Your version is below. Save again to replace theirs, or cancel to see it.",
-                    clashes.join(" and ")
-                ));
+                clash =
+                    Some(format!("Someone changed {} while you were editing. Your version is below. Save again to replace theirs, or cancel to see it.", clashes.join(" and ")));
             }
         }),
     };
@@ -381,7 +427,7 @@ pub async fn save(State(app): State<Arc<App>>, Path(id): Path<String>, s: Submit
             }
         },
     };
-    board::title_view(&app, &s.user, (e, t), Mode { view: s.form.get("v"), edit: part, saved: "", problem: Some(&problem), boxes: Some(&boxes) }).await
+    board::title_view(&app, Some(&s.user), (e, t), Mode { view: s.form.get("v"), edit: part, saved: "", problem: Some(&problem), boxes: Some(&boxes) }).await
 }
 
 fn read_fields(f: &Fields) -> Res<(Values, Vec<String>, Values)> {
@@ -395,7 +441,7 @@ mod tests {
     use super::*;
 
     fn field(name: &str, kind: &str) -> Field {
-        Field { name: name.into(), kind: kind.into(), options: vec![] }
+        Field { name: name.into(), label: name.into(), kind: kind.into(), options: vec![] }
     }
     fn one(v: &str) -> Content {
         Content::One(v.into())

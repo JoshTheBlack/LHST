@@ -1,17 +1,18 @@
-//! The tracker as Notion shows it, read from Notion and kept only in memory.
+//! Browsing: a tracker's views and each title's page.
 //!
-//! Notion describes its own views and runs them, so nothing here repeats their filters, sorting or
-//! grouping. A view someone adds or changes in Notion appears here without any change to this app.
+//! Titles come from the app's own storage, or from Notion until they are moved here. Notion
+//! describes its own views and runs them, so nothing here repeats what those are set up to do.
 
 use crate::{
     App, Outside,
-    auth::{Submitted, User},
+    auth::{Submitted, User, Visitor},
     edit,
     error::{Fail, Res},
-    logos,
-    notion::{Cell, Entry, Icon, Run, Tag, entry, runs},
+    layout::Piece,
+    model::{Cell, Entry, Icon, Run, Tag},
+    notion::{entry, runs},
     pages::{csrf, page as layout},
-    tmdb::{Kind, list, s},
+    tmdb::{list, s},
     tracker::{Tracker, Values, mismatches, web_link, youtube_key},
     vals,
 };
@@ -24,6 +25,7 @@ use maud::{Html as Markup, html};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
     collections::{BTreeSet, HashMap, HashSet},
     sync::Arc,
     time::{Duration, Instant},
@@ -63,36 +65,105 @@ pub struct Layout {
     pub views: Vec<View>,
 }
 
-#[derive(Clone, Serialize, ToSchema)]
+#[derive(Clone, Serialize, Deserialize, ToSchema)]
 pub struct View {
+    #[serde(default)]
     pub id: String,
+    #[serde(default)]
     pub name: String,
-    /// Notion's name for the layout, such as `gallery`, `table` or `timeline`.
-    #[serde(rename = "type")]
+    /// `gallery`, `table` or `timeline`. Notion has a few more.
+    #[serde(rename = "type", default)]
     pub kind: String,
     /// The field rows are grouped by.
+    #[serde(default)]
     pub group_by: Option<String>,
+    #[serde(default)]
+    pub groups_reversed: bool,
     pub fields: Vec<Shown>,
-    #[serde(skip)]
-    groups_reversed: bool,
+    /// Which titles belong here. Every filter has to match. Always empty while titles are in Notion, which does its own filtering.
+    #[serde(default)]
+    pub filters: Vec<Filter>,
+    #[serde(default)]
+    pub sorts: Vec<Sort>,
     /// The field that places rows on a timeline.
-    #[serde(skip)]
-    date: Option<String>,
-    #[serde(skip)]
-    cover: bool,
+    #[serde(default)]
+    pub date: Option<String>,
+    /// Whether a gallery shows artwork.
+    #[serde(default = "yes")]
+    pub cover: bool,
 }
 
-#[derive(Clone, Serialize, ToSchema)]
+#[derive(Clone, Serialize, Deserialize, ToSchema)]
 pub struct Shown {
     pub name: String,
-    #[serde(skip)]
-    width: u64,
-    #[serde(skip)]
-    wrap: bool,
+    #[serde(default)]
+    pub label: String,
+    /// In pixels, for tables.
+    #[serde(default = "normal_width")]
+    pub width: u64,
+    /// Whether a table shows long text in full.
+    #[serde(default)]
+    pub wrap: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize, ToSchema)]
+pub struct Filter {
+    pub field: String,
+    /// The values to look for. An empty text stands for a field with nothing in it.
+    pub is: Vec<String>,
+    /// Set to keep titles that have none of them.
+    #[serde(default)]
+    pub not: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize, ToSchema)]
+pub struct Sort {
+    pub field: String,
+    #[serde(default)]
+    pub descending: bool,
+}
+
+pub fn yes() -> bool {
+    true
+}
+pub fn normal_width() -> u64 {
+    200
+}
+
+impl View {
+    /// A view in date order, showing these fields.
+    pub fn new(name: &str, kind: &str, fields: &[&str]) -> Self {
+        let width = |n: &str| match n {
+            "Title" => 280,
+            "Air Dates" => 203,
+            "Year" | "Quarter" | "Category" | "Season" | "Total Episodes" | "Week Day" | "Initial Episode Release" => 110,
+            _ => normal_width(),
+        };
+        Self {
+            id: crate::crypto::id(),
+            name: name.into(),
+            kind: kind.into(),
+            group_by: None,
+            groups_reversed: false,
+            fields: fields.iter().map(|f| Shown { name: f.to_string(), label: f.to_string(), width: width(f), wrap: false }).collect(),
+            filters: vec![],
+            sorts: vec![Sort { field: "Air Dates".into(), descending: false }],
+            date: Some("Air Dates".into()),
+            cover: true,
+        }
+    }
+    pub fn only(mut self, field: &str, is: &[&str]) -> Self {
+        self.filters.push(Filter { field: field.into(), is: is.iter().map(|v| v.to_string()).collect(), not: false });
+        self
+    }
+    pub fn by(mut self, field: Option<String>) -> Self {
+        self.group_by = field;
+        self
+    }
 }
 
 /// Notion percent-encodes field IDs in one place and not in another.
-fn decoded(id: &str) -> String {
+pub fn decoded(id: &str) -> String {
     let (b, mut out, mut i) = (id.as_bytes(), vec![], 0);
     while i < b.len() {
         let code = (b[i] == b'%').then(|| id.get(i + 1..i + 3)).flatten().and_then(|h| u8::from_str_radix(h, 16).ok());
@@ -102,14 +173,15 @@ fn decoded(id: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn view(v: &Value, names: &HashMap<String, String>) -> Option<View> {
+pub fn view(v: &Value, names: &HashMap<String, String>) -> Option<View> {
     let (id, kind, c) = (s(&v["id"])?, s(&v["type"])?, &v["configuration"]);
     let named = |id: &Value| id.as_str().and_then(|i| names.get(&decoded(i))).cloned();
     let wrap_all = c["wrap_cells"] == true;
     let fields = list(&c["properties"])
         .iter()
         .filter(|p| p["visible"] == true)
-        .filter_map(|p| Some(Shown { name: named(&p["property_id"])?, width: p["width"].as_u64().unwrap_or(200).clamp(60, 600), wrap: p["wrap"].as_bool().unwrap_or(wrap_all) }))
+        .filter_map(|p| Some((named(&p["property_id"])?, p)))
+        .map(|(name, p)| Shown { label: name.clone(), name, width: p["width"].as_u64().unwrap_or(200).clamp(60, 600), wrap: p["wrap"].as_bool().unwrap_or(wrap_all) })
         .collect();
     let mut name = s(&v["name"]).unwrap_or_default();
     if name.trim().is_empty() {
@@ -123,6 +195,8 @@ fn view(v: &Value, names: &HashMap<String, String>) -> Option<View> {
         groups_reversed: c["group_by"]["sort"]["type"] == "descending",
         date: named(&c["date_property_id"]),
         cover: !c["cover"].is_null(),
+        filters: vec![],
+        sorts: vec![],
         kind,
     })
 }
@@ -135,7 +209,7 @@ pub struct Group {
 }
 
 /// Rows in the view's order, split the way Notion groups them.
-fn grouped(v: &View, options: &HashMap<String, Vec<String>>, entries: &[Entry], order: &[String]) -> Vec<Group> {
+pub fn grouped(v: &View, options: &HashMap<String, Vec<String>>, entries: &[Entry], order: &[String]) -> Vec<Group> {
     let by_id: HashMap<&str, &Entry> = entries.iter().map(|e| (e.row.page_id.as_str(), e)).collect();
     let mut out: Vec<Group> = vec![];
     for e in order.iter().filter_map(|i| by_id.get(i.as_str())) {
@@ -164,6 +238,9 @@ fn grouped(v: &View, options: &HashMap<String, Vec<String>>, entries: &[Entry], 
 impl App {
     /// Every row of a tracker, from memory if it was read within the last minute.
     pub async fn entries(&self, source: &str) -> Res<Arc<Vec<Entry>>> {
+        if self.own() {
+            return Ok(Arc::new(self.own_entries(source).await?));
+        }
         if let Some(have) = self.rows.lock().await.get(source).filter(|h| h.at.elapsed() < FRESH) {
             return Ok(have.entries.clone());
         }
@@ -232,6 +309,15 @@ impl App {
     }
 
     pub async fn layout(self: &Arc<Self>, source: &str) -> Res<Arc<Layout>> {
+        if self.own() {
+            let columns = self.columns().await?;
+            let mut views = self.own_views().await?;
+            for f in views.iter_mut().flat_map(|v| &mut v.fields) {
+                f.label = columns.iter().find(|c| c.name == f.name).map_or(f.name.clone(), |c| c.label.clone());
+            }
+            let options = columns.into_iter().map(|c| (c.name, c.options.into_iter().map(|o| o.name).collect())).collect();
+            return Ok(Arc::new(Layout { at: Instant::now(), options, views }));
+        }
         if let Some(l) = self.layouts.lock().await.get(source).filter(|l| l.at.elapsed() < LAYOUT_FRESH) {
             return Ok(l.clone());
         }
@@ -273,17 +359,25 @@ impl App {
             Some(w) => l.views.iter().find(|v| v.id == w),
             None => l.views.first(),
         };
-        let v = v.ok_or_else(|| Fail::new(404, "That view is no longer in Notion."))?;
+        let v = v.ok_or_else(|| Fail::new(404, "There is no such view."))?;
+        if self.own() {
+            return Ok((v.clone(), crate::store::arranged(v, &l.options, &self.own_entries(source).await?), Duration::ZERO));
+        }
         let (entries, order, age) = self.sheet(source, &v.id).await?;
         Ok((v.clone(), grouped(v, &l.options, &entries, &order), age))
     }
 
-    /// One title straight from Notion, and the tracker it's on.
+    /// One title as it is now, and the tracker it's on.
     pub async fn title_page(&self, page_id: &str) -> Res<(Entry, Tracker)> {
         let missing = || Fail::new(404, "That title isn't on a connected tracker. It may have been removed.");
         // The ID becomes part of a Notion address, so nothing but an ID may pass.
         if !(32..=36).contains(&page_id.len()) || !page_id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
             return Err(missing());
+        }
+        if self.own() {
+            let e = self.own_title(page_id).await?;
+            let on = self.trackers().await?.into_iter().find(|t| t.source == e.source).ok_or_else(missing)?;
+            return Ok((e.entry(&self.columns().await?, &self.title_link(&e.id)), on));
         }
         let p = self.notion_get(&format!("pages/{page_id}")).await?;
         // The Notion connection may see other pages too, and those are not for showing or removing here.
@@ -291,10 +385,13 @@ impl App {
         Ok((entry(&p), on.ok_or_else(missing)?))
     }
 
-    /// Moves any title on a connected tracker to Notion's trash, where it can be restored.
+    /// Moves any title to the trash, where it can be restored.
     pub async fn remove_title(&self, user: &User, page_id: &str) -> Res<Tracker> {
         let (e, t) = self.title_page(page_id).await?;
-        self.notion_patch(&format!("pages/{}", e.row.page_id), &json!({"in_trash": true})).await?;
+        match self.own() {
+            true => self.throw_away(&e.row.page_id, true).await?,
+            false => self.notion_patch(&format!("pages/{}", e.row.page_id), &json!({"in_trash": true})).await.map(|_| ())?,
+        }
         self.db().run("DELETE FROM entries WHERE page_id = ?", vals![&e.row.page_id]).await?;
         self.rows.lock().await.remove(&t.source);
         // The ID is what finds the page again if it has to be restored.
@@ -303,7 +400,7 @@ impl App {
     }
 
     /// What is written on a page, below its fields.
-    async fn blocks(&self, id: &str, depth: usize, budget: &mut usize) -> Res<Vec<Block>> {
+    pub async fn blocks(&self, id: &str, depth: usize, budget: &mut usize) -> Res<Vec<Block>> {
         let mut out = vec![];
         let mut next = String::new();
         loop {
@@ -330,6 +427,10 @@ impl App {
 
     /// Block ID and address of every video on a page.
     pub async fn page_videos(&self, page_id: &str) -> Res<Vec<(String, String)>> {
+        if self.own() {
+            // The app's own videos have no ID besides their address.
+            return Ok(self.own_title(page_id).await?.videos.into_iter().map(|u| (u.clone(), u)).collect());
+        }
         Ok(videos(&self.blocks(page_id, 0, &mut PAGE_BUDGET.clone()).await?))
     }
 
@@ -341,8 +442,9 @@ impl App {
 
 // ---- What's on a page ----
 
-enum Block {
-    Text { tag: &'static str, runs: Vec<Run>, inner: Vec<Block> },
+#[derive(Clone, Serialize, Deserialize)]
+pub enum Block {
+    Text { tag: Cow<'static, str>, runs: Vec<Run>, inner: Vec<Block> },
     Video { id: String, url: String },
     Image(String),
     Link(String),
@@ -378,7 +480,47 @@ fn block(b: &Value, inner: Vec<Block>) -> Option<Block> {
     };
     let runs = runs(&v["rich_text"]);
     // Notion pages often end in an empty paragraph.
-    if runs.is_empty() && inner.is_empty() { None } else { Some(Block::Text { tag, runs, inner }) }
+    if runs.is_empty() && inner.is_empty() { None } else { Some(Block::Text { tag: tag.into(), runs, inner }) }
+}
+
+/// Splits what was written on a page into the videos that can be played, and everything else.
+/// The number is how many things can't be kept.
+pub fn sorted_out(blocks: Vec<Block>) -> (Vec<String>, Vec<Block>, usize) {
+    let (mut found, mut rest, mut lost) = (vec![], vec![], 0);
+    for b in blocks {
+        let mut inside = |inner: Vec<Block>| {
+            let (v, r, n) = sorted_out(inner);
+            found.extend(v);
+            lost += n;
+            r
+        };
+        match b {
+            // An uploaded video only has an address that stops working within the hour.
+            Block::Video { url, .. } if player(&url).is_some() => found.push(url),
+            Block::Video { .. } | Block::Unknown => lost += 1,
+            Block::Text { tag, runs, inner } => {
+                let inner = inside(inner);
+                rest.push(Block::Text { tag, runs, inner });
+            }
+            Block::Columns(inner) => rest.push(Block::Columns(inside(inner))),
+            Block::Plain(inner) => rest.push(Block::Plain(inside(inner))),
+            other => rest.push(other),
+        }
+    }
+    rest.retain(|b| !matches!(b, Block::Columns(i) | Block::Plain(i) if i.is_empty()));
+    (found, rest, lost)
+}
+
+pub fn pictures_in(blocks: &mut [Block]) -> Vec<&mut String> {
+    let mut out = vec![];
+    for b in blocks {
+        match b {
+            Block::Image(u) => out.push(u),
+            Block::Text { inner, .. } | Block::Columns(inner) | Block::Plain(inner) => out.extend(pictures_in(inner)),
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Block ID and address of every video.
@@ -408,26 +550,45 @@ fn player(link: &str) -> Option<String> {
 
 /// Collects where a page's pictures come from, because the browser is told to refuse all others.
 #[derive(Default)]
-struct Hosts(BTreeSet<String>);
+pub struct Hosts(BTreeSet<String>);
 
 impl Hosts {
     /// The picture's address if it can be shown, noting its host.
     fn allow(&mut self, link: &str) -> Option<String> {
+        if crate::pictures::id_in(link).is_some() {
+            return Some(link.into());
+        }
         let u = url::Url::parse(link).ok().filter(|u| u.scheme() == "https")?;
         self.0.insert(u.origin().ascii_serialization());
         // TMDB offers smaller copies, which are plenty here.
         Some(link.replace("https://image.tmdb.org/t/p/original/", "https://image.tmdb.org/t/p/w780/"))
     }
 
-    fn attach(self, page: Html<String>, players: bool) -> Response {
+    pub fn attach(self, page: Html<String>, players: bool) -> Response {
         let mut r = page.into_response();
         r.extensions_mut().insert(Outside { images: self.0.into_iter().collect::<Vec<_>>().join(" "), players });
         r
     }
 }
 
+/// Lets a page hold any title's artwork, for the editors whose previews arrive after the page does.
+pub async fn with_all_artwork(app: &App, page: Html<String>) -> Res<Response> {
+    let mut hosts = Hosts::default();
+    app.all_titles().await?.iter().for_each(|t| {
+        hosts.allow(&t.cover);
+        hosts.allow(&t.icon);
+    });
+    Ok(hosts.attach(page, false))
+}
+
+/// US Eastern time, which the Lorehounds plan by. Its rule is written out because the app's image has no time zone files.
+pub fn eastern() -> jiff::tz::TimeZone {
+    jiff::tz::TimeZone::posix("EST5EDT,M3.2.0,M11.1.0").expect("a valid rule")
+}
+
+/// Today's date in US Eastern time.
 pub fn today() -> Date {
-    jiff::tz::TimeZone::UTC.to_datetime(jiff::Timestamp::now()).date()
+    eastern().to_datetime(jiff::Timestamp::now()).date()
 }
 
 fn day(v: &str) -> Option<Date> {
@@ -435,7 +596,17 @@ fn day(v: &str) -> Option<Date> {
 }
 
 fn long(v: &str) -> String {
-    day(v).map_or(v.into(), |d| d.strftime("%b %-d, %Y").to_string())
+    let date = day(v).map_or(v.into(), |d| d.strftime("%b %-d, %Y").to_string());
+    match v.get(11..16) {
+        Some(time) => format!("{date}, {} ET", crate::store::clock(time)),
+        None => date,
+    }
+}
+
+/// A date the browser rewrites the way its owner is used to. One with a time also moves to their time zone;
+/// one without never does, or a premiere would seem to be a day early in half the world.
+pub fn dated(v: &str) -> Markup {
+    html! { time datetime=(v) data-local[day(v).is_some()] { (long(v)) } }
 }
 
 /// A field as plain text.
@@ -470,6 +641,7 @@ fn cell(c: &Cell, links: bool) -> Markup {
     html! {
         @match c {
             Cell::Text(r) => { (rich(r, links)) }
+            Cell::Dates { start, end } => { (dated(start)) @if let Some(e) = end { " → " (dated(e)) } }
             Cell::Tags(t) => { @for t in t { (pill(t)) " " } }
             Cell::Link(u) if links && web_link(u, false).is_ok() => {
                 a href=(u) target="_blank" rel="noopener noreferrer" { (u.trim_start_matches("https://").trim_start_matches("http://").trim_start_matches("www.").trim_end_matches('/')) }
@@ -485,7 +657,7 @@ fn icon_link(e: &Entry, have: &HashSet<String>, hosts: &mut Hosts) -> Option<Str
         Some(Icon::Image(u)) => hosts.allow(u),
         Some(Icon::Emoji(_)) => None,
         None => {
-            let slot = logos::slot(if e.row.category.contains("Movie") { Kind::Movie } else { Kind::Tv }, &e.row.platform);
+            let slot = App::slot_of(&e.row.category, &e.row.platform);
             have.contains(&slot).then(|| crate::pages::logo_link(&slot))
         }
     }
@@ -503,13 +675,36 @@ fn title_link(e: &Entry, v: &View) -> String {
     format!("/title/{}?v={}", e.row.page_id, v.id)
 }
 
-fn gallery(v: &View, g: &Group, have: &HashSet<String>, hosts: &mut Hosts) -> Markup {
+/// When a title starts, for finding what airs next: its date, and the moment if a time is known.
+fn starts(e: &Entry) -> Option<(Date, Option<jiff::Timestamp>)> {
+    let date = day(&e.row.start)?;
+    let time = match e.cell("Air Dates") {
+        Some(Cell::Dates { start, .. }) if start.len() > 10 => start.parse().ok(),
+        _ => None,
+    };
+    Some((date, time))
+}
+
+/// The next title to start among these. Titles still filed under TBD don't count, because their date isn't settled.
+fn next_up<'a>(entries: impl Iterator<Item = &'a Entry>, now: jiff::Timestamp) -> Option<&'a Entry> {
+    let today = eastern().to_datetime(now).date();
+    entries
+        .filter(|e| !matches!(e.cell("Quarter"), Some(Cell::Tags(t)) if t.iter().any(|t| t.name == "TBD")))
+        .filter_map(|e| Some((starts(e)?, e)))
+        // Without a time, a title counts as coming up for the whole of its first day.
+        .filter(|((date, time), _)| time.map_or(*date >= today, |t| t > now))
+        .min_by_key(|((date, time), e)| (*date, *time, e.row.title.clone()))
+        .map(|(_, e)| e)
+}
+
+fn gallery(v: &View, g: &Group, have: &HashSet<String>, hosts: &mut Hosts, next: &str) -> Markup {
     let now = today().to_string();
     html! {
         div .cards {
             @for e in &g.entries {
                 @let cover = e.cover.as_deref().filter(|_| v.cover).and_then(|c| hosts.allow(c));
-                a .card.later[e.row.start.as_str() > now.as_str()] href=(title_link(e, v)) {
+                a .card.later[e.row.start.as_str() > now.as_str()].next[e.row.page_id == next] id=[(e.row.page_id == next).then_some("next")] href=(title_link(e, v)) {
+                    @if e.row.page_id == next { span .flag { "Next up" } }
                     @if let Some(c) = cover { img .cover src=(c) alt="" width="320" height="180" loading="lazy" referrerpolicy="no-referrer"; }
                     @else if v.cover { span .cover.blank {} }
                     span .inside {
@@ -524,15 +719,15 @@ fn gallery(v: &View, g: &Group, have: &HashSet<String>, hosts: &mut Hosts) -> Ma
     }
 }
 
-fn table(v: &View, g: &Group, have: &HashSet<String>, hosts: &mut Hosts) -> Markup {
+fn table(v: &View, g: &Group, have: &HashSet<String>, hosts: &mut Hosts, next: &str) -> Markup {
     html! {
         table width=(v.fields.iter().map(|f| f.width).sum::<u64>()) {
             // Widths are attributes because the page's security policy refuses inline styles.
             colgroup { @for f in &v.fields { col width=(f.width); } }
-            thead { tr { @for f in &v.fields { th scope="col" .first[f.name == "Title"] { (f.name) } } } }
+            thead { tr { @for f in &v.fields { th scope="col" .first[f.name == "Title"] { (f.label) } } } }
             tbody {
                 @for e in &g.entries {
-                    tr {
+                    tr .next[e.row.page_id == next] id=[(e.row.page_id == next).then_some("next")] {
                         @for f in &v.fields {
                             @if f.name == "Title" {
                                 th .first scope="row" { a href=(title_link(e, v)) { (icon(e, have, hosts)) span { (e.row.title) } } }
@@ -554,7 +749,7 @@ fn months(n: i32) -> jiff::Span {
 }
 
 /// Drawn as SVG because each bar needs its own position, and the security policy refuses inline styles.
-fn timeline(v: &View, g: &Group, have: &HashSet<String>, hosts: &mut Hosts) -> Markup {
+fn timeline(v: &View, g: &Group, have: &HashSet<String>, hosts: &mut Hosts, next: &str) -> Markup {
     let span = |e: &Entry| {
         let Some(Cell::Dates { start, end }) = v.date.as_ref().and_then(|f| e.cell(f)) else { return None };
         let start = day(start)?;
@@ -600,7 +795,7 @@ fn timeline(v: &View, g: &Group, have: &HashSet<String>, hosts: &mut Hosts) -> M
                     @for (i, (e, (a, b))) in dated.iter().enumerate() {
                         @let (x, y) = (days(*a) * DAY, i as i64 * LANE + 4);
                         @let picture = icon_link(e, have, hosts);
-                        a href=(title_link(e, v)) {
+                        a .next[e.row.page_id == next] href=(title_link(e, v)) {
                             title { (e.row.title) ": " (long(&a.to_string())) " → " (long(&b.to_string())) }
                             rect .bar x=(x) y=(y) width=((days(*b) - days(*a) + 1) * DAY) height=(LANE - 6) rx="5" {}
                             @if let Some(p) = &picture { image href=(p) x=(x + 7) y=(y + 6) width="20" height="20" {} }
@@ -660,17 +855,66 @@ pub struct Which {
 
 fn back_to(t: &Tracker, view: &str) -> String {
     let q: String = url::form_urlencoded::Serializer::new(String::new()).append_pair("t", &t.id).append_pair("v", view).finish();
-    format!("/tracker?{q}")
+    format!("/?{q}")
 }
 
-pub async fn show(State(app): State<Arc<App>>, user: User, Query(q): Query<Which>) -> Res<Response> {
+/// Takes out what only people who are signed in may see.
+/// Takes hidden fields out of a view: their columns, and the groups named after their values.
+fn without_hidden(v: &mut View, groups: &mut Vec<Group>, columns: &[crate::store::Column]) {
+    let hidden = |n: &str| columns.iter().any(|c| c.name == n && !c.public);
+    v.fields.retain(|f| !hidden(&f.name));
+    if v.group_by.as_deref().is_some_and(hidden) {
+        v.group_by = None;
+        // Put in date order, so that the order doesn't give the groups away either.
+        let mut all: Vec<Entry> = std::mem::take(groups).into_iter().flat_map(|g| g.entries).collect();
+        all.sort_by(|a, b| (a.row.start.is_empty(), &a.row.start, &a.row.title, &a.row.page_id).cmp(&(b.row.start.is_empty(), &b.row.start, &b.row.title, &b.row.page_id)));
+        all.dedup_by(|a, b| a.row.page_id == b.row.page_id);
+        if !all.is_empty() {
+            groups.push(Group { name: String::new(), entries: all });
+        }
+    }
+}
+
+async fn for_visitor(app: &App, user: Option<&User>, entries: impl Iterator<Item = &mut Entry>) -> Res<()> {
+    if user.is_none() {
+        let hidden: Vec<String> = app.columns().await?.into_iter().filter(|c| !c.public).map(|c| c.name).collect();
+        for e in entries {
+            e.cells.retain(|(n, _)| !hidden.contains(n));
+        }
+    }
+    Ok(())
+}
+
+impl App {
+    /// The year to open on: the one holding whatever starts next, going by the kind of title the view is for.
+    async fn opening_year(&self, trackers: &[Tracker], movies: bool) -> Option<Tracker> {
+        let this_year = today().year() as i64;
+        for t in trackers.iter().rev().filter(|t| t.year >= this_year) {
+            // A year that can't be read shouldn't stop the page from opening on another.
+            let Ok(rows) = self.entries(&t.source).await else { continue };
+            if next_up(rows.iter().filter(|e| e.row.category.contains("Movie") == movies), jiff::Timestamp::now()).is_some() {
+                return Some(t.clone());
+            }
+        }
+        trackers.iter().find(|t| t.year == this_year).or(trackers.iter().find(|t| t.main)).cloned()
+    }
+}
+
+pub async fn show(State(app): State<Arc<App>>, Visitor(user): Visitor, Query(q): Query<Which>) -> Res<Response> {
+    let user = user.as_ref();
     let trackers = app.trackers().await?;
-    let year = today().year() as i64;
-    let chosen = trackers.iter().find(|t| t.id == q.t).or(trackers.iter().find(|t| t.year == year)).or(trackers.iter().find(|t| t.main));
-    let Some(t) = chosen.or(trackers.first()) else {
-        return Ok(layout(&user, "Browse", "/tracker", html! { h1 { "Browse" } p .empty { "Connect a tracker first, under Trackers." } }).into_response());
+    // Views are shared by every year once titles are kept here, so the first tracker's stand for all.
+    let named = if app.own() { app.own_views().await?.into_iter().find(|v| v.id == q.v).map(|v| v.name) } else { None };
+    let chosen = match trackers.iter().find(|t| t.id == q.t) {
+        Some(t) => Some(t.clone()),
+        None => app.opening_year(&trackers, named.is_some_and(|n| n.contains("Movie"))).await,
     };
-    if !q.fresh.is_empty() {
+    let Some(t) = chosen.or(trackers.first().cloned()) else {
+        let body =
+            html! { h1 { "Browse" } p .empty { "There's nothing here yet." @if user.is_some_and(|u| u.editor) { " " a href="/admin/trackers" { "Add the first year" } "." } } };
+        return Ok(shown_to(user, "Browse", "/", &[], body).into_response());
+    };
+    if !q.fresh.is_empty() && user.is_some() {
         // Not within seconds of the last time, so holding down reload can't use up Notion's request limit.
         let mut rows = app.rows.lock().await;
         if rows.get(&t.source).is_some_and(|s| s.at.elapsed() > Duration::from_secs(5)) {
@@ -679,57 +923,110 @@ pub async fn show(State(app): State<Arc<App>>, user: User, Query(q): Query<Which
         }
     }
     let views = app.layout(&t.source).await?;
-    // A view deleted in Notion shouldn't leave a bookmark broken, so an unknown one opens the first.
+    // A view that is gone shouldn't leave a bookmark broken, so an unknown one opens the first.
     let wanted = views.views.iter().find(|v| v.id == q.v).map(|v| v.id.as_str());
-    let (v, groups, age) = app.board(&t.source, wanted).await?;
+    if views.views.is_empty() {
+        return Ok(shown_to(user, "Browse", "/", &[], html! { h1 { (t.name) } p .empty { "This tracker has no views yet." } }).into_response());
+    }
+    let (mut v, mut groups, age) = app.board(&t.source, wanted).await?;
+    if user.is_none() {
+        without_hidden(&mut v, &mut groups, &app.columns().await?);
+    }
+    for_visitor(&app, user, groups.iter_mut().flat_map(|g| &mut g.entries)).await?;
     let have = app.logo_names().await?;
     let mut hosts = Hosts::default();
-    let cards = matches!(v.kind.as_str(), "gallery" | "board");
+    let sheets = drawn(&v, &groups, &have, &mut hosts);
+    // Views carry over from year to year only when they are the app's own.
+    let year = |o: &Tracker| if app.own() { back_to(o, &v.id) } else { format!("/?t={}", o.id) };
+    let years = || {
+        html! {
+            @if trackers.len() > 1 {
+                div .years role="group" aria-label="Years" { @for o in &trackers { a href=(year(o)) aria-current=[(o.id == t.id).then_some("true")] { (o.year) } } }
+            }
+        }
+    };
     let body = html! {
         div .browse {
             div .heading {
                 h1 { (t.name) }
-                @if trackers.len() > 1 {
-                    div .years role="group" aria-label="Trackers" {
-                        @for o in &trackers { a href={ "/tracker?t=" (o.id) } aria-current=[(o.id == t.id).then_some("true")] { (o.year) } }
-                    }
-                }
-                span .soft.read { "Read from Notion " (ago(age)) " · " a href={ (back_to(t, &v.id)) "&fresh=1" } { "Refresh" } }
+                @if user.is_some() { (years()) }
+                @if !app.own() { span .soft.read { "Read from Notion " (ago(age)) " · " a href={ (back_to(&t, &v.id)) "&fresh=1" } { "Refresh" } } }
+                @else if user.is_some_and(|u| u.editor) { a .button href={ "/admin/layout/view/" (v.id) } { "Edit this view" } }
             }
-            @if !q.removed.is_empty() { p .notice.removed role="status" { (check()) "Removed. If that was a mistake, restore it from the trash in Notion." } }
+            @if !q.removed.is_empty() && user.is_some() {
+                p .notice.removed role="status" { (check()) @if app.own() { "Moved to the " a href="/admin/trash" { "trash" } ", where you can restore it." } @else { "Removed. If that was a mistake, restore it from the trash in Notion." } }
+            }
             div .views role="group" aria-label="Views" {
                 @for o in &views.views {
-                    a href=(back_to(t, &o.id)) aria-current=[(o.id == v.id).then_some("page")] { (o.name) }
+                    a href=(back_to(&t, &o.id)) aria-current=[(o.id == v.id).then_some("page")] { (o.name) }
                 }
             }
-            @if !cards && !matches!(v.kind.as_str(), "table" | "list" | "timeline") {
-                p .notice { "This is a " (v.kind) " view in Notion, which can't be drawn here, so its titles are shown as a table." }
-            }
-            @if groups.is_empty() { p .empty { "Nothing in this view yet." } }
-            @else if v.kind == "timeline" {
-                @for g in &groups { @if v.group_by.is_some() { h2 .split { (g.name) } } (timeline(&v, g, &have, &mut hosts)) }
-            } @else {
-                div .sheet[!cards] {
-                    @for g in &groups {
-                        @let inside = if cards { gallery(&v, g, &have, &mut hosts) } else { table(&v, g, &have, &mut hosts) };
-                        @if let Some(by) = &v.group_by {
-                            details .group open {
-                                summary { span { @if g.name.is_empty() { "No " (by) } @else { (g.name) } } " " small { (g.entries.len()) } }
-                                (inside)
-                            }
-                        } @else { (inside) }
-                    }
+            (sheets)
+        }
+    };
+    let links: Vec<(String, String, bool)> = trackers.iter().map(|o| (year(o), o.year.to_string(), o.id == t.id)).collect();
+    Ok(hosts.attach(shown_to(user, &v.name, "/", if trackers.len() > 1 { &links } else { &[] }, body), false))
+}
+
+/// A view's titles, ready to go on a page.
+fn drawn(v: &View, groups: &[Group], have: &HashSet<String>, hosts: &mut Hosts) -> Markup {
+    let cards = matches!(v.kind.as_str(), "gallery" | "board");
+    let next = next_up(groups.iter().flat_map(|g| &g.entries), jiff::Timestamp::now()).map(|e| e.row.page_id.clone()).unwrap_or_default();
+    let label = v.fields.iter().find(|f| Some(&f.name) == v.group_by.as_ref()).map(|f| f.label.as_str());
+    // A title in several groups is only marked in the first, because an ID can only be used once.
+    let mut left = next.as_str();
+    html! {
+        @if !cards && !matches!(v.kind.as_str(), "table" | "list" | "timeline") {
+            p .notice { "This is a " (v.kind) " view in Notion, which can't be drawn here, so its titles are shown as a table." }
+        }
+        @if groups.is_empty() { p .empty { "Nothing in this view yet." } }
+        @else if v.kind == "timeline" {
+            @for g in groups { @if v.group_by.is_some() { h2 .split { (g.name) } } (timeline(v, g, have, hosts, &next)) }
+        } @else {
+            div .sheet[!cards] {
+                @for g in groups {
+                    @let mark = if g.entries.iter().any(|e| e.row.page_id == left) { std::mem::take(&mut left) } else { "" };
+                    @let inside = if cards { gallery(v, g, have, hosts, mark) } else { table(v, g, have, hosts, mark) };
+                    @if let Some(by) = &v.group_by {
+                        details .group open {
+                            summary { span { @if g.name.is_empty() { "No " (label.unwrap_or(by)) } @else { (g.name) } } " " small { (g.entries.len()) } }
+                            (inside)
+                        }
+                    } @else { (inside) }
                 }
             }
         }
-    };
-    Ok(hosts.attach(layout(&user, &v.name, "/tracker", body), false))
+    }
+}
+
+/// How a view would look before it is saved, using the titles of the year Browse opens on.
+pub async fn sample_view(app: &App, v: &View) -> Res<Response> {
+    let trackers = app.trackers().await?;
+    let Some(t) = app.opening_year(&trackers, false).await else { return Ok(html! { p .empty { "Add a title first to see a preview." } }.into_string().into_response()) };
+    let options = app.columns().await?.into_iter().map(|c| (c.name, c.options.into_iter().map(|o| o.name).collect())).collect();
+    let mut groups = crate::store::arranged(v, &options, &app.own_entries(&t.source).await?);
+    let total: usize = groups.iter().map(|g| g.entries.len()).sum();
+    if v.kind != "timeline" {
+        // Enough to judge the layout by. The whole year would be slow to redraw on every change.
+        groups.truncate(3);
+        groups.iter_mut().for_each(|g| g.entries.truncate(6));
+    }
+    let mut hosts = Hosts::default();
+    let body = html! { p .soft { (total) " titles in " (t.year) @if v.kind != "timeline" { ". Showing the first few." } } div .browse { (drawn(v, &groups, &app.logo_names().await?, &mut hosts)) } };
+    Ok(Html(body.into_string()).into_response())
+}
+
+fn shown_to(user: Option<&User>, title: &str, here: &str, years: &[(String, String, bool)], body: Markup) -> Html<String> {
+    match user {
+        Some(u) => layout(u, title, here, body),
+        None => crate::pages::public_page(title, years, body),
+    }
 }
 
 /// `pencil` is the link for changing the videos, for people who may.
 fn written(blocks: &[Block], hosts: &mut Hosts, pencil: Option<&str>) -> Markup {
     let count = |n: &mut usize, b: &Block| {
-        *n = if matches!(b, Block::Text { tag: "ol", .. }) { *n + 1 } else { 0 };
+        *n = if matches!(b, Block::Text { tag, .. } if tag == "ol") { *n + 1 } else { 0 };
         Some(*n)
     };
     html! { @for (b, n) in blocks.iter().zip(blocks.iter().scan(0, count)) { (one(b, n, hosts, pencil)) } }
@@ -741,7 +1038,7 @@ fn one(b: &Block, number: usize, hosts: &mut Hosts, pencil: Option<&str>) -> Mar
         @match b {
             Block::Text { tag, runs, inner } => {
                 @let (text, below) = (rich(runs, true), written(inner, hosts, pencil));
-                @match *tag {
+                @match tag.as_ref() {
                     "h3" => { h3 { (text) } (below) }
                     "li" => { ul { li { (text) (below) } } }
                     "ol" => { ol start=(number) { li { (text) (below) } } }
@@ -764,7 +1061,7 @@ fn one(b: &Block, number: usize, hosts: &mut Hosts, pencil: Option<&str>) -> Mar
             Block::Columns(inner) => { div .columns { (written(inner, hosts, pencil)) } }
             Block::Plain(inner) => { div { (written(inner, hosts, pencil)) } }
             Block::Rule => { hr; }
-            Block::Unknown => { p .soft { "Something here can only be seen in Notion." } }
+            Block::Unknown => { p .soft { "Something here could only be seen in Notion." } }
         }
     }
 }
@@ -791,17 +1088,27 @@ pub struct Mode<'a> {
     pub boxes: Option<&'a Values>,
 }
 
-pub async fn title(State(app): State<Arc<App>>, user: User, Path(id): Path<String>, Query(q): Query<Which>) -> Res<Response> {
+pub async fn title(State(app): State<Arc<App>>, Visitor(user): Visitor, Path(id): Path<String>, Query(q): Query<Which>) -> Res<Response> {
     let found = app.title_page(&id).await?;
-    title_view(&app, &user, found, Mode { view: &q.v, edit: if user.editor { &q.edit } else { "" }, saved: &q.saved, problem: None, boxes: None }).await
+    let editor = user.as_ref().is_some_and(|u| u.editor);
+    title_view(&app, user.as_ref(), found, Mode { view: &q.v, edit: if editor { &q.edit } else { "" }, saved: &q.saved, problem: None, boxes: None }).await
 }
 
-pub async fn title_view(app: &App, user: &User, (e, t): (Entry, Tracker), m: Mode<'_>) -> Res<Response> {
-    let blocks = app.blocks(&e.row.page_id, 0, &mut PAGE_BUDGET.clone()).await?;
+pub async fn title_view(app: &App, user: Option<&User>, (mut e, t): (Entry, Tracker), m: Mode<'_>) -> Res<Response> {
+    let kept = if app.own() { Some(app.own_title(&e.row.page_id).await?) } else { None };
+    let blocks: Vec<Block> = match &kept {
+        Some(k) => serde_json::from_str(&k.notes).unwrap_or_default(),
+        None => app.blocks(&e.row.page_id, 0, &mut PAGE_BUDGET.clone()).await?,
+    };
+    for_visitor(app, user, std::iter::once(&mut e)).await?;
+    let editor = user.filter(|u| u.editor);
     let have = app.logo_names().await?;
     let mut hosts = Hosts::default();
     let cover = e.cover.as_deref().and_then(|c| hosts.allow(c));
-    let there = videos(&blocks);
+    let there = match &kept {
+        Some(k) => k.videos.iter().map(|u| (u.clone(), u.clone())).collect(),
+        None => videos(&blocks),
+    };
     let here = title_address(&e.row.page_id, m.view);
     let to = |part: &str| format!("{here}&edit={part}#{part}");
     let back = |part: &str| format!("{here}#{part}");
@@ -816,64 +1123,172 @@ pub async fn title_view(app: &App, user: &User, (e, t): (Entry, Tracker), m: Mod
         edit::Suggestions::default()
     };
     let fields = if m.edit == "fields" || m.saved == "fields" { app.fields(&t.source).await? } else { vec![] };
-    let now = edit::current(&e, &fields);
+    let now = kept.as_ref().map_or_else(|| edit::current(&e, &fields), |k| k.values());
     let state = |part: &str| {
         html! {
             @if m.edit == part { @if let Some(p) = m.problem { p .notice.bad role="alert" { (p) } } }
-            @if m.saved == part && m.edit.is_empty() { p .notice.removed role="status" { (check()) "Saved to Notion." } }
+            @if m.saved == part && m.edit.is_empty() { p .notice.removed role="status" { (check()) "Saved." } }
         }
     };
-    let pencil = to("videos");
-    let body = html! {
-        p .crumb { a href=(back_to(&t, m.view)) { "← " (t.name) } }
-        article {
-            section .part #art {
-                (state("art"))
-                @if m.edit == "art" { (edit::art_form(user, &e, &suggested, cover.as_deref(), m.view, &back("art"))) }
-                @else if let Some(c) = &cover {
-                    div .frame { img .banner src=(c) alt="" referrerpolicy="no-referrer"; @if user.editor { (edit_link(&to("art"), "Change the artwork")) } }
-                } @else if user.editor { p { a .button href=(to("art")) { "Add artwork" } } }
-            }
-            div .heading {
-                h1 { (icon(&e, &have, &mut hosts)) (e.row.title) }
-                @if web_link(&e.row.url, true).is_ok() { a .button href=(e.row.url) target="_blank" rel="noopener noreferrer" { "Open in Notion ↗" } }
-                @if user.editor {
-                    form .remove method="post" action={ "/title/" (e.row.page_id) } {
-                        (csrf(user))
-                        input type="hidden" name="v" value=(m.view);
-                        // Ticking this hidden box is what slides the question open, so no script is needed.
-                        input .hidden #sure type="checkbox" autocomplete="off" aria-label="Remove this title";
-                        label .button.ask for="sure" { "Remove" }
-                        span .sure {
-                            span { "Move to Notion’s trash?" }
-                            button .yes aria-label={ "Yes, remove " (e.row.title) } title="Yes, remove it" { (check()) }
-                            label .button.quiet for="sure" { "Keep" }
+    let columns = if app.own() { app.columns().await? } else { vec![] };
+    let label = |name: &str| columns.iter().find(|c| c.name == name).map_or(name.to_string(), |c| c.label.clone());
+    // Notion's fields can't be laid out here, so all of them are listed the way they always were.
+    let pieces = if app.own() { app.template().await? } else { crate::layout::plain(&e) };
+    let mut form_shown = false;
+    let mut parts: Vec<Markup> = vec![];
+    for run in pieces.chunk_by(|a, b| a.is_row() && b.is_row()) {
+        let piece = &run[0];
+        parts.push(match piece.what.as_str() {
+            "@artwork" => html! {
+                section .part #art {
+                    (state("art"))
+                    @if let ("art", Some(u)) = (m.edit, editor) { (edit::art_form(u, &e, &suggested, cover.as_deref(), m.view, &back("art"))) }
+                    @else if let Some(c) = &cover {
+                        div .frame { img .banner src=(c) alt="" referrerpolicy="no-referrer"; @if editor.is_some() { (edit_link(&to("art"), "Change the artwork")) } }
+                    } @else if editor.is_some() { p { a .button href=(to("art")) { "Add artwork" } } }
+                }
+            },
+            "@title" => heading(app, &e, editor, &have, &mut hosts, m.view),
+            "@videos" => {
+                let pencil = to("videos");
+                let pencil = editor.map(|_| pencil.as_str());
+                html! {
+                    section .part #videos {
+                        (state("videos"))
+                        @if let ("videos", Some(u)) = (m.edit, editor) { (edit::video_form(u, &e, &suggested, &there, m.view, &back("videos"))) }
+                        @else {
+                            @if app.own() { @for (id, url) in &there { (one(&Block::Video { id: id.clone(), url: url.clone() }, 0, &mut hosts, pencil)) } }
+                            @else { (written(&blocks, &mut hosts, pencil)) }
+                            @if there.is_empty() { @if let Some(p) = pencil { p { a .button href=(p) { "Add a trailer" } } } }
                         }
                     }
                 }
             }
-            section .part #fields {
-                (state("fields"))
-                @if m.edit == "fields" { (edit::fields_form(user, &e, &fields, &now, m.boxes.unwrap_or(&now), m.view, &back("fields"))) }
-                @else {
-                    @if m.saved == "fields" { @for w in mismatches(&now, &t) { p .notice { (w) } } }
-                    div .frame.always {
-                        dl .panel { @for (name, c) in e.cells.iter().filter(|(n, _)| n != "Title") { div { dt { (name) } dd { (cell(c, true)) } } } }
-                        @if user.editor { (edit_link(&to("fields"), "Edit the details")) }
+            "@notes" => html! { @if app.own() && !blocks.is_empty() { section { (written(&blocks, &mut hosts, None)) } } },
+            "@episodes" => html! { @if let Some(k) = kept.as_ref().filter(|k| !k.episodes.is_empty()) { (episodes(&k.episodes)) } },
+            "@heading" => html! { h2 .split { (piece.text) } },
+            "@line" => html! { hr; },
+            // While the fields are being edited, one form stands in for all of them.
+            _ if m.edit == "fields" && editor.is_some() => {
+                if std::mem::replace(&mut form_shown, true) { continue }
+                html! { section .part #fields { (state("fields")) @if let Some(u) = editor { (edit::fields_form(u, &e, &fields, &now, m.boxes.unwrap_or(&now), m.view, &back("fields"))) } } }
+            }
+            _ if piece.is_row() => {
+                let first = !std::mem::replace(&mut form_shown, true);
+                let rows: Vec<_> = run.iter().filter_map(|p| Some((label(&p.what), e.cell(&p.what)?))).collect();
+                html! {
+                    section .part id=[first.then_some("fields")] {
+                        @if first { (state("fields")) @if m.saved == "fields" { @for w in mismatches(&now, &t) { p .notice { (w) } } } }
+                        @if !rows.is_empty() || (first && editor.is_some()) {
+                            div .frame.always {
+                                dl .panel { @for (name, c) in &rows { div { dt { (name) } dd { (cell(c, true)) } } } }
+                                @if editor.is_some() { (edit_link(&to("fields"), "Edit the details")) }
+                            }
+                        }
                     }
                 }
             }
-            section .part #videos {
-                (state("videos"))
-                @if m.edit == "videos" { (edit::video_form(user, &e, &suggested, &there, m.view, &back("videos"))) }
-                @else {
-                    (written(&blocks, &mut hosts, user.editor.then_some(pencil.as_str())))
-                    @if there.is_empty() && user.editor { p { a .button href=(pencil) { "Add a trailer" } } }
+            name => html! {
+                @if let Some(c) = e.cell(name) {
+                    section .told { h2 { (label(name)) } div .frame { div .prose { (cell(c, true)) } @if editor.is_some() { (edit_link(&to("fields"), "Edit the details")) } } }
+                }
+            },
+        });
+    }
+    let waiting = kept.as_ref().map_or(0, |k| k.updates.len());
+    let body = html! {
+        div .above {
+        p .crumb { a href=(back_to(&t, m.view)) { "← " (t.name) } }
+        @if let Some(u) = editor.filter(|_| app.own()) {
+            div .inline.checked {
+                @if waiting > 0 { a .button.main href={ "/updates?title=" (e.row.page_id) } { "Review " (waiting) @if waiting == 1 { " update" } @else { " updates" } " from TMDB" } }
+                form method="post" action={ "/title/" (e.row.page_id) "/refresh" } { (csrf(u)) input type="hidden" name="v" value=(m.view); button { "Check TMDB now" } }
+                @if m.saved == "checked" { span .soft role="status" { "Checked. Everything here agrees with TMDB." } }
+            }
+        }
+        }
+        @if m.edit.is_empty() { @if let Some(p) = m.problem { p .notice.bad role="alert" { (p) } } }
+        article { @for p in &parts { (p) } }
+    };
+    Ok(hosts.attach(shown_to(user, &e.row.title, "/", &[], body), !there.is_empty()))
+}
+
+/// The title itself, with what can be done to it.
+fn heading(app: &App, e: &Entry, editor: Option<&User>, have: &HashSet<String>, hosts: &mut Hosts, view: &str) -> Markup {
+    html! {
+        div .heading {
+            h1 { (icon(e, have, hosts)) (e.row.title) }
+            @if !app.own() && web_link(&e.row.url, true).is_ok() { a .button href=(e.row.url) target="_blank" rel="noopener noreferrer" { "Open in Notion ↗" } }
+            @if let Some(u) = editor {
+                form .remove method="post" action={ "/title/" (e.row.page_id) } {
+                    (csrf(u))
+                    input type="hidden" name="v" value=(view);
+                    // Ticking this hidden box is what slides the question open, so no script is needed.
+                    input .hidden #sure type="checkbox" autocomplete="off" aria-label="Remove this title";
+                    label .button.ask for="sure" { "Remove" }
+                    span .sure {
+                        span { @if app.own() { "Move to the trash?" } @else { "Move to Notion’s trash?" } }
+                        button .yes aria-label={ "Yes, remove " (e.row.title) } title="Yes, remove it" { (check()) }
+                        label .button.quiet for="sure" { "Keep" }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn episodes(list: &[crate::store::Episode]) -> Markup {
+    let today = today().to_string();
+    html! {
+        section .told {
+            h2 { "Episodes" small { (list.len()) } }
+            ol .list.panel.episodes {
+                @for x in list {
+                    li .row .aired[x.date.as_ref().is_some_and(|d| *d < today)] {
+                        span .date { (x.number) }
+                        span .what { strong { @if x.name.is_empty() { "Episode " (x.number) } @else { (x.name) } } small { @if let Some(d) = &x.date { (dated(d)) } @else { "No date yet" } @if let Some(m) = x.minutes { " · " (m) " min" } } }
+                        @if x.kind == "finale" { span .tag { "Finale" } } @else if x.kind == "mid_season" { span .tag { "Mid-season finale" } }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// How a title's page would look before its layout is saved.
+pub async fn sample_page(app: &App, pieces: &[Piece]) -> Res<Response> {
+    let trackers = app.trackers().await?;
+    let mut all = app.all_titles().await?;
+    all.retain(|x| trackers.iter().any(|t| t.source == x.source));
+    // The fullest title shows the most of the layout.
+    let Some(k) = all.into_iter().max_by_key(|x| x.data.len() + x.facts.len() + x.episodes.len().min(1)) else {
+        return Ok(Html(html! { p .empty { "Add a title first to see a preview." } }.into_string()).into_response());
+    };
+    let columns = app.columns().await?;
+    let e = k.entry(&columns, "");
+    let have = app.logo_names().await?;
+    let mut hosts = Hosts::default();
+    let cover = e.cover.as_deref().and_then(|c| hosts.allow(c));
+    let label = |name: &str| columns.iter().find(|c| c.name == name).map_or(name.to_string(), |c| c.label.clone());
+    let body = html! {
+        article {
+            @for run in pieces.chunk_by(|a, b| a.is_row() && b.is_row()) {
+                @match run[0].what.as_str() {
+                    "@artwork" => { @if let Some(c) = &cover { img .banner src=(c) alt="" referrerpolicy="no-referrer"; } @else { div .banner.blank { "Artwork" } } }
+                    "@title" => { div .heading { h1 { (icon(&e, &have, &mut hosts)) (e.row.title) } } }
+                    // Players are heavy, and the page being edited isn't allowed to hold any.
+                    "@videos" => { div .banner.blank { "Videos" } }
+                    "@notes" => { p .soft { "Notes brought over from Notion, on the titles that have any." } }
+                    "@episodes" => { @if k.episodes.is_empty() { p .soft { "Episode list, for shows TMDB has one for." } } @else { (episodes(&k.episodes)) } }
+                    "@heading" => { h2 .split { (run[0].text) } }
+                    "@line" => { hr; }
+                    _ if run[0].is_row() => { dl .panel { @for p in run { div .missing[e.cell(&p.what).is_none()] { dt { (label(&p.what)) } dd { @if let Some(c) = e.cell(&p.what) { (cell(c, true)) } @else { "Blank for this title" } } } } } }
+                    name => { section .told { h2 { (label(name)) } div .prose { @if let Some(c) = e.cell(name) { (cell(c, true)) } @else { p .soft { "Blank for this title" } } } } }
                 }
             }
         }
     };
-    Ok(hosts.attach(layout(user, &e.row.title, "/tracker", body), !there.is_empty()))
+    Ok(Html(body.into_string()).into_response())
 }
 
 pub async fn remove(State(app): State<Arc<App>>, Path(id): Path<String>, s: Submitted) -> Res<Redirect> {
@@ -899,6 +1314,19 @@ mod tests {
             "Quarter": {"type": "select", "select": quarter.map(|q| json!({"name": q, "color": "red\" onload=\"x"}))},
             "Genre": {"type": "multi_select", "multi_select": tags},
         }}))
+    }
+
+    #[test]
+    fn the_next_title_is_found() {
+        let at = |v: &str| v.parse::<jiff::Timestamp>().unwrap();
+        let rows = [sample("tbd", "TBD", Some("TBD"), &[]), sample("old", "Old", Some("Q1"), &[]), sample("new", "New", Some("Q1"), &[])];
+        let mut rows = rows.to_vec();
+        rows[1].row.start = "2026-01-05".into();
+        rows[2].cells = vec![("Air Dates".into(), Cell::Dates { start: "2026-01-08T21:00:00-05:00".into(), end: None })];
+        let next = |now: &str| next_up(rows.iter(), at(now)).map(|e| e.row.page_id.as_str());
+        assert_eq!(next("2026-01-05T12:00:00Z"), Some("old"), "all of its first day counts");
+        assert_eq!(next("2026-01-09T01:59:00Z"), Some("new"), "nine in the evening in New York hasn't come yet");
+        assert_eq!(next("2026-01-09T02:01:00Z"), None);
     }
 
     #[test]
@@ -931,7 +1359,7 @@ mod tests {
         let raw = json!({"id": "v", "type": "table", "configuration": {"date_property_id": "d", "properties": [{"property_id": "t", "visible": true}, {"property_id": "q", "visible": true}]}});
         let v = view(&raw, &names).unwrap();
         let (g, none, mut hosts) = (Group { name: String::new(), entries: vec![sample("a", evil, Some(evil), &[evil])] }, HashSet::new(), Hosts::default());
-        for made in [table(&v, &g, &none, &mut hosts), gallery(&v, &g, &none, &mut hosts), timeline(&v, &g, &none, &mut hosts)] {
+        for made in [table(&v, &g, &none, &mut hosts, ""), gallery(&v, &g, &none, &mut hosts, ""), timeline(&v, &g, &none, &mut hosts, "")] {
             let made = made.into_string();
             assert!(made.contains("&lt;script&gt;") && !made.contains("<script") && !made.contains("onload=\""), "{made}");
         }

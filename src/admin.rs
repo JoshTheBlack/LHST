@@ -10,6 +10,7 @@ use crate::{
     invite::{Invited, Provider},
     logos::{self, Logo},
     pages::{csrf, logo_link, page},
+    pictures::Bucket,
     tmdb::Kind,
     tracker::OTHER,
     vals,
@@ -122,8 +123,24 @@ impl App {
         if !(2000..=2100).contains(&year) {
             return Err(Fail::bad("Please enter the tracker's year."));
         }
+        if self.own() {
+            return self.add_year(by, year).await.map(|_| ());
+        }
         let (name, source) = self.find_database(link).await?;
         connect(self, by, &name, &source, year).await
+    }
+
+    pub async fn rename_tracker(&self, by: &User, id: &str, name: &str) -> Res<()> {
+        let name: String = name.trim().chars().take(100).collect();
+        if name.is_empty() || !self.own() {
+            return Err(Fail::bad("Please enter a name."));
+        }
+        if !self.trackers().await?.iter().any(|t| t.id == id) {
+            return Err(Fail::new(404, "There is no such tracker."));
+        }
+        self.db().run("UPDATE trackers SET name = ? WHERE id = ?", vals![&name, id]).await?;
+        self.record(&by.name, &format!("Renamed a tracker to {name}")).await;
+        Ok(())
     }
 
     pub async fn make_main(&self, id: &str) -> Res<()> {
@@ -138,6 +155,12 @@ impl App {
 
     /// False if there was no such tracker.
     pub async fn disconnect(&self, by: &User, id: &str) -> Res<bool> {
+        if self.own() {
+            let Some(t) = self.trackers().await?.into_iter().find(|t| t.id == id) else { return Ok(false) };
+            if !self.own_titles(&t.source).await?.is_empty() {
+                return Err(Fail::bad("That year still has titles. Remove them first."));
+            }
+        }
         let gone = self.db().run("DELETE FROM trackers WHERE id = ?", vals![id]).await? > 0;
         if gone {
             self.record(&by.name, "Disconnected a tracker").await;
@@ -213,6 +236,7 @@ impl App {
     pub async fn change_setting(&self, by: &User, name: &str, value: &str) -> Res<()> {
         let (name, label) = match name {
             "notion_token" => ("notion_token", "Notion"),
+            "browse_public" if matches!(value, "yes" | "no") => ("browse_public", "public Browse"),
             "tmdb_key" => ("tmdb_key", "TMDB"),
             _ => return Err(Fail::new(404, "There is no such setting.")),
         };
@@ -220,7 +244,23 @@ impl App {
             return Err(Fail::bad("That key can't be saved."));
         }
         self.save_setting(name, value).await?;
-        self.record(&by.name, &format!("Changed the {label} key")).await;
+        self.record(&by.name, &format!("Changed the {label} {}", if name == "browse_public" { "setting" } else { "key" })).await;
+        Ok(())
+    }
+
+    /// Tries the storage out, then uses it for new pictures.
+    pub async fn set_bucket(&self, by: &User, b: Bucket) -> Res<()> {
+        if self.cfg.bucket.is_some() {
+            return Err(Fail::bad("The storage is set by the server's configuration."));
+        }
+        // Pictures already in one bucket couldn't be found in another.
+        let elsewhere = self.bucket().await?.is_some_and(|old| (old.endpoint, old.bucket) != (b.endpoint.clone(), b.bucket.clone()));
+        if elsewhere && self.db().row("SELECT id FROM pictures WHERE place = 's3'", &[]).await?.is_some() {
+            return Err(Fail::bad("There are pictures in the present storage. Bring them back into the database first, then set up the new one."));
+        }
+        b.try_out(&self.storage_http).await?;
+        self.save_setting("s3", &serde_json::to_string(&b).unwrap_or_default()).await?;
+        self.record(&by.name, &format!("Set up picture storage in the bucket “{}”", b.bucket)).await;
         Ok(())
     }
 
@@ -248,6 +288,7 @@ impl App {
                 Fail::new(500, "Everything was copied, but the new address couldn't be saved, so nothing has switched. Check that the data folder is writable.").detail(e)
             })?;
             self.use_db(target);
+            self.find_titles().await?;
         }
         self.record(&by.name, &format!("Copied {copied} records to {engine}")).await;
         Ok(Moved { copied, engine, switched: !pinned })
@@ -403,7 +444,86 @@ pub const STILL_INVITED: &str = "was removed and can't use the app, but their in
 
 // ---- Trackers ----
 
-pub async fn trackers(State(app): AppState, user: User) -> Res<Html<String>> {
+/// The years, once titles are kept in the app.
+async fn years(app: &App, user: &User) -> Res<Html<String>> {
+    let list = app.trackers().await?;
+    let titles = app.all_titles().await?;
+    let next = list.iter().map(|t| t.year + 1).max().unwrap_or(crate::board::today().year() as i64);
+    let thrown = app.trash().await?.len();
+    Ok(page(
+        user,
+        "Trackers",
+        "/admin/trackers",
+        html! {
+            h1 { "Trackers" }
+            p .soft { "One for each year. Titles go to the year they start in, and undated titles go to the main one. Every year shares the same views, which are set up under " a href="/admin/layout" { "Layout" } "." }
+            @if !list.is_empty() {
+                ul .list.panel {
+                    @for t in &list {
+                        @let n = titles.iter().filter(|x| x.source == t.source).count();
+                        li .row {
+                            form .what.inline method="post" { (csrf(user)) input type="hidden" name="id" value=(t.id); input name="name" value=(t.name) required maxlength="100" aria-label={ "Name of the " (t.year) " tracker" }; button name="do" value="rename" { "Rename" } }
+                            small { (t.year) " · " (n) " titles" }
+                            @if t.main { span .tag { "Main" } } @else { (row_button(user, "/admin/trackers", "main", &t.id, "Make main")) }
+                            @if n == 0 { (row_button(user, "/admin/trackers", "remove", &t.id, "Remove")) }
+                        }
+                    }
+                }
+            }
+            div .actions {
+                a .button.main href={ "/admin/trackers/new/" (next) } { "Add " (next) }
+                a .button href="/admin/trash" { "Trash (" (thrown) ")" }
+            }
+        },
+    ))
+}
+
+pub async fn trash(State(app): AppState, Editor(user): Editor) -> Res<Html<String>> {
+    let list = app.trash().await?;
+    let years = app.trackers().await?;
+    Ok(page(
+        &user,
+        "Trash",
+        "/admin/trackers",
+        html! {
+            p .crumb { a href="/admin/trackers" { "← Trackers" } }
+            h1 { "Trash" }
+            @if list.is_empty() { p .empty { "Nothing here. Titles you remove can be restored from this page." } }
+            @else {
+                p .soft { "Removed titles stay here until someone deletes them for good." }
+                ul .list.panel {
+                    @for t in &list {
+                        li .row {
+                            span .what { strong { (t.one("Title")) } small { (t.one("Season")) @if let Some(y) = years.iter().find(|y| y.source == t.source) { " · " (y.year) } " · removed " (date(t.removed)) } }
+                            (row_button(&user, "/admin/trash", "restore", &t.id, "Restore"))
+                            @if user.admin { (row_button(&user, "/admin/trash", "delete", &t.id, "Delete for good")) }
+                        }
+                    }
+                }
+                @if user.admin { details { summary { "Empty the trash" } (row_button(&user, "/admin/trash", "empty", "", "Delete all of these for good")) } }
+            }
+        },
+    ))
+}
+
+pub async fn change_trash(State(app): AppState, s: Submitted) -> Res<Redirect> {
+    let id = s.form.get("id").to_string();
+    match s.form.get("do") {
+        "restore" => {
+            app.restore(&s.user, &id).await?;
+            return Ok(Redirect::to(&format!("/title/{id}")));
+        }
+        "delete" if !id.is_empty() => app.empty_trash(&s.admin()?.user, Some(&id)).await?,
+        "empty" => app.empty_trash(&s.admin()?.user, None).await?,
+        _ => return Err(Fail::bad("The form was not understood.")),
+    };
+    Ok(Redirect::to("/admin/trash"))
+}
+
+pub async fn trackers(State(app): AppState, Editor(user): Editor) -> Res<Html<String>> {
+    if app.own() {
+        return years(&app, &user).await;
+    }
     let list = app.trackers().await?;
     // Connected trackers can still be managed here when Notion can't be reached.
     let available = app.available().await;
@@ -490,6 +610,7 @@ pub async fn change_trackers(State(app): AppState, s: Submitted) -> Res<Redirect
     match s.form.get("do") {
         "add" => app.connect_link(&s.user, s.form.get("link"), s.form.get("year").parse().unwrap_or(0)).await?,
         "main" => app.make_main(id).await?,
+        "rename" => app.rename_tracker(&s.user, id, s.form.get("name")).await?,
         "remove" => {
             app.disconnect(&s.user, id).await?;
         }
@@ -500,7 +621,7 @@ pub async fn change_trackers(State(app): AppState, s: Submitted) -> Res<Redirect
 
 // ---- Logos ----
 
-pub async fn logos(State(app): AppState, user: User) -> Res<Html<String>> {
+pub async fn logos(State(app): AppState, Editor(user): Editor) -> Res<Html<String>> {
     logos_page(&app, &user, None).await
 }
 
@@ -525,7 +646,7 @@ async fn logos_page(app: &App, user: &User, said: Option<&str>) -> Res<Html<Stri
         html! {
             h1 { "Logos" }
             p .soft { "These become the icons on tracker rows. A logo you upload is kept until you remove it. Anything without one gets a logo from TMDB the first time it's used: the streaming service for shows, and the studio for movies." }
-            p .soft { "The list is every Studio/Platform option in your Notion trackers. Add an option there and it appears here." }
+            p .soft { "The list is every Studio/Platform option. Add one " @if app.own() { "under " a href="/admin/layout/fields" { "Layout" } } @else { "to your Notion trackers" } " and it appears here." }
             @if let Some(t) = said { p .notice role="status" { (t) } }
             @if cards.iter().any(logos::Card::missing) {
                 form method="post" action="/admin/logos/fetch" { (csrf(user)) button { "Fetch missing logos" } }
@@ -591,7 +712,7 @@ pub async fn keys(State(app): AppState, Editor(user): Editor) -> Res<Html<String
 /// What to paste to an assistant along with a request. The API's own description has the details.
 fn briefing(app: &App, key: &str) -> String {
     format!(
-        "You can use the Lorehounds Show Tracker for me. It adds shows and movies to our Notion tracker.\n\
+        "You can use the Lorehounds Show Tracker for me. It adds shows and movies to our tracker.\n\
          Instructions: {} (read the description at the top first)\n\
          Send this header with every request: Authorization: Bearer {key}\n\
          Keep the key private, and don't put it in anything you write or publish.",
@@ -673,6 +794,13 @@ pub fn pointer(data_dir: &str) -> String {
 }
 
 pub async fn settings(State(app): AppState, a: Admin) -> Res<Html<String>> {
+    let bucket = app.bucket().await?;
+    let public = app.setting("browse_public").await?.as_deref() != Some("no");
+    let count = |place: &'static str| {
+        let app = app.clone();
+        async move { Ok::<_, Fail>(app.db().rows("SELECT id FROM pictures WHERE place = ?", vals![place]).await?.len()) }
+    };
+    let (in_db, in_s3) = (count("database").await?, count("s3").await?);
     let mut secrets = vec![];
     for (name, label, help) in
         [("notion_token", "Notion key", "From your Notion connection's settings."), ("tmdb_key", "TMDB key", "The long “API Read Access Token”, not the short API key.")]
@@ -700,8 +828,49 @@ pub async fn settings(State(app): AppState, a: Admin) -> Res<Html<String>> {
                 }
             }
             section .panel {
+                h2 { "Titles" small { @if app.own() { "In this app" } @else { "In Notion" } } }
+                @if app.own() {
+                    form .inline method="post" {
+                        (csrf(&a.0))
+                        label .field { span { "Who can open Browse" } select name="value" { option value="yes" { "Everyone" } option value="no" selected[!public] { "Only people who sign in" } } }
+                        button name="do" value="browse_public" { "Save" }
+                    }
+                    p .soft { "Single fields can be hidden from visitors under " a href="/admin/layout/fields" { "Layout" } "." }
+                } @else { p { "You can copy everything out of Notion and keep it here instead." } }
+                p { a .button href="/admin/titles" { @if app.own() { "Where titles live" } @else { "Move out of Notion" } } }
+            }
+            section .panel {
+                h2 { "Pictures" small { @if bucket.is_some() { "S3 storage" } @else { "In the database" } } }
+                @if let Some(b) = &bucket { p { "New artwork and logos go to the bucket “" (b.bucket) "” at " (b.endpoint) "." } }
+                p { (in_db) " in the database, " (in_s3) " in S3 storage." }
+                @if app.cfg.bucket.is_some() { p .soft { "The storage is set by the server's configuration." } }
+                @else {
+                    details open[bucket.is_none()] {
+                        summary { @if bucket.is_some() { "Use different storage" } @else { "Set up S3 storage" } }
+                        p .soft { "Works with Garage, Cloudflare R2, MinIO, AWS and others. The bucket can stay private. Everything here is encrypted, and tried out before it is saved." }
+                        form method="post" {
+                            (csrf(&a.0))
+                            div .grid {
+                                label .field.wide { span { "Address" } input type="url" name="endpoint" required maxlength="300" placeholder="http://garage:3900"; }
+                                label .field { span { "Bucket" } input name="bucket" required maxlength="100"; }
+                                label .field { span { "Region" } input name="region" required maxlength="60" placeholder="garage"; em .hint { "“garage” for Garage, “auto” for R2." } }
+                                label .field { span { "Access key" } input name="key" required maxlength="200" autocomplete="off"; }
+                                label .field { span { "Secret key" } input type="password" name="secret" required maxlength="300" autocomplete="off"; }
+                            }
+                            button name="do" value="s3" { "Check and save" }
+                        }
+                    }
+                }
+                @if bucket.is_some() {
+                    div .actions {
+                        @if in_db > 0 { form method="post" { (csrf(&a.0)) button name="do" value="pictures-out" { "Move " (in_db) " from the database to S3" } } }
+                        @if in_s3 > 0 { form method="post" { (csrf(&a.0)) button .quiet name="do" value="pictures-in" { "Bring them back into the database" } } }
+                    }
+                }
+            }
+            section .panel {
                 h2 { "Storage" small { (app.db().engine) } }
-                p { "The app keeps its people, keys, custom logos and activity here. Shows live only in Notion." }
+                p { @if app.own() { "Everything except pictures is kept here." } @else { "The app keeps its people, keys, custom logos and activity here. Titles are in Notion." } }
                 @if app.cfg.database_url.is_some() {
                     p .soft { "The database is set by the server's configuration. You can copy everything to a new one here, then update DATABASE_URL to start using it." }
                 } @else {
@@ -726,7 +895,17 @@ pub async fn settings(State(app): AppState, a: Admin) -> Res<Html<String>> {
 pub async fn change_settings(State(app): AppState, s: Submitted) -> Res<Response> {
     let s = s.admin()?;
     let url = match s.form.get("do") {
-        name @ ("notion_token" | "tmdb_key") => {
+        "s3" => {
+            let get = |n: &str| s.form.get(n).to_string();
+            app.set_bucket(&s.user, Bucket { endpoint: get("endpoint"), bucket: get("bucket"), region: get("region"), key: get("key"), secret: get("secret") }).await?;
+            return Ok(Redirect::to("/admin/settings").into_response());
+        }
+        way @ ("pictures-out" | "pictures-in") => {
+            let n = app.move_pictures(way == "pictures-out").await?;
+            app.record(&s.user.name, &format!("Moved {n} pictures {}", if way == "pictures-out" { "to S3 storage" } else { "into the database" })).await;
+            return Ok(Redirect::to("/admin/settings").into_response());
+        }
+        name @ ("notion_token" | "tmdb_key" | "browse_public") => {
             app.change_setting(&s.user, name, s.form.get("value")).await?;
             return Ok(Redirect::to("/admin/settings").into_response());
         }
