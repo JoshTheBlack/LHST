@@ -114,6 +114,8 @@ const TABLES: &[Table] = &[
     ("pictures", &[("id", Key), ("mime", Key), ("place", Key), ("data", Text), ("size", Int), ("created", Int)], "PRIMARY KEY (id)"),
     ("video_names", &[("id", Key), ("name", Text), ("channel", Text), ("gone", Int), ("asked", Int)], "PRIMARY KEY (id)"),
     ("activity", &[("id", Key), ("happened", Int), ("who", Key), ("what", Text)], "PRIMARY KEY (id)"),
+    // The values an action changed, for those that changed any. A table of its own, because MySQL can't add a long column to one that has rows.
+    ("activity_changes", &[("id", Key), ("happened", Int), ("data", Text)], "PRIMARY KEY (id)"),
 ];
 
 /// Columns that databases made by earlier versions don't have yet, with the value for existing rows.

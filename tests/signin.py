@@ -325,6 +325,7 @@ check("a key can't lock its owner out", api("DELETE", "people/" + me).status_cod
 check("the API can remove people", api("DELETE", "people/" + who["id"]).json() == {"warning": None} and row(who["id"]) is None)
 check("secrets are never listed", set(api("GET", "settings").json()["keys"][0]) == {"name", "saved", "pinned"} and api("PUT", "settings/app_key", json={"value": "x"}).status_code == 404)
 check("a caller can't choose a file", api("POST", "storage", json={"url": "sqlite:///data/x.db"}).status_code == 400)
+check("edits keep the values before and after", any(c.get("before") is not None and c["after"] == "Changed once" for x in api("GET", "activity").json() for c in x["changes"] if c["field"] == "Logline") and "Changed once" in a.get(APP + "/admin/activity").text)
 check("API changes are logged", any("via@example.com" in x["what"] for x in api("GET", "activity").json()))
 if INVITES:
     r = api("POST", "people", json={"email": "link@example.com", "invite": "link"}).json()

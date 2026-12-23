@@ -9,6 +9,7 @@
 
 use crate::{
     App,
+    activity::{Change, differences},
     auth::{User, now},
     board::{Block, pictures_in, player, sorted_out},
     db::{int, text},
@@ -19,6 +20,7 @@ use crate::{
     model::{Field, Run},
     notion::{MISSING, plain},
     pictures::id_in,
+    run::whole,
     store::{Column, Kept, Title, at},
     tmdb::{list, s},
     tracker::{CHUNK, Content, Tracker, cleared, property, video_block},
@@ -573,6 +575,7 @@ impl App {
         };
 
         let Some(mut x) = self.find_title(&l.title).await?.filter(|x| x.removed == 0) else { return Ok(l) };
+        let before = x.clone();
         let (mut taken, mut kept) = (vec![], vec![]);
         let mut touched = false;
         if l.source != t.source {
@@ -644,10 +647,17 @@ impl App {
             self.save_title(&x).await?;
         }
         if !taken.is_empty() {
-            self.record(NOTION, &format!("Edited “{}” in {}: {}", x.one("Title"), t.name, taken.join(", "))).await;
+            self.record_changes(NOTION, &format!("Edited “{}” in {}: {}", x.one("Title"), t.name, taken.join(", ")), &differences(&before, &x)).await;
         }
         if !kept.is_empty() {
-            self.record(NOTION, &format!("“{}” changed in both places, so the app's version stays: {}", x.one("Title"), kept.join(", "))).await;
+            let changes: Vec<Change> = kept
+                .iter()
+                .map(|n| match *n {
+                    "artwork" => Change::between("Artwork", x.cover.clone(), l.theirs.cover.clone(), "Notion"),
+                    n => Change::between(n, whole(x.data.get(n)), whole(there.get(n)), "Notion"),
+                })
+                .collect();
+            self.record_changes(NOTION, &format!("“{}” changed in both places, so the app's version stays: {}", x.one("Title"), kept.join(", ")), &changes).await;
         }
         Ok(l)
     }

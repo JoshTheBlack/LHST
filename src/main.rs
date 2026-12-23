@@ -121,9 +121,23 @@ impl App {
 
     /// The log is a convenience, so failing to write it never fails the action itself.
     pub async fn record(&self, who: &str, what: &str) {
+        self.record_changes(who, what, &[]).await;
+    }
+
+    /// Also keeps the values, so it can be seen later what was there before.
+    pub async fn record_changes(&self, who: &str, what: &str, changes: &[activity::Change]) {
         let db = self.db();
-        let _ = db.run("DELETE FROM activity WHERE happened < ?", vals![now() - 180 * 86400]).await;
-        if let Err(e) = db.run("INSERT INTO activity (id, happened, who, what) VALUES (?, ?, ?, ?)", vals![crypto::id(), now(), who, what]).await {
+        let (id, when) = (crypto::id(), now());
+        let _ = db.run("DELETE FROM activity WHERE happened < ?", vals![when - 180 * 86400]).await;
+        let _ = db.run("DELETE FROM activity_changes WHERE happened < ?", vals![when - 180 * 86400]).await;
+        let saved = async {
+            if !changes.is_empty() {
+                let data = serde_json::to_string(changes).unwrap_or_default();
+                db.run("INSERT INTO activity_changes (id, happened, data) VALUES (?, ?, ?)", vals![&id, when, data]).await?;
+            }
+            db.run("INSERT INTO activity (id, happened, who, what) VALUES (?, ?, ?, ?)", vals![&id, when, who, what]).await
+        };
+        if let Err(e) = saved.await {
             e.log();
         }
     }

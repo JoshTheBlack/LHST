@@ -2,12 +2,15 @@
 
 use crate::{
     App,
+    activity::{self, differences},
     auth::{Fields, Submitted, User},
     board::{self, Mode, words},
     error::{Fail, Res},
     logos::{self, Logo},
     model::{Cell, Entry, Field},
     pages::{art_picker, cover_of, csrf, input, thumbnail, values, video_list},
+    run::whole,
+    store::Kept,
     tmdb::{Kind, list, s},
     tracker::{Content, MAX_VIDEOS, OTHER, Tracker, Values, Video, cleared, property, video_block, videos, web_link, youtube_key},
     vals,
@@ -210,6 +213,7 @@ impl App {
         }
         if self.own() {
             let mut k = self.own_title(&e.row.page_id).await?;
+            let before = k.clone();
             for (name, v) in &new_values {
                 k.set(name, v);
                 k.settled_by_hand(name);
@@ -229,7 +233,7 @@ impl App {
                 k.icon.clear();
             }
             self.save_title(&k).await?;
-            self.record(&user.name, &format!("Edited “{}” in {}: {}", e.row.title, t.name, changed.join(", "))).await;
+            self.record_changes(&user.name, &format!("Edited “{}” in {}: {}", e.row.title, t.name, changed.join(", ")), &differences(&before, &k)).await;
             if ["Air Dates", "Category"].iter().any(|f| new_values.contains_key(*f)) {
                 self.spread(user, &k.id).await?;
             }
@@ -263,7 +267,12 @@ impl App {
         self.rows.lock().await.remove(&t.source);
         self.pages.lock().await.remove(&e.row.page_id);
         if made.is_ok() {
-            self.record(&user.name, &format!("Edited “{}” in {}: {}", e.row.title, t.name, changed.join(", "))).await;
+            let value = |v: Option<&Content>| whole(v.cloned().map(Kept::Plain).as_ref());
+            let mut changes: Vec<activity::Change> = new_values.iter().map(|(n, v)| activity::Change::made(n, value(now.get(n)), value(Some(v)))).collect();
+            if let Some(c) = body.get("cover") {
+                changes.push(activity::Change::made("Artwork", e.cover.clone().unwrap_or_default(), s(&c["external"]["url"]).unwrap_or_default()));
+            }
+            self.record_changes(&user.name, &format!("Edited “{}” in {}: {}", e.row.title, t.name, changed.join(", ")), &changes).await;
         }
         made
     }

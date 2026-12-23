@@ -5,6 +5,7 @@
 
 use crate::{
     App,
+    activity::{Change, differences},
     auth::{Editor, Submitted, User, now},
     board::{Mode, dated, title_address, title_view, today},
     db::{int, text},
@@ -12,8 +13,8 @@ use crate::{
     error::{Fail, Res},
     model::{Cell, Run},
     pages::{allow_image, csrf, page, thumbnail},
-    run::FILED,
-    store::{Episode, Title, clock},
+    run::{FILED, whole},
+    store::{Episode, Kept, Title, clock},
     tmdb::{Kind, is_image_path, list, s},
     tracker::{Content, Tracker, Values, web_link, youtube_key},
     vals,
@@ -391,10 +392,13 @@ impl App {
         if let Some(gone) = accept.iter().find(|f| !t.updates.contains_key(*f)) {
             return Err(Fail::new(409, format!("There is no update waiting for “{gone}”. Someone may have dealt with it already.")));
         }
+        let before = t.clone();
+        let (mut turned_down, mut matched) = (vec![], None);
         let mut done = Values::new();
         for f in accept {
             if let Some(v) = t.updates.remove(f) {
                 if f == MATCH {
+                    matched = Some(Change::made(MATCH, String::new(), flat(Some(&v))));
                     if let Some(item) = item_at(&flat(Some(&v)), &t.one("Season")) {
                         (t.item, t.checked) = (item, 0);
                     }
@@ -409,6 +413,7 @@ impl App {
         }
         for f in dismiss {
             if let Some(mut v) = t.updates.remove(f) {
+                turned_down.push(Change::between(f, whole(t.data.get(f)), whole(Some(&Kept::Plain(v.clone()))), "TMDB"));
                 if let (MATCH, Some(before)) = (f.as_str(), t.ignored.get(f)) {
                     v = Content::One(format!("{} {}", flat(Some(before)), flat(Some(&v))));
                 }
@@ -429,6 +434,8 @@ impl App {
         let have = t.values();
         t.updates.retain(|n, v| flat(have.get(n)) != flat(Some(v)));
         self.save_title(&t).await?;
+        let mut changes = differences(&before, &t);
+        changes.extend(matched);
         if done.contains_key("Air Dates") {
             self.spread(by, id).await?;
         }
@@ -439,9 +446,10 @@ impl App {
         }
         self.waiting().await?;
         if !accept.is_empty() {
-            self.record(&by.name, &format!("Accepted TMDB's {} for “{}”", accept.join(", "), t.one("Title"))).await;
-        } else if !dismiss.is_empty() {
-            self.record(&by.name, &format!("Dismissed TMDB's {} for “{}”", dismiss.join(", "), t.one("Title"))).await;
+            self.record_changes(&by.name, &format!("Accepted TMDB's {} for “{}”", accept.join(", "), t.one("Title")), &changes).await;
+        }
+        if !turned_down.is_empty() {
+            self.record_changes(&by.name, &format!("Dismissed TMDB's {} for “{}”", dismiss.join(", "), t.one("Title")), &turned_down).await;
         }
         Ok(())
     }
@@ -517,7 +525,7 @@ impl App {
 
     /// Titles of YouTube videos, asking YouTube only about those it hasn't been asked about lately. Any it
     /// doesn't answer for are left out, because a name is never worth failing a page over.
-    async fn clips(&self, keys: BTreeSet<String>) -> Res<BTreeMap<String, Clip>> {
+    pub async fn clips(&self, keys: BTreeSet<String>) -> Res<BTreeMap<String, Clip>> {
         // Video IDs that differ only in case are different videos, which not every database can tell apart.
         let id = |key: &str| crate::crypto::hash(key);
         let known = self.db().rows("SELECT id, name, channel, gone, asked FROM video_names", &[]).await?;
@@ -660,12 +668,16 @@ pub struct Which {
     title: String,
 }
 
-/// A trailer as its picture, its title on YouTube and a link to watch it.
 fn trailer(v: Option<&Content>, clip: Option<&Clip>) -> Markup {
     let Some(Content::One(link)) = v.filter(|v| !flat(Some(v)).is_empty()) else { return value("Trailer", None) };
     if web_link(link, false).is_err() {
         return value("Trailer", v);
     }
+    watch(link, clip)
+}
+
+/// A video as its picture, its title on YouTube and a link to watch it.
+pub fn watch(link: &str, clip: Option<&Clip>) -> Markup {
     html! {
         a .clip href=(link) target="_blank" rel="noopener noreferrer" title="Watch it in a new tab" {
             (thumbnail(link))
@@ -678,6 +690,11 @@ fn trailer(v: Option<&Content>, clip: Option<&Clip>) -> Markup {
             }
         }
     }
+}
+
+/// Both values side by side, laid out like the activity list. The styles bring out whichever the tick box picks.
+fn choice(now: Markup, new: Markup) -> Markup {
+    html! { span .compare { span .now { small { "Now" } (now) } span .new { small { "From TMDB" } (new) } } }
 }
 
 pub async fn updates(State(app): State<Arc<App>>, Editor(user): Editor, Query(q): Query<Which>) -> Res<Response> {
@@ -709,11 +726,9 @@ pub async fn updates(State(app): State<Arc<App>>, Editor(user): Editor, Query(q)
                                 input type="hidden" name="offered" value=(o.field);
                                 span .name { (o.field) @if o.by_hand { small { "Set by an editor" } } }
                                 @if o.field == "Trailer" {
-                                    span .from { (trailer(o.now.as_ref(), o.now_video.as_ref())) }
-                                    span .to { (trailer(Some(&o.new), o.new_video.as_ref())) }
+                                    (choice(trailer(o.now.as_ref(), o.now_video.as_ref()), trailer(Some(&o.new), o.new_video.as_ref())))
                                 } @else {
-                                    span .from { (value(&o.field, o.now.as_ref())) }
-                                    span .to { (value(&o.field, Some(&o.new))) }
+                                    (choice(value(&o.field, o.now.as_ref()), value(&o.field, Some(&o.new))))
                                 }
                             }
                         }

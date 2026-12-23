@@ -6,6 +6,7 @@
 
 use crate::{
     App,
+    activity::Change,
     auth::{User, now},
     crypto,
     db::{int, text},
@@ -33,8 +34,10 @@ fn shared<V: Clone>(mine: &BTreeMap<String, V>, theirs: &BTreeMap<String, V>) ->
     theirs.chain(mine).map(|(k, v)| (k.clone(), v.clone())).collect()
 }
 
-fn whole(v: Option<&Kept>) -> String {
+/// A value the way the activity list shows it.
+pub fn whole(v: Option<&Kept>) -> String {
     match v {
+        Some(Kept::Plain(Content::Many(v))) => v.join(", "),
         Some(Kept::Plain(Content::Range { start, end })) => end.as_ref().map_or(start.clone(), |e| format!("{start} to {e}")),
         Some(Kept::Plain(c)) => flat(Some(c)),
         Some(Kept::Rich(r)) => r.iter().map(|r| r.text.as_str()).collect(),
@@ -120,7 +123,7 @@ impl Title {
     }
 
     /// Fills this one's blanks from the other and returns what the other had that is lost: field, value kept, value replaced.
-    fn absorb(&mut self, other: &Title) -> Vec<(String, String, String)> {
+    fn absorb(&mut self, other: &Title) -> Vec<Change> {
         let mut lost = vec![];
         for (name, theirs) in other.data.iter().filter(|(n, _)| !filed(n)) {
             let (kept, gone) = (whole(self.data.get(name)), whole(Some(theirs)));
@@ -130,20 +133,20 @@ impl Title {
                     self.by_hand.push(name.clone());
                 }
             } else if kept != gone {
-                lost.push((name.clone(), kept, gone));
+                lost.push(Change::between(name, kept, gone, ""));
             }
         }
         for (name, mine, theirs) in [("Artwork", &mut self.cover, &other.cover), ("Icon", &mut self.icon, &other.icon)] {
             if mine.is_empty() {
                 mine.clone_from(theirs);
             } else if !theirs.is_empty() && mine != theirs {
-                lost.push((name.into(), mine.clone(), theirs.clone()));
+                lost.push(Change::between(name, mine.clone(), theirs.clone(), ""));
             }
         }
         if self.videos.is_empty() {
             self.videos.clone_from(&other.videos);
         } else if !other.videos.is_empty() && self.videos != other.videos {
-            lost.push(("Videos".into(), self.videos.join(", "), other.videos.join(", ")));
+            lost.push(Change::between("Videos", self.videos.join("\n"), other.videos.join("\n"), ""));
         }
         if self.item.is_empty() {
             self.item.clone_from(&other.item);
@@ -180,6 +183,7 @@ pub struct Happened {
     pub what: String,
     /// The title in the trash that this action put there.
     pub restores: Option<String>,
+    pub changes: Vec<Change>,
 }
 
 /// The ID at the end of an entry about a removal. Other entries can end in an ID too, such as those about adding a title.
@@ -301,14 +305,15 @@ impl App {
     /// The latest actions, newest first, with the title each removal can still bring back.
     pub async fn activity(&self) -> Res<Vec<Happened>> {
         let mut gone: HashSet<String> = if self.own() { self.trash().await?.into_iter().map(|t| t.id).collect() } else { HashSet::new() };
-        let rows = self.db().rows("SELECT happened, who, what FROM activity ORDER BY happened DESC LIMIT 200", &[]).await?;
+        let rows =
+            self.db().rows("SELECT a.happened, a.who, a.what, c.data FROM activity a LEFT JOIN activity_changes c ON c.id = a.id ORDER BY a.happened DESC LIMIT 200", &[]).await?;
         Ok(rows
             .iter()
             .map(|r| {
                 let what = text(r, "what");
                 // Taken out of the set once used, so a title that was removed twice is offered at its latest removal only.
                 let restores = removal(&what).and_then(|id| gone.take(id));
-                Happened { at: int(r, "happened"), who: text(r, "who"), what, restores }
+                Happened { at: int(r, "happened"), who: text(r, "who"), what, restores, changes: serde_json::from_str(&text(r, "data")).unwrap_or_default() }
             })
             .collect())
     }
@@ -433,16 +438,14 @@ impl App {
             let listed = listed.iter().map(i64::to_string).collect::<Vec<_>>().join(" and ");
             let mut lost = vec![];
             for other in &rows[1..] {
-                lost.extend(best.absorb(other).into_iter().map(|l| (l, year(other))));
+                let from = year(other).map(|y| y.to_string()).unwrap_or_default();
+                lost.extend(best.absorb(other).into_iter().map(|c| Change { from: from.clone(), ..c }));
                 self.db().run("UPDATE titles SET run = ? WHERE id = ?", vals![&best.run, &other.id]).await?;
             }
             best.updates.retain(|k, _| !filed(k));
             self.save_title(&best).await?;
             let name = best.one("Title");
-            self.record(APP, &format!("Joined “{name}” in {listed}, so changing it in one changes it in both")).await;
-            for ((field, kept, gone), from) in lost {
-                self.record(APP, &format!("“{name}”: {field} differed. Kept “{kept}” and replaced “{gone}” from {}", from.unwrap_or_default())).await;
-            }
+            self.record_changes(APP, &format!("Joined “{name}” in {listed}, so changing it in one changes it in both"), &lost).await;
         }
         Ok(())
     }
@@ -513,7 +516,7 @@ mod tests {
         b.cover = "https://a.test/1.jpg".into();
         b.set("Quarter", &Content::One("Q1".into()));
         let lost = a.absorb(&b);
-        assert_eq!(lost, [("Air Dates".to_string(), "2026-12-02 to 2027-02-03".to_string(), "2026-12-01 to 2027-02-02".to_string())]);
+        assert_eq!(lost, [Change::between("Air Dates", "2026-12-02 to 2027-02-03".into(), "2026-12-01 to 2027-02-02".into(), "")]);
         assert_eq!((a.one("Logline"), a.cover.as_str(), a.one("Quarter")), ("Only here".into(), "https://a.test/1.jpg", "Q4".into()));
     }
 
