@@ -1192,11 +1192,6 @@ fn drawn(v: &View, groups: &[Group], have: &HashSet<String>, hosts: &mut Hosts, 
                         @let starts = Date::new(y as i16, q * 3 - 2, 1).unwrap_or_else(|_| today());
                         @if reached(starts) { a href="#titles" data-go=(starts) { "Q" (q) } } @else { span .off title="Nothing starts this late" { "Q" (q) } }
                     }
-                    // Zooming happens in the browser, so its buttons only appear once the script is there.
-                    span .zoom hidden {
-                        button type="button" data-zoom="out" title="Zoom out (or scroll over the timeline)" aria-label="Zoom out" { "−" }
-                        button type="button" data-zoom="in" title="Zoom in (or scroll over the timeline)" aria-label="Zoom in" { "+" }
-                    }
                 }
             }
             @for (g, (picture, _)) in groups.iter().zip(&drawn) { div .part { @if v.group_by.is_some() { h2 .split { (g.name) } } (picture) } }

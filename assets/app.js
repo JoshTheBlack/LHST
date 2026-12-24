@@ -131,7 +131,7 @@ const timelines = [...document.querySelectorAll("#titles .timeline")].map((el) =
 });
 if (timelines.length) {
   const LANE = 38; // The height of a row, as drawn by the server.
-  const buttons = document.querySelector(".jump .zoom");
+  const jump = document.querySelector("#titles .jump");
   let zoom = 1;
   // Zoomed out all the way, the whole timeline fits.
   const least = () => Math.min(1, ...timelines.map((t) => t.el.clientWidth / t.width));
@@ -171,8 +171,6 @@ if (timelines.length) {
       t.el.scrollLeft = day * to - beside;
     }
     zoom = to;
-    buttons.querySelector("[data-zoom=out]").disabled = zoom <= least() + 0.001;
-    buttons.querySelector("[data-zoom=in]").disabled = zoom >= MOST;
     try {
       localStorage.setItem("zoom", zoom);
     } catch {
@@ -189,12 +187,13 @@ if (timelines.length) {
       const rows = t.bars.filter((b) => !b.a.classList.contains("unmatched"));
       // Today shows what is still running, and a quarter what starts in it.
       const row = rows.findIndex((b) => (where === "now" ? b.x + b.width >= x : b.x >= x));
-      t.el.scrollTo({ left: x * zoom - (where === "now" ? t.el.clientWidth / 3 : 8), top: (row < 0 ? rows.length : row) * LANE, behavior });
+      // On a full screen the links lie over the canvas, and a quarter shouldn't start underneath them.
+      const over = t.el.contains(jump) ? jump.getBoundingClientRect().right : 0;
+      const room = over && over < t.el.clientWidth / 3 ? over + 12 : 8;
+      t.el.scrollTo({ left: x * zoom - (where === "now" ? t.el.clientWidth / 3 : room), top: (row < 0 ? rows.length : row) * LANE, behavior });
     }
   };
 
-  buttons.hidden = false;
-  buttons.addEventListener("click", (e) => e.target.dataset.zoom && apply(e.target.dataset.zoom === "in" ? zoom * 1.5 : zoom / 1.5));
   for (const a of document.querySelectorAll(".jump a[data-go]")) {
     a.addEventListener("click", (e) => {
       e.preventDefault();
@@ -218,6 +217,25 @@ if (timelines.length) {
       place = e.clientX;
     }, { passive: false });
 
+    el.addEventListener("keydown", (e) => {
+      const by = { "+": 1.5, "=": 1.5, "-": 1 / 1.5 }[e.key];
+      if (!by || e.ctrlKey || e.metaKey || e.altKey) return;
+      e.preventDefault();
+      apply(zoom * by);
+    });
+
+    // Two fingers zoom the canvas and not the page. One finger scrolls it, which the browser does.
+    let apart = 0;
+    const gap = ([a, b]) => Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+    el.addEventListener("touchstart", (e) => (apart = e.touches.length === 2 ? gap(e.touches) : 0), { passive: true });
+    el.addEventListener("touchmove", (e) => {
+      if (e.touches.length !== 2 || !apart) return;
+      e.preventDefault();
+      const now = gap(e.touches);
+      apply(zoom * (now / apart), (e.touches[0].clientX + e.touches[1].clientX) / 2);
+      apart = now;
+    }, { passive: false });
+
     // Dragging works from a title too, because they fill most of the canvas. Touch already scrolls this way.
     let held = null;
     let dragged = false;
@@ -225,7 +243,7 @@ if (timelines.length) {
       dragged = false;
       const box = el.getBoundingClientRect();
       const onScrollbar = e.clientX > box.left + el.clientLeft + el.clientWidth || e.clientY > box.top + el.clientTop + el.clientHeight;
-      if (e.pointerType === "touch" || e.button !== 0 || onScrollbar) return;
+      if (e.pointerType === "touch" || e.button !== 0 || onScrollbar || e.target.closest(".jump")) return;
       held = { x: e.clientX, y: e.clientY, left: el.scrollLeft, top: el.scrollTop };
     });
     el.addEventListener("pointermove", (e) => {
@@ -263,7 +281,7 @@ if (timelines.length) {
     let size = [el.clientWidth, el.clientHeight];
     let kept = null;
     el.addEventListener("dblclick", (e) => {
-      if (e.target.closest("a")) return;
+      if (e.target.closest("a, .jump")) return;
       size = [el.clientWidth, el.clientHeight];
       // Kept from before, because near an edge the browser moves the canvas when its size changes.
       kept = middle();
@@ -272,6 +290,8 @@ if (timelines.length) {
     });
     el.addEventListener("fullscreenchange", () => {
       const [x, y] = kept || middle();
+      // Only what is inside the canvas is shown on a full screen.
+      if (jump) (document.fullscreenElement === el ? el : document.getElementById("titles")).prepend(jump);
       kept = null;
       size = [el.clientWidth, el.clientHeight];
       el.scrollTo({ left: x - size[0] / 2, top: y - size[1] / 2, behavior: "instant" });
