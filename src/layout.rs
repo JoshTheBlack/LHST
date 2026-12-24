@@ -6,8 +6,7 @@
 use crate::{
     App,
     auth::{Editor, Fields, Submitted, User},
-    board::{self, Filter, Shown, Sort, View, normal_width},
-    crypto,
+    board, crypto,
     db::text,
     error::{Fail, Res},
     model::{Entry, Tag},
@@ -15,6 +14,7 @@ use crate::{
     store::{Column, FACTS, FROM_TMDB, Kept},
     tracker::Content,
     vals,
+    view::{Filter, Shown, Sort, View, normal_width},
 };
 use axum::{
     extract::{Path, State},
@@ -557,7 +557,7 @@ pub async fn view(State(app): AppState, Editor(user): Editor, Path(id): Path<Str
             form method="post" .danger { (csrf(&user)) details { summary { "Delete this view" } p .soft { "Only the view goes. Its titles stay." } button name="do" value="delete" { "Delete “" (v.name) "”" } } }
         },
     );
-    board::with_all_artwork(&app, page).await
+    crate::draw::with_all_artwork(&app, page).await
 }
 
 /// Reads a view back from the form. Names that belong together arrive one after another, in the order on screen.
@@ -677,7 +677,7 @@ pub async fn title_page(State(app): AppState, Editor(user): Editor) -> Res<Respo
             (picker(&groups))
         },
     );
-    board::with_all_artwork(&app, page).await
+    crate::draw::with_all_artwork(&app, page).await
 }
 
 fn read_page(f: &Fields) -> Vec<Piece> {

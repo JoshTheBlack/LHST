@@ -456,7 +456,7 @@ pub const STILL_INVITED: &str = "was removed and can't use the app, but their in
 async fn years(app: &App, user: &User) -> Res<Html<String>> {
     let list = app.trackers().await?;
     let titles = app.all_titles().await?;
-    let next = list.iter().map(|t| t.year + 1).max().unwrap_or(crate::board::today().year() as i64);
+    let next = list.iter().map(|t| t.year + 1).max().unwrap_or(crate::dates::today().year() as i64);
     let thrown = app.thrown().await?.len();
     Ok(page(
         user,

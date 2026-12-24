@@ -325,7 +325,7 @@ impl App {
     /// Whether a year without a tracker gets one as soon as a title needs it. While Notion is in use a new
     /// year has to be set up there first, and years far away are more likely a slip than a plan.
     pub async fn makes_year(&self, year: i64) -> Res<bool> {
-        let this = crate::board::today().year() as i64;
+        let this = crate::dates::today().year() as i64;
         Ok(self.own() && (this..=this + 2).contains(&year) && !self.in_step().await? && !self.trackers().await?.is_empty())
     }
 

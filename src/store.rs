@@ -6,7 +6,6 @@
 use crate::{
     App,
     auth::{User, now},
-    board::{Group, View},
     crypto,
     db::{Val, int, json, parsed, text},
     edit::flat,
@@ -16,6 +15,7 @@ use crate::{
     tmdb::Kind,
     tracker::{Content, Tracker, Values, quarter_year, week_day},
     vals,
+    view::{Group, View},
 };
 use serde::{Deserialize, Serialize};
 use sqlx::any::AnyRow;
@@ -45,7 +45,7 @@ pub struct Column {
     #[serde(default)]
     pub options: Vec<Tag>,
     /// Whether people who aren't signed in see it.
-    #[serde(default = "crate::board::yes")]
+    #[serde(default = "crate::view::yes")]
     pub public: bool,
 }
 
@@ -283,7 +283,7 @@ impl Title {
 /// A date and Eastern time together, with the right offset for that day of the year.
 pub fn at(date: &str, time: &str) -> Option<String> {
     let when = format!("{date}T{time}:00").parse::<jiff::civil::DateTime>().ok()?;
-    let zone = crate::board::eastern();
+    let zone = crate::dates::eastern();
     let seconds = zone.to_offset(zone.to_timestamp(when).ok()?).seconds();
     Some(format!("{when}{}{:02}:{:02}", if seconds < 0 { '-' } else { '+' }, seconds.abs() / 3600, seconds.abs() / 60 % 60))
 }
@@ -468,7 +468,7 @@ pub fn passes(v: &View, e: &Entry) -> bool {
     v.filters.iter().all(|f| {
         let has: Vec<String> = match e.cell(&f.field) {
             Some(Cell::Tags(t)) => t.iter().map(|t| t.name.clone()).collect(),
-            Some(c) => vec![crate::board::words(c)],
+            Some(c) => vec![crate::view::words(c)],
             None => vec![String::new()],
         };
         // "Anything" is written as a filter with no choices, which keeps every title.
@@ -485,7 +485,7 @@ fn place(e: &Entry, field: &str, options: &HashMap<String, Vec<String>>) -> (boo
             (false, options.get(field).and_then(|o| o.iter().position(|o| o == first)).unwrap_or(usize::MAX), first.to_lowercase())
         }
         Some(Cell::Dates { start, .. }) => (false, 0, start.clone()),
-        Some(c) => (false, 0, crate::board::words(c).to_lowercase()),
+        Some(c) => (false, 0, crate::view::words(c).to_lowercase()),
     }
 }
 
@@ -502,7 +502,7 @@ pub fn arranged(v: &View, options: &HashMap<String, Vec<String>>, entries: &[Ent
         (a.row.title.to_lowercase(), &a.row.season).cmp(&(b.row.title.to_lowercase(), &b.row.season))
     });
     let order: Vec<String> = rows.iter().map(|e| e.row.page_id.clone()).collect();
-    crate::board::grouped(v, options, entries, &order)
+    crate::view::grouped(v, options, entries, &order)
 }
 
 impl App {

@@ -5,7 +5,7 @@ use crate::{
     App,
     admin::row_button,
     auth::Admin,
-    board::{dated, eastern},
+    dates::{dated, eastern},
     error::Res,
     pages::{allow_image, page},
     refresh::{Clip, watch},

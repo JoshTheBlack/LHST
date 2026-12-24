@@ -4,8 +4,8 @@
 use crate::{
     App, Outside,
     auth::{Editor, Fields, Submitted, User, Visitor},
-    board::today,
     crypto,
+    dates::today,
     error::{Fail, Res},
     logos::Logo,
     model::{Field, Row},

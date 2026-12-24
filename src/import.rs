@@ -7,7 +7,6 @@
 use crate::{
     App,
     auth::{Admin, Submitted, User, now},
-    board::{self, Filter, Sort, View, decoded},
     db::text,
     error::{Fail, Res},
     logos::{self, Logo},
@@ -18,6 +17,7 @@ use crate::{
     sync::{Link, Report, Side},
     tmdb::{list, s},
     tracker::{Content, OTHER},
+    view::{Filter, Sort, View, decoded},
 };
 use axum::{
     extract::State,
@@ -233,7 +233,7 @@ impl App {
                 if raw["data_source_id"].as_str().is_some_and(|x| x != t.source) {
                     continue;
                 }
-                let Some(mut v) = board::view(&raw, &names) else { continue };
+                let Some(mut v) = crate::view::view(&raw, &names) else { continue };
                 // The same views exist on every year, and here one set serves them all.
                 if views.iter().any(|o| o.name == v.name) {
                     continue;
@@ -440,7 +440,7 @@ fn in_step(user: &User, r: &Report) -> Markup {
                     ul { @for w in r.waiting.iter().take(50) { li { a href={ "/title/" (w.page_id) } { (w.title) } @if let Some(y) = &w.why { ": " (y) } } } }
                 }
             }
-            p .soft { @if let Some(l) = &r.last { "Last read " (board::dated(l)) "." } @else { "Not read since the app started." } }
+            p .soft { @if let Some(l) = &r.last { "Last read " (crate::dates::dated(l)) "." } @else { "Not read since the app started." } }
             form method="post" {
                 (csrf(user))
                 button name="do" value="sync" { "Check Notion now" }

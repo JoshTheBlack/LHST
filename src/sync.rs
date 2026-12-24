@@ -11,7 +11,7 @@ use crate::{
     App,
     activity::{Change, differences},
     auth::{User, now},
-    board::{Block, pictures_in, player, sorted_out},
+    blocks::{Block, pictures_in, player, sorted_out},
     db::{self, Val, int, parsed, text},
     edit::{flat, same_video},
     error::{Fail, Res, Why},

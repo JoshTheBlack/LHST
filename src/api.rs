@@ -7,7 +7,6 @@ use crate::{
     App,
     admin::{Invitation, STILL_INVITED},
     auth::{FullKey, KeyUser, now},
-    board::{Group, View},
     db::{int, text},
     edit::{Change, Suggestions},
     error::Fail,
@@ -22,6 +21,7 @@ use crate::{
     sync::Report,
     tmdb::{Hit, Kind, Season},
     tracker::{Added, AlsoAdded, Draft, NewEntry, Tracker, Values},
+    view::{Group, View},
 };
 use axum::{
     Json,

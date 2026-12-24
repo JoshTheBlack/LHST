@@ -7,7 +7,8 @@ use crate::{
     App,
     activity::{Change, differences},
     auth::{Editor, Submitted, User, now},
-    board::{Mode, dated, title_address, title_view, today},
+    board::{Mode, title_address, title_view},
+    dates::{dated, today},
     db::{int, text},
     edit::flat,
     error::{Fail, Res},
@@ -633,7 +634,7 @@ fn eastern_time(e: &Value, starts: Date) -> Option<String> {
     // Without a time of its own, TVmaze's moment is just noon.
     s(&e["airtime"])?;
     let at: jiff::Timestamp = e["airstamp"].as_str()?.parse().ok()?;
-    let here = crate::board::eastern().to_datetime(at);
+    let here = crate::dates::eastern().to_datetime(at);
     (here.date() == starts).then(|| here.strftime("%H:%M").to_string())
 }
 
@@ -876,7 +877,7 @@ mod tests {
             "next_episode_to_air": {"air_date": "2027-01-20", "season_number": 2}});
         let season = json!({"season_number": 2, "episodes": [{"episode_number": 1, "runtime": 61, "episode_type": "finale"}], "credits": {"cast": [{"name": "C"}]}});
         let f = facts(Kind::Tv, &d, &season);
-        let text = |n: &str| crate::board::words(&f[n]);
+        let text = |n: &str| crate::view::words(&f[n]);
         assert_eq!(
             (text("Status"), text("Created By"), text("Cast"), text("Runtime"), text("Age Rating")),
             ("Returning".into(), "A, B".into(), "C".into(), "1h 01m an episode".into(), "TV-MA".into())

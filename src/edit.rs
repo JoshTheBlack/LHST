@@ -4,7 +4,7 @@ use crate::{
     App,
     activity::{self, differences},
     auth::{Fields, Submitted, User},
-    board::{self, Mode, words},
+    board::{self, Mode},
     error::{Fail, Res},
     logos::{self, Logo},
     model::{Cell, Entry, Field},
@@ -14,6 +14,7 @@ use crate::{
     tmdb::{Item, Kind, list, s},
     tracker::{Content, MAX_VIDEOS, OTHER, Tracker, Values, Video, cleared, property, video_block, videos, web_link, youtube_key},
     vals,
+    view::words,
 };
 use axum::{
     extract::{Path, State},

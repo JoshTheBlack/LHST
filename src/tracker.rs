@@ -634,7 +634,7 @@ impl App {
             set("Week Day", plan.as_ref().map_or(if unlisted { "" } else { "TBD" }.into(), |p| p.week_day.clone()));
             set("Initial Episode Release", plan.as_ref().map_or("TBD".into(), |p| p.initial.clone()));
             note("Air Dates", plan.as_ref().and_then(|p| p.note).unwrap_or("TMDB dates can be a day off from US air dates."));
-            if eps.len() == 1 && plan.as_ref().is_some_and(|p| p.start > crate::board::today()) {
+            if eps.len() == 1 && plan.as_ref().is_some_and(|p| p.start > crate::dates::today()) {
                 note("Total Episodes", "TMDB lists only one episode so far. If there will be more, choose TBD and check the end date.");
             }
             range = plan.map(|p| (p.start, p.end));
