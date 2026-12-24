@@ -309,6 +309,7 @@ a.card.later { background: #26474c; }
 .browse #titles .timeline { max-height: max(20rem, calc(100vh - 12.5rem)); }
 .timeline.canvas { cursor: grab; user-select: none; overscroll-behavior: contain; scrollbar-width: thin; }
 .timeline.held, .timeline.held a { cursor: grabbing; }
+.timeline:fullscreen { border: 0; border-radius: 0; }
 .timeline svg { display: block; }
 /* Words can run on past the last month. The shadow carries the header's colour over them without making the drawing any wider. */
 .months { display: flex; width: max-content; min-width: 100%; position: sticky; top: 0; z-index: 1; background: #0a3f46; font-size: .82rem; color: var(--soft); box-shadow: 50vw 0 0 #0a3f46; }

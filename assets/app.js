@@ -256,6 +256,28 @@ if (timelines.length) {
       }
       dragged = false;
     }, true);
+
+    // Twice on the background fills the screen, and twice again goes back. Escape does as well, which the browser sees to.
+    if (!el.requestFullscreen) continue;
+    const middle = () => [el.scrollLeft + size[0] / 2, el.scrollTop + size[1] / 2];
+    let size = [el.clientWidth, el.clientHeight];
+    let kept = null;
+    el.addEventListener("dblclick", (e) => {
+      if (e.target.closest("a")) return;
+      size = [el.clientWidth, el.clientHeight];
+      // Kept from before, because near an edge the browser moves the canvas when its size changes.
+      kept = middle();
+      const done = document.fullscreenElement === el ? document.exitFullscreen() : el.requestFullscreen();
+      done.catch(() => (kept = null));
+    });
+    el.addEventListener("fullscreenchange", () => {
+      const [x, y] = kept || middle();
+      kept = null;
+      size = [el.clientWidth, el.clientHeight];
+      el.scrollTo({ left: x - size[0] / 2, top: y - size[1] / 2, behavior: "instant" });
+      // How far out it can go depends on the width.
+      apply(zoom);
+    });
   }
   let before = 1;
   try {
