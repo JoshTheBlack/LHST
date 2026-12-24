@@ -23,6 +23,16 @@ KEY, ROGUE = (rsa.generate_private_key(65537, 2048) for _ in range(2))
 codes, people, tokens, refreshes = {}, {}, {}, {}
 INVITES = os.environ.get("INVITES")
 invites, mailed, broken = {}, [], set()
+# The app allows each person 240 requests in a clock minute, and most of these are made as the same administrator.
+spent, paced, plain_send = [0, 0], True, requests.Session.send
+def pace(self, *a, **k):
+    minute = int(time.time() // 60)
+    if spent[0] != minute: spent[:] = [minute, 0]
+    spent[1] += 1
+    if paced and spent[1] > 200 and threading.current_thread() is threading.main_thread():
+        time.sleep(61 - time.time() % 60); spent[:] = [int(time.time() // 60), 1]
+    return plain_send(self, *a, **k)
+requests.Session.send = pace
 EVENT = {"http://schemas.openid.net/event/backchannel-logout": {}}
 
 
@@ -441,6 +451,11 @@ else:
 
 cookies = dict(a.cookies); r = post(a, "/logout", csrf=t)
 check("sign-out ends the session", r.headers["Location"].startswith(ISS + "/end") and requests.get(APP + "/updates", cookies=cookies, allow_redirects=False).status_code == 303)
+
+# Last, because it uses up what this administrator may ask for. Twice the limit, in case a new minute starts half way.
+paced = False
+r = next((r for r in (api("GET", "me") for _ in range(485)) if r.status_code != 200), None)
+check("too many requests are refused, with when to come back", r is not None and r.status_code == 429 and 0 < int(r.headers["Retry-After"]) <= 60)
 
 print(f"{passed} passed, {failed} failed")
 sys.exit(bool(failed))
