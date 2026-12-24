@@ -1114,7 +1114,8 @@ async fn notion_now(State(app): AppState, FullKey(u): FullKey) -> Reply<Report> 
 
 /// Turn Notion off for good, after sending it what is still waiting, and delete the Notion key. This can't be undone. Full access.
 #[utoipa::path(delete, path = "/api/v1/notion", params(Anyway), responses((status = 204), (status = 400, body = Problem), (status = 403, body = Problem), (status = 409, body = Problem)))]
-async fn notion_off(State(app): AppState, FullKey(u): FullKey, Query(q): Query<Anyway>) -> Done {
+async fn notion_off(State(app): AppState, FullKey(u): FullKey, q: Q<Anyway>) -> Done {
+    let Query(q) = q?;
     app.stop_notion(&u, q.anyway).await?;
     Ok(StatusCode::NO_CONTENT)
 }

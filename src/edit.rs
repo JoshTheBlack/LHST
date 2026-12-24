@@ -212,6 +212,8 @@ impl App {
             return Ok(());
         }
         if self.own() {
+            let only = self.editing.lock().await;
+            // Read again, now that nobody else can change it, so that only the fields named here are replaced.
             let mut k = self.own_title(&e.row.page_id).await?;
             let before = k.clone();
             for (name, v) in &new_values {
@@ -219,6 +221,7 @@ impl App {
                 k.settled_by_hand(name);
             }
             k.videos.retain(|v| !gone.iter().any(|(_, g)| g == v));
+            added.retain(|a| !k.videos.iter().any(|v| same_video(v, a)));
             k.videos.extend(added);
             if let Some(c) = body.get("cover") {
                 k.cover = s(&c["external"]["url"]).unwrap_or_default();
@@ -227,15 +230,19 @@ impl App {
             if new_values.contains_key("Air Dates") {
                 self.rehome(user, &mut k, &new_values.keys().cloned().collect::<Vec<_>>()).await?;
             }
-            if new_values.contains_key("Studio/Platform") {
-                // Makes sure the new platform has a logo to show.
-                let _ = self.platform_logo(&k.one("Category"), &k.one("Studio/Platform")).await;
+            let platform_changed = new_values.contains_key("Studio/Platform");
+            if platform_changed {
                 k.icon.clear();
             }
             self.save_title(&k).await?;
             self.record_changes(&user.name, &format!("Edited “{}” in {}: {}", e.row.title, t.name, changed.join(", ")), &differences(&before, &k)).await;
             if ["Air Dates", "Category"].iter().any(|f| new_values.contains_key(*f)) {
                 self.spread(user, &k.id).await?;
+            }
+            drop(only);
+            if platform_changed {
+                // Makes sure the new platform has a logo to show. That can take a while, so nobody else has to wait for it.
+                let _ = self.platform_logo(&k.one("Category"), &k.one("Studio/Platform")).await;
             }
             return Ok(());
         }

@@ -179,6 +179,7 @@ impl App {
 
     /// Adds a view, or replaces the one with the same ID.
     pub async fn keep_view(&self, by: &User, v: View) -> Res<View> {
+        let _only = self.editing.lock().await;
         let mut v = self.check_view(v).await?;
         let mut all = self.own_views().await?;
         if v.id.is_empty() {
@@ -200,6 +201,7 @@ impl App {
     }
 
     pub async fn drop_view(&self, by: &User, id: &str) -> Res<bool> {
+        let _only = self.editing.lock().await;
         let mut all = self.own_views().await?;
         let Some(at) = all.iter().position(|v| v.id == id) else { return Ok(false) };
         if all.len() == 1 {
@@ -214,6 +216,7 @@ impl App {
     /// Saves the whole list of fields. `renamed` says what each existing option was called, by field,
     /// so titles that use one follow along. An option that is gone is taken off every title.
     pub async fn change_fields(&self, by: &User, columns: Vec<Column>, renamed: &HashMap<String, HashMap<String, String>>) -> Res<()> {
+        let _only = self.editing.lock().await;
         let before = self.columns().await?;
         let mut names: Vec<&str> = vec![];
         for c in &columns {
@@ -440,6 +443,7 @@ pub async fn change_views(State(app): AppState, s: Submitted) -> Res<Redirect> {
 impl App {
     /// Puts the named views first, in this order. Any others follow, so one added in the meantime isn't lost.
     pub async fn order_views(&self, by: &User, order: &[&str]) -> Res<()> {
+        let _only = self.editing.lock().await;
         let mut all = self.own_views().await?;
         all.sort_by_key(|v| order.iter().position(|o| *o == v.id).unwrap_or(order.len()));
         self.save_views(&all).await?;

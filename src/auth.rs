@@ -20,6 +20,7 @@ use axum::{
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, jwk::JwkSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sqlx::any::AnyRow;
 use std::{sync::Arc, time::Duration};
 
 /// How often a signed-in session is confirmed with the provider.
@@ -28,6 +29,8 @@ const RECHECK: i64 = 5 * 60;
 const OUTAGE_GRACE: i64 = 20 * 60;
 const SESSION_LIFE: i64 = 12 * 3600;
 const LOGIN_LIFE: i64 = 10 * 60;
+/// The most a sign-out notice may hold. Anyone can send one, and a real one is a single token.
+pub const NOTICE_SIZE: usize = 64 << 10;
 /// API keys do not pass through the provider, so they stop working once their owner has gone
 /// this long without a confirmed sign-in.
 pub const KEY_OWNER_LIMIT: i64 = 30 * 86400;
@@ -95,7 +98,8 @@ struct TokenReply {
 enum Check {
     Valid(Option<Tokens>),
     Ended,
-    Unreachable,
+    /// Holds new tokens if the provider gave any before it went quiet. The old ones no longer work then.
+    Unreachable(Option<Tokens>),
 }
 
 fn login_failed(detail: impl ToString) -> Fail {
@@ -130,7 +134,7 @@ impl App {
             return Err(provider_wrong("the discovery document names a different issuer"));
         }
         if self.cfg.https() {
-            let all = [Some(&meta.authorization_endpoint), Some(&meta.token_endpoint), Some(&meta.jwks_uri), meta.userinfo_endpoint.as_ref()];
+            let all = [Some(&meta.authorization_endpoint), Some(&meta.token_endpoint), Some(&meta.jwks_uri), meta.userinfo_endpoint.as_ref(), meta.end_session_endpoint.as_ref()];
             if all.into_iter().flatten().any(|u| !u.starts_with("https://")) {
                 return Err(provider_wrong("the discovery document lists an address without https"));
             }
@@ -201,19 +205,19 @@ impl App {
     }
 
     async fn confirm(&self, ident: &str, t: &Tokens) -> Check {
-        let Ok(p) = self.provider().await else { return Check::Unreachable };
+        let Ok(p) = self.provider().await else { return Check::Unreachable(None) };
         let mut access = t.access.clone();
         let mut renewed = None;
         for attempt in 0..2 {
             if let Some(url) = &p.meta.userinfo_endpoint {
                 match self.http.get(url).bearer_auth(&access).send().await {
                     Ok(r) if r.status().is_success() => {
-                        let Ok(v) = r.json::<Value>().await else { return Check::Unreachable };
+                        let Ok(v) = r.json::<Value>().await else { return Check::Unreachable(renewed) };
                         let sub = v["sub"].as_str().unwrap_or_default();
                         return if same(&identity(&p.meta.issuer, sub), ident) { Check::Valid(renewed) } else { Check::Ended };
                     }
                     Ok(r) if r.status().is_client_error() && r.status() != StatusCode::TOO_MANY_REQUESTS => {}
-                    _ => return Check::Unreachable,
+                    _ => return Check::Unreachable(renewed),
                 }
             } else if attempt == 1 {
                 return Check::Valid(renewed);
@@ -226,46 +230,58 @@ impl App {
                     renewed = Some(Tokens { access: r.access_token, refresh: r.refresh_token.or_else(|| t.refresh.clone()), id: r.id_token.unwrap_or_else(|| t.id.clone()) });
                 }
                 Ok(None) => return Check::Ended,
-                Err(_) => return Check::Unreachable,
+                Err(_) => return Check::Unreachable(None),
             }
         }
         Check::Ended
     }
 
-    async fn session_user(&self, headers: &HeaderMap) -> Res<Option<User>> {
+    /// A session that still counts, with the person it belongs to.
+    async fn session(&self, id: &str) -> Res<Option<AnyRow>> {
+        self.db().row(
+            "SELECT s.ident, s.csrf, s.tokens, s.checked, s.expires, u.id, u.email, u.name, u.role FROM sessions s JOIN users u ON u.id = s.user_id AND u.ident = s.ident WHERE s.id = ? AND s.expires > ?",
+            vals![id, now()],
+        ).await
+    }
+
+    /// Asks the provider whether a session may go on, and ends it if not.
+    async fn recheck(&self, id: &str) -> Res<()> {
+        // Refresh tokens often work only once, so two requests must not renew at the same time.
+        let _one_at_a_time = self.rechecking.lock().await;
+        let Some(row) = self.session(id).await?.filter(due) else { return Ok(()) };
+        let db = self.db();
+        let keep = async |t: Option<Tokens>| -> Res<()> {
+            if let Some(t) = t {
+                let sealed = self.vault.seal("session", &serde_json::to_string(&t).unwrap_or_default());
+                db.run("UPDATE sessions SET tokens = ? WHERE id = ?", vals![sealed, id]).await?;
+            }
+            Ok(())
+        };
+        let tokens = self.vault.open("session", &text(&row, "tokens")).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        match self.confirm(&text(&row, "ident"), &tokens).await {
+            Check::Valid(renewed) => {
+                keep(renewed).await?;
+                db.run("UPDATE sessions SET checked = ? WHERE id = ?", vals![now(), id]).await?;
+                db.run("UPDATE users SET confirmed = ? WHERE id = ?", vals![now(), text(&row, "id")]).await?;
+            }
+            Check::Unreachable(renewed) if now() - int(&row, "checked") < OUTAGE_GRACE => keep(renewed).await?,
+            _ => drop(db.run("DELETE FROM sessions WHERE id = ?", vals![id]).await?),
+        }
+        Ok(())
+    }
+
+    async fn session_user(self: &Arc<Self>, headers: &HeaderMap) -> Res<Option<User>> {
         let Some(cookie) = cookie(headers, self.session_cookie()) else { return Ok(None) };
         let id = hash(&cookie);
-        let find = || async {
-            self.db().row(
-                "SELECT s.ident, s.csrf, s.tokens, s.checked, s.expires, u.id, u.email, u.name, u.role FROM sessions s JOIN users u ON u.id = s.user_id AND u.ident = s.ident WHERE s.id = ? AND s.expires > ?",
-                vals![&id, now()],
-            ).await
-        };
-        let Some(mut row) = find().await? else { return Ok(None) };
-        if now() - int(&row, "checked") > RECHECK && !cfg!(feature = "dev-login") {
-            // Refresh tokens often work only once, so two requests must not renew at the same time.
-            let _one_at_a_time = self.recheck.lock().await;
-            match find().await? {
+        let Some(mut row) = self.session(&id).await? else { return Ok(None) };
+        if due(&row) {
+            // On its own, because someone who moves on to another page takes their request with them. New tokens
+            // that had just arrived would then be lost, and the old ones no longer work.
+            let (app, session) = (self.clone(), id.clone());
+            tokio::spawn(async move { app.recheck(&session).await }).await.map_err(|e| Fail::new(500, "Checking your sign-in was interrupted. Please try again.").detail(e))??;
+            match self.session(&id).await? {
                 Some(fresh) => row = fresh,
                 None => return Ok(None),
-            }
-            if now() - int(&row, "checked") > RECHECK {
-                let tokens = self.vault.open("session", &text(&row, "tokens")).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-                match self.confirm(&text(&row, "ident"), &tokens).await {
-                    Check::Valid(renewed) => {
-                        self.db().run("UPDATE sessions SET checked = ? WHERE id = ?", vals![now(), &id]).await?;
-                        if let Some(t) = renewed {
-                            let sealed = self.vault.seal("session", &serde_json::to_string(&t).unwrap_or_default());
-                            self.db().run("UPDATE sessions SET tokens = ? WHERE id = ?", vals![sealed, &id]).await?;
-                        }
-                        self.db().run("UPDATE users SET confirmed = ? WHERE id = ?", vals![now(), text(&row, "id")]).await?;
-                    }
-                    Check::Unreachable if now() - int(&row, "checked") < OUTAGE_GRACE => {}
-                    _ => {
-                        self.db().run("DELETE FROM sessions WHERE id = ?", vals![&id]).await?;
-                        return Ok(None);
-                    }
-                }
             }
         }
         let role = text(&row, "role");
@@ -319,6 +335,11 @@ impl App {
             .await?;
         Ok(self.set_cookie(self.session_cookie(), &cookie, SESSION_LIFE))
     }
+}
+
+/// Whether it's time to ask the provider about a session again.
+fn due(session: &AnyRow) -> bool {
+    now() - int(session, "checked") > RECHECK && !cfg!(feature = "dev-login")
 }
 
 fn can_edit(role: &str) -> bool {
@@ -579,7 +600,8 @@ pub async fn callback(State(app): State<Arc<App>>, Query(q): Query<Callback>, he
     if claims["email"].is_null()
         && let Some(url) = &p.meta.userinfo_endpoint
     {
-        let info: Value = app.http.get(url).bearer_auth(&reply.access_token).send().await.map_err(provider_down)?.json().await.map_err(provider_down)?;
+        let info: Value =
+            app.http.get(url).bearer_auth(&reply.access_token).send().await.and_then(|r| r.error_for_status()).map_err(provider_down)?.json().await.map_err(provider_down)?;
         if info["sub"].as_str() == Some(&sub) {
             claims = info;
         }
@@ -592,7 +614,9 @@ pub async fn callback(State(app): State<Arc<App>>, Query(q): Query<Callback>, he
     if found.is_none() && !email.is_empty() {
         // First sign-in: the email picks the invitation. From then on only the provider's permanent
         // ID counts, so someone who later takes over the address does not inherit the account.
-        if let Some(row) = db.row("SELECT id FROM users WHERE email = ? AND ident = ?", vals![&email, format!("new:{email}")]).await? {
+        let invited = db.row("SELECT id, email FROM users WHERE email = ? AND ident = ?", vals![&email, format!("new:{email}")]).await?;
+        // MySQL takes “josé@…” and “jose@…” for the same text, and those are two people.
+        if let Some(row) = invited.filter(|r| text(r, "email") == email) {
             if !verified {
                 return Err(
                     Fail::new(403, "Your sign-in provider has not verified your email address. Verify it there, or ask an administrator.").detail("email_verified is not true")
@@ -686,6 +710,11 @@ impl App {
 }
 
 pub fn client(https_only: bool) -> reqwest::Client {
+    client_settings(https_only).build().expect("the HTTP client settings are valid")
+}
+
+/// What every request the app makes has in common.
+pub fn client_settings(https_only: bool) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .user_agent("showtracker/0.1")
         .timeout(Duration::from_secs(20))
@@ -694,8 +723,6 @@ pub fn client(https_only: bool) -> reqwest::Client {
         .redirect(reqwest::redirect::Policy::none())
         .https_only(https_only)
         .pool_idle_timeout(Duration::from_secs(30))
-        .build()
-        .expect("the HTTP client settings are valid")
 }
 
 #[cfg(test)]

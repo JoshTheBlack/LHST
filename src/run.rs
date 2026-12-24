@@ -243,6 +243,7 @@ impl App {
 
     /// Puts a title in the trash or takes it back out, in every year it's listed in.
     pub async fn throw_away(&self, id: &str, yes: bool) -> Res<()> {
+        let _only = self.editing.lock().await;
         let Some(t) = self.find_title(id).await?.filter(|t| (t.removed == 0) == yes) else { return Ok(()) };
         // Rows that go together get the same moment, which is how they are found again.
         let when = if yes { now() } else { 0 };
@@ -264,6 +265,7 @@ impl App {
     }
 
     pub async fn restore(&self, by: &User, id: &str) -> Res<()> {
+        let _only = self.editing.lock().await;
         let t = self.find_title(id).await?.filter(|t| t.removed > 0).ok_or_else(|| Fail::new(404, "That title isn't in the trash."))?;
         let years = self.trackers().await?;
         let mut back = self.thrown_together(t.clone()).await?;
@@ -373,7 +375,7 @@ impl App {
         Ok(())
     }
 
-    /// After a title's dates changed: gives a show a row in every year it airs in, and takes away those in years it no longer does.
+    /// After a title's dates changed, and before anyone else may change it: gives a show a row in every year it airs in, and takes away those in years it no longer does.
     pub async fn spread(&self, by: &User, id: &str) -> Res<()> {
         let t = self.own_title(id).await?;
         let Some(airs) = t.years().filter(|_| t.is_show()) else { return Ok(()) };
@@ -417,6 +419,7 @@ impl App {
     /// Joins shows that were put in two years by hand or in Notion. Where the rows disagree, the one
     /// changed most recently wins, and what it replaces is written to the activity list.
     pub async fn join_pairs(&self) -> Res<()> {
+        let _only = self.editing.lock().await;
         let years = self.trackers().await?;
         let year = |t: &Title| years.iter().find(|y| y.source == t.source).map(|y| y.year);
         let mut all = self.all_titles().await?;

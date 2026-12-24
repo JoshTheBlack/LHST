@@ -12,7 +12,7 @@ use crate::{
     activity::{Change, differences},
     auth::{User, now},
     board::{Block, pictures_in, player, sorted_out},
-    db::{int, text},
+    db::{Val, int, text},
     edit::{flat, same_video},
     error::{Fail, Res, Why},
     import::{cover_key, read_values},
@@ -229,6 +229,13 @@ fn written_down<T: Serialize>(v: &T) -> String {
     serde_json::to_string(v).unwrap_or_default()
 }
 
+const NEW_LINK: &str = "INSERT INTO notion_pages (page, source, ours, theirs, gone, edited, looked, problem, tried, title) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+
+/// A link as it is saved, in the order of the statement above.
+fn kept(l: &Link) -> Vec<Val> {
+    vals![&l.page, &l.source, written_down(&l.ours), written_down(&l.theirs), i64::from(l.gone), &l.edited, l.looked, &l.problem, l.tried, &l.title].to_vec()
+}
+
 impl App {
     fn state<T>(&self, use_it: impl FnOnce(&mut State) -> T) -> T {
         use_it(&mut self.sync.lock().unwrap_or_else(|e| e.into_inner()))
@@ -262,29 +269,14 @@ impl App {
     }
 
     async fn save_link(&self, l: &Link) -> Res<()> {
-        let v = vals![&l.page, &l.source, written_down(&l.ours), written_down(&l.theirs), i64::from(l.gone), &l.edited, l.looked, &l.problem, l.tried, &l.title];
-        let changed = self
-            .db()
-            .run("UPDATE notion_pages SET page = ?, source = ?, ours = ?, theirs = ?, gone = ?, edited = ?, looked = ?, problem = ?, tried = ? WHERE title = ?", v)
-            .await?;
-        // MySQL counts only rows that actually changed, so zero can also mean "already exactly like this".
-        if changed == 0 && self.db().row("SELECT title FROM notion_pages WHERE title = ?", vals![&l.title]).await?.is_none() {
-            self.db().run("INSERT INTO notion_pages (page, source, ours, theirs, gone, edited, looked, problem, tried, title) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", v).await?;
-        }
-        Ok(())
+        self.db()
+            .put("UPDATE notion_pages SET page = ?, source = ?, ours = ?, theirs = ?, gone = ?, edited = ?, looked = ?, problem = ?, tried = ? WHERE title = ?", NEW_LINK, &kept(l))
+            .await
     }
 
     /// Starts afresh from a new copy.
     pub async fn replace_links(&self, links: &[Link]) -> Res<()> {
-        let row =
-            |l: &Link| vals![&l.page, &l.source, written_down(&l.ours), written_down(&l.theirs), i64::from(l.gone), &l.edited, l.looked, &l.problem, l.tried, &l.title].to_vec();
-        self.db()
-            .replace(
-                "DELETE FROM notion_pages",
-                "INSERT INTO notion_pages (page, source, ours, theirs, gone, edited, looked, problem, tried, title) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                &links.iter().map(row).collect::<Vec<_>>(),
-            )
-            .await
+        self.db().replace("DELETE FROM notion_pages", NEW_LINK, &links.iter().map(kept).collect::<Vec<_>>()).await
     }
 
     async fn notion_trackers(&self) -> Res<Vec<Tracker>> {
@@ -574,6 +566,7 @@ impl App {
             }
         };
 
+        let only = self.editing.lock().await;
         let Some(mut x) = self.find_title(&l.title).await?.filter(|x| x.removed == 0) else { return Ok(l) };
         let before = x.clone();
         let (mut taken, mut kept) = (vec![], vec![]);
@@ -646,6 +639,7 @@ impl App {
             self.learn_options(&x.values()).await?;
             self.save_title(&x).await?;
         }
+        drop(only);
         if !taken.is_empty() {
             self.record_changes(NOTION, &format!("Edited “{}” in {}: {}", x.one("Title"), t.name, taken.join(", ")), &differences(&before, &x)).await;
         }

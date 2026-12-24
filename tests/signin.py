@@ -133,6 +133,9 @@ for name, args in bad.items():
     check("refused: " + name, r.status_code >= 400 and not inside(s))
 s, r = login("stranger"); check("refused: not on the list", r.status_code == 403 and not inside(s))
 
+# MySQL and MariaDB take an accented letter for the plain one, so this must not rest on what the database finds.
+s, r = login("lookalike", email="\u00e4dmin@example.com"); check("a look-alike email can't take an invitation", r.status_code == 403 and not inside(s))
+
 # A real sign-in
 a, r = login("admin")
 check("sign-in works", r.status_code == 303 and r.headers["Location"] == "/admin/people" and inside(a))
@@ -222,6 +225,22 @@ check("a year can be added once", len(years) == 1 and years[0]["main"] and api("
 row1 = {"kind": "tv", "tmdb_id": 1, "season": 1, "cover": None, "values": {"Title": "Test " + evil, "Category": "Television", "Season": "S01", "Air Dates": {"start": "2026-01-08", "end": "2026-03-05"}, "Quarter": "Q1", "Year": "2026", "Logline": evil}}
 r = api("POST", "entries", L, json=row1); pid = r.json().get("page_id", "x"); check(f"a title can be added {r.text if r.status_code != 200 else str()}", r.status_code == 200)
 check("only once", api("POST", "entries", L, json=row1).status_code == 409)
+# An address with punctuation in its host would start a rule of its own in the page's security policy
+for bad in ["https://a;sandbox/x.jpg", "https://a,b/x.jpg", "https://a;script-src-elem/x.jpg"]: check("artwork address refused: " + bad, api("PATCH", "entries/" + pid, L, json={"cover": bad}).status_code == 400)
+def together(jobs):
+    out = [None] * len(jobs); ts = [threading.Thread(target=lambda i=i, j=j: out.__setitem__(i, j())) for i, j in enumerate(jobs)]
+    [x.start() for x in ts]; [x.join() for x in ts]; return out
+news = {"Coverage": "Full", "Production Notes": "p", "Story Synopsis": "s", "Total Episodes": "8eps", "Podcast": ["Lorehounds"], "Genre": ["New one"]}
+out = together([lambda k=k, v=v: api("PATCH", "entries/" + pid, L, json={"values": {k: v}, "new_options": [k]}).status_code for k, v in news.items()])
+kept = json.dumps(api("GET", "entries/" + pid, L).json()["entry"]["cells"]); check(f"changes made at the same moment all stay {out}", set(out) == {204} and all(f'"{k}"' in kept for k in news))
+out = together([lambda n=n: api("PATCH", "entries/" + pid, L, json={"values": {"Coverage": f"Choice {n}"}, "new_options": ["Coverage"]}).status_code for n in range(6)])
+have = [o["name"] for c in api("GET", "fields", L).json() if c["name"] == "Coverage" for o in c["options"]]; check("choices added at the same moment all stay", all(f"Choice {n}" in have for n in range(6)))
+# Anyone can ask for these, as many as they like at once
+big = "b" * 40; subprocess.run([*SQL, f"INSERT INTO pictures (id, mime, place, data, size, created) VALUES ('{big}', 'image/png', 'database', REPEAT('A', 8000000), 6000000, 9999999999)"], check=True, capture_output=True)
+out = together([lambda: (lambda r: (r.status_code, len(r.content)))(requests.get(APP + "/picture/" + big, timeout=60)) for _ in range(30)])
+check(f"many large pictures at once don't bring the app down {set(out)}", (200, 6000000) in out and all(o == (200, 6000000) or o[0] == 429 for o in out))
+subprocess.run([*SQL, f"DELETE FROM pictures WHERE id = '{big}'"], check=True, capture_output=True)
+check("a sign-out notice can only be small", requests.post(APP + "/auth/backchannel-logout", data={"logout_token": "a" * 100000}).status_code == 413)
 # A show that runs into the next year
 both = {**row1, "tmdb_id": 2, "values": {**row1["values"], "Title": "Crossing", "Air Dates": {"start": "2026-12-08", "end": "2027-02-09"}, "Quarter": "Q4"}}
 r = api("POST", "entries", L, json=both).json(); other = (r.get("also") or [{}])[0]; one = lambda p: api("GET", "entries/" + p, L); there = json.dumps(one(other.get("page_id", "x")).json())

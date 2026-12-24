@@ -264,6 +264,35 @@ impl Title {
     }
 }
 
+impl Title {
+    /// Takes over what people changed while this title was being compared with TMDB. `live` is how it is now. False if
+    /// it was connected to something else on TMDB meanwhile, because then what was found is about the wrong title.
+    fn join(&mut self, live: Title) -> bool {
+        let known = |i: &str| !i.is_empty() && !crate::tracker::by_hand(i);
+        if known(&live.item) && live.item != self.item {
+            return false;
+        }
+        let time = self.one("Air Time");
+        // Turned down since. When someone asks, those turned down before are offered again on purpose.
+        self.updates.retain(|n, v| live.ignored.get(n) != Some(v) || self.ignored.get(n) == Some(v));
+        if live.seen.is_none() {
+            // The first look works out which values were people's own. Any they decided on themselves still count.
+            let more: Vec<String> = live.by_hand.into_iter().filter(|h| !self.by_hand.contains(h)).collect();
+            self.by_hand.extend(more);
+        } else {
+            self.by_hand = live.by_hand;
+        }
+        (self.data, self.cover, self.icon, self.videos) = (live.data, live.cover, live.icon, live.videos);
+        (self.source, self.removed, self.run, self.ignored, self.notes) = (live.source, live.removed, live.run, live.ignored, live.notes);
+        if self.one("Air Time").is_empty() && !time.is_empty() {
+            self.set("Air Time", &Content::One(time));
+        }
+        let have = self.values();
+        self.updates.retain(|n, v| flat(have.get(n)) != flat(Some(v)));
+        true
+    }
+}
+
 impl App {
     /// Which TMDB title and season this is, looking it up the first time.
     async fn identify(&self, t: &mut Title) -> Res<Option<(Kind, u64, Option<u32>)>> {
@@ -360,16 +389,10 @@ impl App {
 
     /// Saves what a look found, without undoing anything a person changed while it was running.
     async fn keep_looked_at(&self, t: &mut Title) -> Res<()> {
-        if let Some(live) = self.find_title(&t.id).await? {
-            let time = t.one("Air Time");
-            (t.data, t.cover, t.icon, t.videos, t.source, t.removed, t.run) = (live.data, live.cover, live.icon, live.videos, live.source, live.removed, live.run);
-            if t.one("Air Time").is_empty() && !time.is_empty() {
-                t.set("Air Time", &Content::One(time));
-            }
-            let have = t.values();
-            t.updates.retain(|n, v| flat(have.get(n)) != flat(Some(v)));
-        }
-        self.save_title(t).await
+        let _only = self.editing.lock().await;
+        // Deleted for good in the meantime, and saving it would bring it back.
+        let Some(live) = self.find_title(&t.id).await? else { return Ok(()) };
+        if t.join(live) { self.save_title(t).await } else { Ok(()) }
     }
 
     /// When a season's first episode starts, in Eastern time. TMDB only has dates, so this asks TVmaze,
@@ -388,6 +411,7 @@ impl App {
 
     /// Accepts some of a title's waiting updates and dismisses others. Any in neither list keep waiting.
     pub async fn settle(&self, by: &User, id: &str, accept: &[String], dismiss: &[String]) -> Res<()> {
+        let only = self.editing.lock().await;
         let mut t = self.own_title(id).await?;
         if let Some(gone) = accept.iter().find(|f| !t.updates.contains_key(*f)) {
             return Err(Fail::new(409, format!("There is no update waiting for “{gone}”. Someone may have dealt with it already.")));
@@ -439,6 +463,7 @@ impl App {
         if done.contains_key("Air Dates") {
             self.spread(by, id).await?;
         }
+        drop(only);
         if accept.iter().any(|f| f == MATCH) {
             // What TMDB has to say is offered right away. If it can't be reached now, the next round asks again.
             let mut t = self.own_title(id).await?;
@@ -561,9 +586,12 @@ impl App {
             let answers: Vec<_> = batch.join_all().await.into_iter().flatten().collect();
             let silent = answers.is_empty();
             for (k, c) in answers {
-                self.db().run("DELETE FROM video_names WHERE id = ?", vals![id(&k)]).await?;
                 self.db()
-                    .claim("INSERT INTO video_names (id, name, channel, gone, asked) VALUES (?, ?, ?, ?, ?)", vals![id(&k), &c.title, &c.channel, i64::from(c.gone), now()])
+                    .put(
+                        "UPDATE video_names SET name = ?, channel = ?, gone = ?, asked = ? WHERE id = ?",
+                        "INSERT INTO video_names (name, channel, gone, asked, id) VALUES (?, ?, ?, ?, ?)",
+                        vals![&c.title, &c.channel, i64::from(c.gone), now(), id(&k)],
+                    )
                     .await?;
                 out.insert(k, c);
             }
@@ -832,6 +860,25 @@ mod tests {
         assert!(offers(&t, &tmdb, Why::Daily).is_empty(), "dismissed, and TMDB hasn't changed it");
         let later = set(&[("Logline", "Reworded"), ("Trailer", "https://b.test"), ("Total Episodes", "TBD")]);
         assert_eq!(names(offers(&t, &later, Why::Daily)), ["Logline", "Trailer"], "TMDB changed these, and never clears a value");
+    }
+
+    #[test]
+    fn changes_made_during_a_look_stay() {
+        let base = title(&[("Logline", "Old"), ("Genre", "Drama")]);
+        let offered = set(&[("Logline", "Theirs"), ("Genre", "Comedy"), ("Trailer", "https://a.test")]);
+        let mut looked = Title { item: "tv:1:1".into(), updates: offered.clone(), seen: Some(offered.clone()), ..base.clone() };
+        let mut live = Title { seen: Some(Values::new()), by_hand: vec!["Logline".into()], ignored: set(&[("Trailer", "https://a.test")]), ..base.clone() };
+        live.set("Genre", &one("Comedy"));
+        assert!(looked.join(live));
+        assert_eq!((looked.one("Genre"), &looked.by_hand[..]), ("Comedy".into(), &["Logline".to_string()][..]));
+        assert_eq!(names(looked.updates.clone()), ["Logline"], "one was turned down and one is there by now");
+        assert!(looked.ignored.contains_key("Trailer"));
+
+        let mut first = Title { by_hand: vec!["Logline".into()], ..base.clone() };
+        assert!(first.join(Title { by_hand: vec!["Air Time".into()], ..base.clone() }));
+        assert_eq!(first.by_hand, ["Logline", "Air Time"], "a time that came with the title is still somebody's choice");
+        let mut other = Title { item: "tv:1:1".into(), ..base.clone() };
+        assert!(!other.join(Title { item: "tv:2:1".into(), ..base }), "connected to another show meanwhile");
     }
 
     #[test]

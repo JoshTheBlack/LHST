@@ -117,10 +117,9 @@ impl App {
     pub async fn save_logo(&self, platform: &str, kind: &str, png: &[u8]) -> Res<()> {
         let kept = self.save_picture(png.to_vec()).await?;
         let id = id_in(&kept).unwrap_or_default();
-        let db = self.db();
-        db.run("DELETE FROM logos WHERE platform = ?", vals![platform]).await?;
-        db.run("INSERT INTO logos (platform, kind, png) VALUES (?, ?, ?)", vals![platform, kind, format!("{KEPT}{id}")]).await?;
-        Ok(())
+        self.db()
+            .put("UPDATE logos SET kind = ?, png = ? WHERE platform = ?", "INSERT INTO logos (kind, png, platform) VALUES (?, ?, ?)", vals![kind, format!("{KEPT}{id}"), platform])
+            .await
     }
 
     /// Moves logos saved by earlier versions in with the other pictures.
@@ -197,15 +196,29 @@ fn squash(name: &str) -> String {
     name.to_lowercase().chars().filter(|c| c.is_ascii_alphanumeric()).collect()
 }
 
+/// The most pixels an image may have. Each takes at least four bytes once it is opened, however small the file is.
+const PIXELS: u64 = 3000 * 1700;
+
+fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?.into_dimensions().ok()
+}
+
+fn openable(size: (u32, u32)) -> bool {
+    u64::from(size.0) * u64::from(size.1) <= PIXELS
+}
+
 /// Decodes an untrusted image. Size limits stop small files that expand to fill memory, and
 /// SVG is not accepted because it can carry scripts.
 fn read(bytes: &[u8]) -> Res<RgbaImage> {
     let bad = |_| Fail::bad("That image could not be read. Use a PNG, JPEG or WebP file up to 4096 pixels wide.");
+    if dimensions(bytes).is_some_and(|d| !openable(d)) {
+        return Err(Fail::bad("That image is too large. Use one of at most 5 megapixels, such as 2200 by 2200."));
+    }
     let mut r = ImageReader::new(Cursor::new(bytes)).with_guessed_format().map_err(|_| Fail::bad("That image could not be read."))?;
     let mut limits = Limits::default();
     limits.max_image_width = Some(4096);
     limits.max_image_height = Some(4096);
-    limits.max_alloc = Some(80 << 20);
+    limits.max_alloc = Some(48 << 20);
     r.limits(limits);
     Ok(r.decode().map_err(bad)?.into_rgba8())
 }
@@ -218,8 +231,7 @@ pub fn lighter(bytes: Vec<u8>) -> Vec<u8> {
         return bytes;
     }
     // Large dimensions would need more memory than the app is usually given, so those are kept as they are.
-    let size = ImageReader::new(Cursor::new(&bytes)).with_guessed_format().ok().and_then(|r| r.into_dimensions().ok());
-    let Some((w, h)) = size.filter(|(w, h)| u64::from(*w) * u64::from(*h) <= 3000 * 1700) else { return bytes };
+    let Some((w, h)) = dimensions(&bytes).filter(|d| openable(*d)) else { return bytes };
     let Ok(img) = read(&bytes) else { return bytes };
     let img = if w > WIDE { imageops::resize(&img, WIDE, (h * WIDE / w).max(1), imageops::FilterType::Triangle) } else { img };
     let mut out = Cursor::new(vec![]);
@@ -322,6 +334,7 @@ mod tests {
     fn hostile_files_are_refused() {
         assert!(custom(b"<svg xmlns='http://www.w3.org/2000/svg'><script/></svg>").is_err());
         assert!(custom(&png(5000, 1, [0; 4])).is_err());
+        assert!(custom(&png(3000, 3000, [0; 4])).is_err(), "small as a file, but not once it's open");
         assert!(custom(b"").is_err());
     }
 }

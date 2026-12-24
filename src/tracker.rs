@@ -871,6 +871,7 @@ impl App {
                 if there_already {
                     self.join_pairs().await?;
                 }
+                let _only = self.editing.lock().await;
                 for t in self.trackers().await?.iter().filter(|t| new_years.contains(&t.year)) {
                     self.fill_year(user, t).await?;
                 }
@@ -1101,8 +1102,19 @@ fn season_label(d: &Value, n: u32) -> String {
     if d["type"] == "Miniseries" && n == 1 { "LtdSeries".into() } else { format!("S{n:02}") }
 }
 
+/// Whether a web address names an ordinary host. By the letter of the standard a name may hold a semicolon or a
+/// comma, but no real one does, and in the page's security policy those would start a rule of their own.
+fn ordinary_host(u: &url::Url) -> bool {
+    u.host_str().is_some_and(|h| h.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_:[]".contains(&b)))
+}
+
+/// Where a picture's address leads, in the form a page's security policy lists it, or nothing if it may not be shown.
+pub fn origin(link: &str) -> Option<String> {
+    url::Url::parse(link).ok().filter(|u| u.scheme() == "https" && ordinary_host(u)).map(|u| u.origin().ascii_serialization())
+}
+
 pub fn web_link(v: &str, https_only: bool) -> Res<()> {
-    let ok = url::Url::parse(v).is_ok_and(|u| (u.scheme() == "https" || (u.scheme() == "http" && !https_only)) && u.host_str().is_some() && u.username().is_empty());
+    let ok = url::Url::parse(v).is_ok_and(|u| (u.scheme() == "https" || (u.scheme() == "http" && !https_only)) && ordinary_host(&u) && u.username().is_empty());
     if ok && v.len() <= 2000 { Ok(()) } else { Err(Fail::bad(format!("“{}” is not a valid web address.", v.chars().take(80).collect::<String>()))) }
 }
 
@@ -1309,5 +1321,9 @@ mod tests {
         assert_eq!(long["rich_text"].as_array().unwrap().len(), 3);
         assert!(web_link("https://user@evil.test/a.jpg", true).is_err());
         assert!(web_link("http://a.test/a.jpg", true).is_err());
+        for bad in ["https://a;script-src-elem/x.jpg", "https://a,b/x.jpg", "https://a'b/x.jpg", "https://*/x.jpg"] {
+            assert!(web_link(bad, true).is_err() && origin(bad).is_none(), "{bad}");
+        }
+        assert_eq!(origin("https://pics.example.com:8443/x.jpg?y").as_deref(), Some("https://pics.example.com:8443"));
     }
 }

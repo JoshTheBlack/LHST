@@ -107,9 +107,10 @@ impl App {
     pub async fn remove_person(&self, by: &User, id: &str) -> Res<(String, bool)> {
         let (email, _) = self.other_person(by, id).await?;
         let db = self.db();
+        // The person first. Sessions and keys only count together with their owner, so this alone ends every kind of access.
+        db.run("DELETE FROM users WHERE id = ?", vals![id]).await?;
         db.run("DELETE FROM sessions WHERE user_id = ?", vals![id]).await?;
         db.run("DELETE FROM api_keys WHERE user_id = ?", vals![id]).await?;
-        db.run("DELETE FROM users WHERE id = ?", vals![id]).await?;
         self.record(&by.name, &format!("Removed {email}")).await;
         // Removing access comes first, so a provider that is down can't prevent it.
         let cancelled = self.cancel_invite(id).await;
@@ -148,8 +149,7 @@ impl App {
         if !self.trackers().await?.iter().any(|t| t.id == id) {
             return Err(Fail::new(404, "That tracker is no longer connected."));
         }
-        self.db().run("UPDATE trackers SET main = 0", &[]).await?;
-        self.db().run("UPDATE trackers SET main = 1 WHERE id = ?", vals![id]).await?;
+        self.db().run("UPDATE trackers SET main = CASE WHEN id = ? THEN 1 ELSE 0 END", vals![id]).await?;
         Ok(())
     }
 
@@ -285,6 +285,8 @@ impl App {
             }
         };
         let target = Db::connect(url).await?;
+        // Titles changed after they were copied would stay behind.
+        let _only = self.editing.lock().await;
         let (copied, engine) = (self.db().copy_to(&target).await?, target.engine);
         if !pinned {
             // Saved before switching, so a restart never goes back to the old database by surprise.

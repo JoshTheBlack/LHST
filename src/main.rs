@@ -26,11 +26,12 @@ mod year;
 
 use auth::now;
 use axum::{
-    Json, Router,
+    Router,
+    body::Bytes,
     extract::{DefaultBodyLimit, Request, State},
     http::{HeaderValue, header},
     middleware::{self, Next},
-    response::Response,
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use config::Config;
@@ -42,7 +43,7 @@ use std::{
     sync::{Arc, Mutex as SyncMutex, RwLock, atomic::AtomicBool},
     time::{Duration, Instant},
 };
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{Mutex, Notify, Semaphore};
 
 /// Attached to a response whose page shows things from other sites, which the browser otherwise refuses.
 #[derive(Clone, Default)]
@@ -62,18 +63,26 @@ pub struct App {
     pub http: reqwest::Client,
     db: RwLock<Db>,
     provider: Mutex<Option<auth::Provider>>,
-    recheck: Mutex<()>,
+    rechecking: Mutex<()>,
     inviting: Mutex<()>,
     rows: Mutex<HashMap<String, board::Sheet>>,
     layouts: Mutex<HashMap<String, Arc<board::Layout>>>,
     /// What is written on title pages in Notion, for visitors.
     pages: Mutex<board::Pages>,
-    /// Held while Notion is read for a visitor, so that they can only cause one request at a time.
-    visiting: Mutex<()>,
+    /// Turns for building pages for visitors.
+    visiting: Semaphore,
+    /// Memory for pictures on their way to browsers.
+    showing: Arc<Semaphore>,
+    /// Held from reading titles or views until they are saved, so that of two changes at the same moment neither undoes the other.
+    editing: Mutex<()>,
+    /// The same for dropdown choices, which are also added while a title is being saved.
+    choices: Mutex<()>,
     emoji: Mutex<Option<(Instant, Vec<Emoji>)>>,
     usage: SyncMutex<HashMap<String, (i64, u32)>>,
     /// Reaches picture storage, which may be on the same private network and so not use https.
     pub storage_http: reqwest::Client,
+    /// Fetches pictures from addresses people wrote in Notion, and so reaches nothing but the open internet.
+    pub outside_http: reqwest::Client,
     /// Whether titles live in this app rather than in Notion.
     own: AtomicBool,
     import: SyncMutex<import::Progress>,
@@ -113,10 +122,7 @@ impl App {
     }
 
     pub async fn save_setting(&self, name: &'static str, value: &str) -> Res<()> {
-        let db = self.db();
-        db.run("DELETE FROM settings WHERE name = ?", vals![name]).await?;
-        db.run("INSERT INTO settings (name, value) VALUES (?, ?)", vals![name, self.vault.seal(name, value)]).await?;
-        Ok(())
+        self.db().put("UPDATE settings SET value = ? WHERE name = ?", "INSERT INTO settings (value, name) VALUES (?, ?)", vals![self.vault.seal(name, value), name]).await
     }
 
     /// The log is a convenience, so failing to write it never fails the action itself.
@@ -154,9 +160,8 @@ async fn headers(State(app): State<Arc<App>>, req: Request, next: Next) -> Respo
     let csp = format!(
         "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'self'; img-src 'self' data: https://image.tmdb.org {images}; {players}form-action 'self' {provider}; base-uri 'none'; frame-ancestors 'none'"
     );
-    if let Ok(v) = csp.parse() {
-        h.insert(header::CONTENT_SECURITY_POLICY, v);
-    }
+    // A page without a policy would be open to everything, so if this one can't be sent, nothing is allowed.
+    h.insert(header::CONTENT_SECURITY_POLICY, csp.parse().unwrap_or(HeaderValue::from_static("default-src 'none'")));
     for (name, value) in [
         ("x-content-type-options", "nosniff"),
         ("referrer-policy", "same-origin"),
@@ -173,9 +178,18 @@ async fn headers(State(app): State<Arc<App>>, req: Request, next: Next) -> Respo
     r
 }
 
+/// Lets a change run to its end even if whoever asked for it closes the page meanwhile, so that nothing is left half done.
+async fn finished(req: Request, next: Next) -> Response {
+    if req.method().is_safe() {
+        return next.run(req).await;
+    }
+    tokio::spawn(next.run(req)).await.unwrap_or_else(|e| Fail::new(500, "The change was interrupted. Check whether it was saved before trying again.").detail(e).into_response())
+}
+
 fn router(app: Arc<App>) -> Router {
     let (api, doc) = api::router();
-    let doc = Arc::new(doc);
+    // Written out once, because anyone may ask for it as often as they like.
+    let doc = Bytes::from(serde_json::to_vec(&doc).unwrap_or_default());
     Router::new()
         .route("/", get(board::show))
         .route("/add", get(pages::home))
@@ -215,12 +229,13 @@ fn router(app: Arc<App>) -> Router {
         .route("/logout", post(auth::logout))
         .route("/auth/start", get(auth::start))
         .route("/auth/callback", get(auth::callback))
-        .route("/auth/backchannel-logout", post(auth::backchannel_logout))
+        .route("/auth/backchannel-logout", post(auth::backchannel_logout).layer(DefaultBodyLimit::max(auth::NOTICE_SIZE)))
         .route("/assets/{file}", get(pages::asset))
         .route("/health", get(|| async { "ok" }))
-        .route("/api/openapi.json", get(move || async move { Json((*doc).clone()) }))
+        .route("/api/openapi.json", get(move || async move { ([(header::CONTENT_TYPE, "application/json")], doc) }))
         .merge(api)
         .fallback(|| async { Fail::new(404, "There's nothing at this address.") })
+        .layer(middleware::from_fn(finished))
         .layer(middleware::from_fn(layout::explained))
         .layer(DefaultBodyLimit::max(3 << 20))
         .layer(middleware::from_fn_with_state(app.clone(), headers))
@@ -264,15 +279,19 @@ async fn run() -> Result<(), String> {
         vault,
         db: RwLock::new(db),
         provider: Default::default(),
-        recheck: Default::default(),
+        rechecking: Default::default(),
         inviting: Default::default(),
         rows: Default::default(),
         layouts: Default::default(),
         pages: Default::default(),
-        visiting: Default::default(),
+        visiting: Semaphore::new(board::VISITORS as usize),
+        showing: Arc::new(Semaphore::new(pictures::ROOM as usize)),
+        editing: Default::default(),
+        choices: Default::default(),
         emoji: Default::default(),
         usage: Default::default(),
         storage_http: auth::client(false),
+        outside_http: pictures::outside_client(https),
         own: Default::default(),
         import: Default::default(),
         sync: Default::default(),

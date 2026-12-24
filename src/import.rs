@@ -205,15 +205,6 @@ impl App {
         Ok(())
     }
 
-    async fn fetch_picture(&self, url: &str) -> Res<Vec<u8>> {
-        let bad = |e: reqwest::Error| Fail::from_call("The site a picture is on", "A picture could not be downloaded.", e);
-        let r = self.http.get(url).send().await.and_then(|r| r.error_for_status()).map_err(bad)?;
-        if r.content_length().is_some_and(|n| n > 12 << 20) {
-            return Err(Fail::bad("A picture is larger than 12 MB."));
-        }
-        Ok(r.bytes().await.map_err(bad)?.to_vec())
-    }
-
     async fn bring_over(self: &Arc<Self>) -> Res<()> {
         let mut trackers = self.trackers().await?;
         // The main tracker's views and field order win.
@@ -348,10 +339,7 @@ impl App {
         self.step(|p| p.step = "Saving".into());
         self.save_columns(&columns).await?;
         self.save_views(&views).await?;
-        self.db().run("DELETE FROM titles", &[]).await?;
-        for t in &titles {
-            self.save_title(t).await?;
-        }
+        self.replace_titles(&titles).await?;
         self.replace_links(&links).await?;
         self.fill_in().await?;
         let count = titles.len();
@@ -415,6 +403,10 @@ impl App {
 
     /// Starts using the copy, or goes back to Notion.
     pub async fn switch(&self, by: &User, own: bool) -> Res<()> {
+        // The copy ends by replacing every title here, which must never happen to titles people are already changing.
+        if self.import_progress().running {
+            return Err(Fail::new(409, "Everything is still being copied from Notion. Wait for that to finish first."));
+        }
         if own && self.db().row("SELECT id FROM titles WHERE removed = 0", &[]).await?.is_none() {
             return Err(Fail::bad("Copy everything from Notion first."));
         }

@@ -8,7 +8,7 @@ use crate::{
     auth::{User, now},
     board::{Group, View},
     crypto,
-    db::{int, text},
+    db::{Val, int, text},
     edit::flat,
     error::{Fail, Res},
     logos,
@@ -114,6 +114,34 @@ macro_rules! titles {
             $rest
         )
     };
+}
+
+const NEW_TITLE: &str = "INSERT INTO titles (source, item, data, facts, episodes, cover, icon, videos, notes, by_hand, seen, updates, ignored, created, checked, removed, poster, run, id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+
+/// A title as it is saved, in the order of the statement above.
+fn kept(t: &Title) -> Vec<Val> {
+    vals![
+        &t.source,
+        &t.item,
+        json(&t.data),
+        json(&t.facts),
+        json(&t.episodes),
+        &t.cover,
+        &t.icon,
+        json(&t.videos),
+        &t.notes,
+        json(&t.by_hand),
+        json(&t.seen),
+        json(&t.updates),
+        json(&t.ignored),
+        t.created,
+        t.checked,
+        t.removed,
+        &t.poster,
+        &t.run,
+        &t.id
+    ]
+    .to_vec()
 }
 
 fn title(r: &AnyRow) -> Title {
@@ -556,6 +584,7 @@ impl App {
 
     /// Adds dropdown choices that a value uses and the field doesn't have yet.
     pub async fn learn_options(&self, values: &Values) -> Res<()> {
+        let _only = self.choices.lock().await;
         let mut columns = self.columns().await?;
         let mut grew = false;
         for c in columns.iter_mut().filter(|c| matches!(c.kind.as_str(), "select" | "multi_select")) {
@@ -614,34 +643,12 @@ impl App {
 
     /// Saves this one row. Everything else should use `save_title`, or the rows of a run drift apart.
     pub async fn write_title(&self, t: &Title) -> Res<()> {
-        // Written as one statement each way, so a title is never half saved.
-        let v = vals![
-            &t.source,
-            &t.item,
-            json(&t.data),
-            json(&t.facts),
-            json(&t.episodes),
-            &t.cover,
-            &t.icon,
-            json(&t.videos),
-            &t.notes,
-            json(&t.by_hand),
-            json(&t.seen),
-            json(&t.updates),
-            json(&t.ignored),
-            t.created,
-            t.checked,
-            t.removed,
-            &t.poster,
-            &t.run,
-            &t.id
-        ];
-        let changed = self.db().run("UPDATE titles SET source = ?, item = ?, data = ?, facts = ?, episodes = ?, cover = ?, icon = ?, videos = ?, notes = ?, by_hand = ?, seen = ?, updates = ?, ignored = ?, created = ?, checked = ?, removed = ?, poster = ?, run = ? WHERE id = ?", v).await?;
-        // MySQL counts only rows that actually changed, so zero can also mean "already exactly like this".
-        if changed == 0 && self.db().row("SELECT id FROM titles WHERE id = ?", vals![&t.id]).await?.is_none() {
-            self.db().run("INSERT INTO titles (source, item, data, facts, episodes, cover, icon, videos, notes, by_hand, seen, updates, ignored, created, checked, removed, poster, run, id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", v).await?;
-        }
-        Ok(())
+        self.db().put("UPDATE titles SET source = ?, item = ?, data = ?, facts = ?, episodes = ?, cover = ?, icon = ?, videos = ?, notes = ?, by_hand = ?, seen = ?, updates = ?, ignored = ?, created = ?, checked = ?, removed = ?, poster = ?, run = ? WHERE id = ?", NEW_TITLE, &kept(t)).await
+    }
+
+    /// Puts these titles in place of every other, or changes nothing if that fails.
+    pub async fn replace_titles(&self, all: &[Title]) -> Res<()> {
+        self.db().replace("DELETE FROM titles", NEW_TITLE, &all.iter().map(kept).collect::<Vec<_>>()).await
     }
 
     pub fn title_link(&self, id: &str) -> String {

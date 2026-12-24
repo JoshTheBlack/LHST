@@ -11,17 +11,71 @@ use crate::{
     vals,
 };
 use axum::{
+    body::Bytes,
     extract::{Path, State},
     http::header,
     response::{IntoResponse, Response},
 };
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
-use url::Url;
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::sync::OwnedSemaphorePermit;
+use url::{Host, Url};
 
 /// The largest file kept, which is far more than artwork needs once it has been made smaller.
 const LARGEST: usize = 12 << 20;
+
+/// How much memory, in KB, pictures on their way to browsers may take up together. Anyone can ask for pictures, as
+/// many at once as they like, and the app is given little memory.
+pub const ROOM: u32 = 24 << 10;
+
+/// Reads an answer up to a size, or gives nothing if it is larger. The length it announces can be missing or wrong, so what arrives is counted.
+async fn read_within(mut r: reqwest::Response, most: usize) -> Result<Option<Vec<u8>>, reqwest::Error> {
+    let mut out = vec![];
+    while let Some(part) = r.chunk().await? {
+        if out.len() + part.len() > most {
+            return Ok(None);
+        }
+        out.extend_from_slice(&part);
+    }
+    Ok(Some(out))
+}
+
+/// Whether an address is on the open internet, as opposed to this server, the network around it or a cloud's internal services.
+fn public(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(a) => {
+            let [x, y, z, _] = a.octets();
+            let set_aside = matches!((x, y, z), (0, ..) | (100, 64..=127, _) | (192, 0, 0) | (198, 18..=19, _) | (224.., ..));
+            !(set_aside || a.is_private() || a.is_loopback() || a.is_link_local() || a.is_documentation())
+        }
+        IpAddr::V6(a) => {
+            // Only this range is given out. The exceptions in it lead to IPv4 addresses, or are for documentation.
+            let s = a.segments();
+            s[0] & 0xe000 == 0x2000 && !matches!((s[0], s[1]), (0x2001, 0 | 0xdb8) | (0x2002, _))
+        }
+    }
+}
+
+/// Looks up names, leaving out every address that isn't on the open internet.
+struct Outside;
+
+impl reqwest::dns::Resolve for Outside {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let found: Vec<SocketAddr> = tokio::net::lookup_host((name.as_str(), 0)).await?.filter(|a| public(a.ip())).collect();
+            if found.is_empty() { Err("not on the open internet".into()) } else { Ok(Box::new(found.into_iter()) as reqwest::dns::Addrs) }
+        })
+    }
+}
+
+pub fn outside_client(https_only: bool) -> reqwest::Client {
+    crate::auth::client_settings(https_only).dns_resolver(Arc::new(Outside)).build().expect("the HTTP client settings are valid")
+}
 
 #[derive(Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Bucket {
@@ -97,7 +151,7 @@ impl Bucket {
         if !r.status().is_success() {
             return Err(refused(&r));
         }
-        Ok(r.bytes().await.map_err(|e| down(crate::error::cause(e)))?.to_vec())
+        read_within(r, LARGEST).await.map_err(|e| down(crate::error::cause(e)))?.ok_or_else(|| down("the file is larger than any the app keeps"))
     }
 
     async fn delete(&self, http: &reqwest::Client, id: &str) -> Res<()> {
@@ -145,6 +199,27 @@ pub fn mime_of(b: &[u8]) -> Option<&'static str> {
 }
 
 impl App {
+    /// Downloads a picture from an address someone else chose.
+    pub async fn fetch_picture(&self, url: &str) -> Res<Vec<u8>> {
+        // A name is checked when it is looked up, but an address written as numbers never is.
+        let inside = match Url::parse(url).ok().as_ref().and_then(Url::host) {
+            Some(Host::Ipv4(a)) => !public(a.into()),
+            Some(Host::Ipv6(a)) => !public(a.into()),
+            Some(Host::Domain(_)) => false,
+            None => true,
+        };
+        if inside {
+            return Err(Fail::bad("A picture's address doesn't lead to a website."));
+        }
+        self.download(&self.outside_http, url, "The site a picture is on", "A picture could not be downloaded.").await
+    }
+
+    pub async fn download(&self, http: &reqwest::Client, url: &str, who: &str, failed: &str) -> Res<Vec<u8>> {
+        let bad = |e: reqwest::Error| Fail::from_call(who, failed, e);
+        let r = http.get(url).send().await.and_then(|r| r.error_for_status()).map_err(bad)?;
+        read_within(r, LARGEST).await.map_err(bad)?.ok_or_else(|| Fail::bad("A picture is larger than 12 MB."))
+    }
+
     pub async fn bucket(&self) -> Res<Option<Bucket>> {
         if let Some(b) = &self.cfg.bucket {
             return Ok(Some(b.clone()));
@@ -257,9 +332,27 @@ pub async fn show(State(app): State<Arc<App>>, Path(id): Path<String>) -> Res<Re
     if id_in(&address(&id)).is_none() {
         return Err(Fail::new(404, "There's nothing at this address."));
     }
+    let size = app.db().row("SELECT size FROM pictures WHERE id = ?", vals![&id]).await?.map_or(0, |r| crate::db::int(&r, "size"));
+    let kb = (size / 1024 + 1).clamp(1, ROOM.into()) as u32;
+    // Reading one from the database takes about three times its size for a moment, since it is kept as text there.
+    let turn = tokio::time::timeout(Duration::from_secs(15), app.showing.clone().acquire_many_owned((kb * 3).min(ROOM))).await;
+    let Ok(Ok(mut room)) = turn else { return Err(Fail::busy(15, "Too many pictures are being loaded. Please try again in a moment.")) };
     let (mime, bytes) = app.picture_bytes(&id).await?;
+    let bytes = Bytes::from_owner(Sending { _room: room.split(kb as usize), bytes });
     // The address is made from the picture itself, so what is behind it never changes.
     Ok(([(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "public, max-age=31536000, immutable".into())], bytes).into_response())
+}
+
+/// A picture on its way to a browser, which takes up its room until the last of it has gone out.
+struct Sending {
+    bytes: Vec<u8>,
+    _room: Option<OwnedSemaphorePermit>,
+}
+
+impl AsRef<[u8]> for Sending {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
 }
 
 #[cfg(test)]
@@ -284,6 +377,33 @@ mod tests {
         );
         assert_eq!(a.rsplit('=').next().unwrap().len(), 64);
         assert_eq!(encoded("a b/é"), "a%20b%2F%C3%A9");
+    }
+
+    #[test]
+    fn pictures_only_come_from_the_open_internet() {
+        for yes in ["1.1.1.1", "192.0.77.2", "2606:4700::1111"] {
+            assert!(public(yes.parse().unwrap()), "{yes}");
+        }
+        for no in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.18.0.2",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.100.100.200",
+            "0.0.0.0",
+            "255.255.255.255",
+            "224.0.0.1",
+            "::1",
+            "::",
+            "fe80::1",
+            "fd00::1",
+            "::ffff:10.0.0.1",
+            "64:ff9b::a00:1",
+            "2002:a00:1::",
+        ] {
+            assert!(!public(no.parse().unwrap()), "{no}");
+        }
     }
 
     #[test]

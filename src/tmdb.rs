@@ -150,9 +150,7 @@ impl App {
         }
         // TMDB serves every SVG logo as a PNG too, so the app never has to handle SVG.
         let path = path.replace(".svg", ".png");
-        let bad = |e: reqwest::Error| Fail::from_call("TMDB", "TMDB did not return the image.", e);
-        let r = self.http.get(image(&path, "w500")).send().await.and_then(|r| r.error_for_status()).map_err(bad)?;
-        Ok(r.bytes().await.map_err(bad)?.to_vec())
+        self.download(&self.http, &image(&path, "w500"), "TMDB", "TMDB did not return the image.").await
     }
 }
 

@@ -236,6 +236,16 @@ impl Db {
         }
     }
 
+    /// Saves a row, whether or not it is there already. Both statements take the same values, with the row's key last.
+    /// Each is a single step, so there is never a moment in which the row is gone.
+    pub async fn put(&self, update: &'static str, insert: &'static str, args: &[Val]) -> Res<()> {
+        // MySQL counts only rows that actually changed, so zero can also mean "already exactly like this". The insert is then refused, which does no harm.
+        if self.run(update, args).await? == 0 {
+            self.claim(insert, args).await?;
+        }
+        Ok(())
+    }
+
     /// Swaps a table's contents for new ones, or leaves it alone if anything goes wrong.
     pub async fn replace(&self, clear: &'static str, insert: &'static str, rows: &[Vec<Val>]) -> Res<()> {
         let mut tx = self.pool.begin().await?;
@@ -256,9 +266,13 @@ impl Db {
         let mut tx = target.pool.begin().await?;
         for (name, columns, _) in TABLES {
             let names: Vec<_> = columns.iter().map(|c| c.0).collect();
-            let rows = sqlx::query(AssertSqlSafe(format!("SELECT {} FROM {name}", names.join(", ")))).fetch_all(&self.pool).await?;
+            // Every table's first column is its key. Rows are read one at a time, because pictures together can be larger than the app's memory.
+            let key = names[0];
+            let keys = sqlx::query(AssertSqlSafe(format!("SELECT {key} FROM {name}"))).fetch_all(&self.pool).await?;
+            let find = self.sql(&format!("SELECT {} FROM {name} WHERE {key} = ?", names.join(", ")));
             let insert = target.sql(&format!("INSERT INTO {name} ({}) VALUES ({})", names.join(", "), vec!["?"; names.len()].join(", ")));
-            for r in rows {
+            for k in keys {
+                let Some(r) = sqlx::query(AssertSqlSafe(find.clone())).bind(text(&k, key)).fetch_optional(&self.pool).await? else { continue };
                 let args: Vec<Val> = columns.iter().map(|(c, k)| if *k == Int { Val::I(int(&r, c)) } else { Val::S(text(&r, c)) }).collect();
                 bind(sqlx::query(AssertSqlSafe(insert.clone())), &args).execute(&mut *tx).await?;
                 copied += 1;

@@ -13,7 +13,7 @@ use crate::{
     notion::{entry, runs},
     pages::{Ways, csrf, page_with},
     tmdb::{list, s},
-    tracker::{Tracker, Values, mismatches, web_link, youtube_key},
+    tracker::{Tracker, Values, mismatches, origin, web_link, youtube_key},
     vals,
 };
 use axum::{
@@ -214,6 +214,9 @@ pub fn view(v: &Value, names: &HashMap<String, String>) -> Option<View> {
     })
 }
 
+/// How many pages are built for visitors at the same time.
+pub const VISITORS: u32 = 8;
+
 #[derive(Serialize, ToSchema)]
 pub struct Group {
     /// Empty when the view isn't grouped, or for rows without a value.
@@ -402,15 +405,14 @@ impl App {
         Ok((entry(&p), on.ok_or_else(missing)?))
     }
 
-    /// Waits for a turn to read from Notion on behalf of someone who isn't signed in. One at a time, and mostly
-    /// answered from memory, so no number of visitors can use up the requests that editors need.
-    async fn visitors_turn(&self) -> Res<Option<tokio::sync::MutexGuard<'_, ()>>> {
-        if self.own() {
-            return Ok(None);
-        }
-        match tokio::time::timeout(Duration::from_secs(15), self.visiting.lock()).await {
-            Ok(turn) => Ok(Some(turn)),
-            Err(_) => Err(Fail::busy(15, "The tracker is busy. Please try again in a moment.")),
+    /// Waits for a turn to build a page for someone who isn't signed in. A few at a time, so that no number of visitors
+    /// can fill the app's memory. While titles are in Notion it is one at a time, and mostly answered from memory, so
+    /// that they can't use up the requests that editors need either.
+    async fn visitors_turn(&self) -> Res<tokio::sync::SemaphorePermit<'_>> {
+        let turn = self.visiting.acquire_many(if self.own() { 1 } else { VISITORS });
+        match tokio::time::timeout(Duration::from_secs(15), turn).await {
+            Ok(Ok(turn)) => Ok(turn),
+            _ => Err(Fail::busy(15, "The tracker is busy. Please try again in a moment.")),
         }
     }
 
@@ -617,8 +619,7 @@ impl Hosts {
         if crate::pictures::id_in(link).is_some() {
             return Some(link.into());
         }
-        let u = url::Url::parse(link).ok().filter(|u| u.scheme() == "https")?;
-        self.0.insert(u.origin().ascii_serialization());
+        self.0.insert(origin(link)?);
         // TMDB offers smaller copies, which are plenty here.
         Some(link.replace("https://image.tmdb.org/t/p/original/", "https://image.tmdb.org/t/p/w780/"))
     }
@@ -1068,7 +1069,7 @@ fn left_in(e: &Entry, year: i64, today: Date) -> bool {
 
 pub async fn show(State(app): State<Arc<App>>, Visitor(user): Visitor, Query(q): Query<Which>) -> Res<Response> {
     let user = user.as_ref();
-    let turn = if user.is_none() { app.visitors_turn().await? } else { None };
+    let turn = if user.is_none() { Some(app.visitors_turn().await?) } else { None };
     let trackers = app.trackers().await?;
     // Views are shared by every year once titles are kept here, so the first tracker's stand for all.
     let mut own = if app.own() { app.own_views().await? } else { vec![] };
@@ -1322,7 +1323,7 @@ pub async fn title(State(app): State<Arc<App>>, Visitor(user): Visitor, Path(id)
     {
         return Ok(Redirect::to(&title_address(&now, &q.v)).into_response());
     }
-    let _turn = if user.is_none() { app.visitors_turn().await? } else { None };
+    let _turn = if user.is_none() { Some(app.visitors_turn().await?) } else { None };
     let found = if user.is_none() && !app.own() { app.title_for_visitor(&id).await? } else { app.title_page(&id).await? };
     let editor = user.as_ref().is_some_and(|u| u.editor);
     title_view(&app, user.as_ref(), found, Mode { view: &q.v, edit: if editor { &q.edit } else { "" }, saved: &q.saved, problem: None, boxes: None }).await
@@ -1467,6 +1468,7 @@ pub async fn details(State(app): State<Arc<App>>, Visitor(user): Visitor, Path(i
     if !app.own() {
         return Err(Fail::new(404, "There's nothing at this address."));
     }
+    let _turn = if user.is_none() { Some(app.visitors_turn().await?) } else { None };
     let (mut e, _) = app.title_page(&id).await?;
     for_visitor(&app, user.as_ref(), std::iter::once(&mut e)).await?;
     let (have, columns, page) = (app.logo_names().await?, app.columns().await?, app.template().await?);

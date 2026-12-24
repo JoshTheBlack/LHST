@@ -10,7 +10,7 @@ use crate::{
     logos::Logo,
     model::{Field, Row},
     tmdb::{self, Kind, is_image_path},
-    tracker::{Content, Draft, MAX_VIDEOS, NewEntry, Tracker, Values, Video, youtube_key},
+    tracker::{Content, Draft, MAX_VIDEOS, NewEntry, Tracker, Values, Video, origin, youtube_key},
 };
 use axum::{
     extract::{Path, Query, State},
@@ -588,8 +588,8 @@ fn entry_inputs(user: &User, kind: Kind, id: Option<u64>, season: Option<u32>) -
 /// Lets the page show YouTube's thumbnails, and one cover that is hosted somewhere other than TMDB.
 pub fn allow_image(mut r: Response, cover: Option<&str>) -> Response {
     let mut hosts = "https://i.ytimg.com".to_string();
-    if let Some(u) = cover.and_then(|c| url::Url::parse(c).ok()).filter(|u| u.scheme() == "https") {
-        hosts = format!("{hosts} {}", u.origin().ascii_serialization());
+    if let Some(o) = cover.and_then(origin) {
+        hosts = format!("{hosts} {o}");
     }
     r.extensions_mut().insert(Outside { images: hosts, players: false });
     r
