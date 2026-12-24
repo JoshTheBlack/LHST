@@ -104,6 +104,36 @@ fn no_id(link: &str) -> &'static str {
     }
 }
 
+/// A list in Notion, which hands out at most a hundred things at a time.
+pub struct Parts {
+    path: String,
+    body: Value,
+    more: bool,
+}
+
+impl Parts {
+    fn new(path: String, mut body: Value) -> Self {
+        body["page_size"] = json!(100);
+        Self { path, body, more: true }
+    }
+
+    /// Nothing once all of it has been read.
+    pub async fn next(&mut self, app: &App) -> Res<Option<Vec<Value>>> {
+        if !self.more {
+            return Ok(None);
+        }
+        let mut r = app.notion_post(&self.path, &self.body).await?;
+        match s(&r["next_cursor"]) {
+            Some(c) => self.body["start_cursor"] = json!(c),
+            None => self.more = false,
+        }
+        Ok(Some(match r["results"].take() {
+            Value::Array(part) => part,
+            _ => vec![],
+        }))
+    }
+}
+
 impl App {
     async fn notion_send(&self, build: impl Fn(&reqwest::Client) -> reqwest::RequestBuilder) -> Res<Value> {
         let token = self.setting("notion_token").await?.ok_or_else(|| Fail::not_set_up("The Notion key has not been set up yet. An administrator can add it under Settings."))?;
@@ -151,27 +181,24 @@ impl App {
         Ok((name, source))
     }
 
+    /// Every page in a Notion tracker, a part at a time.
+    pub fn rows_of(source: &str) -> Parts {
+        Parts::new(format!("data_sources/{source}/query"), json!({}))
+    }
+
     /// Trackers shared with the Notion key that aren't connected yet, newest year first.
     pub async fn available(&self) -> Res<Vec<Available>> {
         let known: Vec<String> = self.trackers().await?.into_iter().map(|t| t.source).collect();
-        let (mut out, mut cursor) = (vec![], None::<String>);
-        loop {
-            let mut body = json!({"filter": {"property": "object", "value": "data_source"}, "page_size": 100});
-            if let Some(c) = &cursor {
-                body["start_cursor"] = json!(c);
-            }
-            let r = self.notion_post("search", &body).await?;
-            for d in list(&r["results"]) {
+        let mut out = vec![];
+        let mut parts = Parts::new("search".into(), json!({"filter": {"property": "object", "value": "data_source"}}));
+        while let Some(part) = parts.next(self).await? {
+            for d in &part {
                 let (Some(source), Some(id)) = (s(&d["id"]), s(&d["parent"]["database_id"])) else { continue };
                 if known.contains(&source) || d["in_trash"] == true || NEEDED.iter().any(|n| d["properties"][*n].is_null()) {
                     continue;
                 }
                 let name: String = list(&d["title"]).iter().filter_map(|t| t["plain_text"].as_str()).collect();
                 out.push(Available { year: year_in(&name), id, name });
-            }
-            cursor = s(&r["next_cursor"]);
-            if cursor.is_none() {
-                break;
             }
         }
         out.sort_by(|a, b| b.year.cmp(&a.year).then_with(|| a.name.cmp(&b.name)));
@@ -202,18 +229,9 @@ impl App {
     }
 
     pub async fn query_rows(&self, source: &str) -> Res<Vec<Entry>> {
-        let (mut out, mut cursor) = (vec![], None::<String>);
-        loop {
-            let mut body = json!({"page_size": 100});
-            if let Some(c) = &cursor {
-                body["start_cursor"] = json!(c);
-            }
-            let r = self.notion_post(&format!("data_sources/{source}/query"), &body).await?;
-            out.extend(list(&r["results"]).iter().map(entry));
-            cursor = s(&r["next_cursor"]);
-            if cursor.is_none() {
-                break;
-            }
+        let (mut out, mut parts) = (vec![], Self::rows_of(source));
+        while let Some(part) = parts.next(self).await? {
+            out.extend(part.iter().map(entry));
         }
         Ok(out)
     }

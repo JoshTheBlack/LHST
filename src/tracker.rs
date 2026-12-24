@@ -44,6 +44,14 @@ pub enum Content {
 
 pub type Values = BTreeMap<String, Content>;
 
+/// A field's text, trimmed. Blank when it has none, or holds a list or dates.
+pub fn text_in<'a>(values: &'a Values, field: &str) -> &'a str {
+    match values.get(field) {
+        Some(Content::One(v)) => v.trim(),
+        _ => "",
+    }
+}
+
 #[derive(Serialize, ToSchema)]
 pub struct Draft {
     pub kind: Kind,
@@ -134,10 +142,7 @@ impl NewEntry {
 
     /// Works out what follows from the start date, where it was left blank. TBD is a choice and stays.
     pub fn fill_in(&mut self, tracker_year: i64, fields: &[Field]) {
-        let one = |f: &str| match self.values.get(f) {
-            Some(Content::One(v)) => v.trim().to_string(),
-            _ => String::new(),
-        };
+        let one = |f: &str| text_in(&self.values, f);
         let start = self.start();
         let (quarter, year) = start.map_or(("TBD".into(), tracker_year.to_string()), |s| quarter_year(s, tracker_year));
         let day = if one("Category") == "Television" { start.map_or("TBD", week_day) } else { "" };
@@ -153,14 +158,10 @@ impl NewEntry {
 
     /// What tells this title from others: its TMDB number, or its name and season when it has none.
     fn item(&self) -> String {
-        let one = |f: &str| match self.values.get(f) {
-            Some(Content::One(v)) => v.trim().to_lowercase(),
-            _ => String::new(),
-        };
-        match (self.tmdb_id, self.season) {
-            (Some(id), Some(n)) => format!("{}:{id}:{n}", self.kind.path()),
-            (Some(id), None) => format!("{}:{id}", self.kind.path()),
-            (None, _) => format!("{BY_HAND}{}", crypto::hash(&format!("{}\0{}\0{}", self.kind.path(), one("Title"), one("Season")))),
+        let one = |f: &str| text_in(&self.values, f).to_lowercase();
+        match self.tmdb_id {
+            Some(id) => tmdb::Item { kind: self.kind, id, season: self.season }.to_string(),
+            None => format!("{BY_HAND}{}", crypto::hash(&format!("{}\0{}\0{}", self.kind.path(), one("Title"), one("Season")))),
         }
     }
 }
@@ -554,11 +555,9 @@ impl App {
 
     pub async fn mark_added(&self, hits: &mut [tmdb::Hit]) -> Res<()> {
         let rows = self.db().rows("SELECT DISTINCT item FROM entries WHERE page_id <> '' ORDER BY item", &[]).await?;
-        for item in rows.iter().map(|r| text(r, "item")) {
-            let mut p = item.split(':');
-            let (kind, id, season) = (p.next(), p.next().and_then(|i| i.parse().ok()), p.next().unwrap_or_default());
-            for h in hits.iter_mut().filter(|h| Some(h.kind.path()) == kind && Some(h.tmdb_id) == id) {
-                h.added.push(if season.is_empty() { "Movie".into() } else { format!("S{season:0>2}") });
+        for item in rows.iter().filter_map(|r| tmdb::Item::read(&text(r, "item"))) {
+            for h in hits.iter_mut().filter(|h| (h.kind, h.tmdb_id) == (item.kind, item.id)) {
+                h.added.push(item.season.map_or("Movie".into(), |n| format!("S{n:02}")));
             }
         }
         Ok(())
@@ -804,7 +803,7 @@ impl App {
     /// The other trackers a show belongs in, because it airs in their years too. A movie's dates are only its opening week.
     pub async fn also_in(&self, e: &NewEntry, t: &Tracker) -> Res<Vec<Tracker>> {
         let Some(Content::Range { start, end: Some(end) }) = e.values.get("Air Dates") else { return Ok(vec![]) };
-        let show = matches!(e.values.get("Category"), Some(Content::One(c)) if c == "Television");
+        let show = text_in(&e.values, "Category") == "Television";
         let (Ok(start), Ok(end), true) = (start.parse::<Date>(), end.parse::<Date>(), show) else { return Ok(vec![]) };
         let years = start.year() as i64..=end.year() as i64;
         let mut all = self.trackers().await?;
@@ -885,11 +884,8 @@ impl App {
 
     async fn add_to(&self, user: &User, e: &NewEntry, t: &Tracker, when: i64) -> Res<Added> {
         let props = self.check(e, &self.fields(&t.source).await?)?;
-        let one = |f: &str| match e.values.get(f) {
-            Some(Content::One(v)) => v.trim().to_string(),
-            _ => String::new(),
-        };
-        let (title, season) = (one("Title"), one("Season"));
+        let one = |f: &str| text_in(&e.values, f);
+        let (title, season) = (one("Title").to_string(), one("Season").to_string());
         let imdb = one("IMDb").split("/title/").nth(1).and_then(|r| r.split('/').next()).unwrap_or_default().to_string();
 
         let item = e.item();
@@ -923,7 +919,7 @@ impl App {
                 x.item = item.clone();
                 e.values.iter().for_each(|(k, v)| x.set(k, v));
                 x.cover = e.cover.clone().unwrap_or_default();
-                x.videos = if e.videos.is_empty() { vec![one("Trailer")] } else { e.videos.clone() };
+                x.videos = if e.videos.is_empty() { vec![one("Trailer").into()] } else { e.videos.clone() };
                 x.videos.retain(|v| !v.is_empty());
                 self.save_title(&x).await?;
                 // Draws and keeps the platform's logo if this is its first title.
@@ -934,7 +930,7 @@ impl App {
                 }
                 return Ok(Added { url: self.title_link(&x.id), page_id: x.id, also: vec![], problem: None });
             }
-            let icon = self.icon(e, &one("Category")).await?;
+            let icon = self.icon(e, one("Category")).await?;
             let mut body = json!({"parent": {"type": "data_source_id", "data_source_id": t.source}, "properties": props, "icon": icon});
             if let Some(c) = &e.cover {
                 body["cover"] = json!({"type": "external", "external": {"url": c}});
@@ -966,10 +962,7 @@ impl App {
 
     /// The logo an entry will get. A missing one is never worth losing the entry over.
     pub async fn entry_logo(&self, e: &NewEntry) -> Logo {
-        let one = |f: &str| match e.values.get(f) {
-            Some(Content::One(v)) => v.trim(),
-            _ => "",
-        };
+        let one = |f: &str| text_in(&e.values, f);
         // The form's category decides, because a person may file a TMDB movie as television or the reverse.
         let (platform, kind) = (one("Studio/Platform"), if one("Category") == "Television" { Kind::Tv } else { Kind::Movie });
         let find = async {

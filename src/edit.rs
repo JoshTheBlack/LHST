@@ -11,7 +11,7 @@ use crate::{
     pages::{art_picker, cover_of, csrf, input, thumbnail, values, video_list},
     run::whole,
     store::Kept,
-    tmdb::{Kind, list, s},
+    tmdb::{Item, Kind, list, s},
     tracker::{Content, MAX_VIDEOS, OTHER, Tracker, Values, Video, cleared, property, video_block, videos, web_link, youtube_key},
     vals,
 };
@@ -88,15 +88,13 @@ impl App {
             && let Some(t) = self.find_title(&e.row.page_id).await?.filter(|t| !t.item.is_empty())
         {
             by_hand = crate::tracker::by_hand(&t.item);
-            let mut p = t.item.split(':');
-            if let (Some(kind), Some(Ok(id))) = (p.next(), p.next().map(str::parse)) {
-                return Ok(Some((if kind == "tv" { Kind::Tv } else { Kind::Movie }, id)));
+            if let Some(i) = Item::read(&t.item) {
+                return Ok(Some((i.kind, i.id)));
             }
         }
         let kept = self.db().row("SELECT item FROM entries WHERE page_id = ?", vals![&e.row.page_id]).await?.map(|r| crate::db::text(&r, "item")).unwrap_or_default();
-        let mut parts = kept.split(':');
-        if let (Some(kind), Some(Ok(id))) = (parts.next(), parts.next().map(str::parse)) {
-            return Ok(Some((if kind == "tv" { Kind::Tv } else { Kind::Movie }, id)));
+        if let Some(i) = Item::read(&kept) {
+            return Ok(Some((i.kind, i.id)));
         }
         let kind = if e.row.category.contains("Movie") { Kind::Movie } else { Kind::Tv };
         let imdb: String = e.row.imdb.split("/title/tt").nth(1).unwrap_or_default().chars().take_while(char::is_ascii_digit).collect();
@@ -118,8 +116,7 @@ impl App {
 
     pub async fn suggestions(&self, e: &Entry) -> Res<Suggestions> {
         let Some((kind, id)) = self.on_tmdb(e).await? else { return Ok(Suggestions::default()) };
-        // Limited series and shows without a label have one season.
-        let season = (kind == Kind::Tv).then(|| e.row.season.trim_start_matches('S').parse().unwrap_or(1));
+        let season = Item::labelled(kind, id, &e.row.season).season;
         let of_season = async {
             match season {
                 // TMDB may not have the season yet, and the show's own videos are still worth offering.

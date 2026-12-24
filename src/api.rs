@@ -864,14 +864,6 @@ async fn activity(State(app): AppState, _u: FullKey) -> Reply<Vec<Event>> {
 
 // ---- Views, pages and fields ----
 
-fn only_here(app: &App) -> Result<(), ApiFail> {
-    if app.own() {
-        Ok(())
-    } else {
-        Err(Fail::bad("This works once titles are kept in the app. An administrator can change that under Settings → Keep titles in this app.").into())
-    }
-}
-
 #[derive(Deserialize, ToSchema)]
 pub struct Order {
     /// View IDs, first to last. The first view opens by default.
@@ -895,14 +887,14 @@ pub struct NewName {
 /// The views every year shares, in order.
 #[utoipa::path(get, path = "/api/v1/views", responses((status = 200, body = Vec<View>), (status = 400, body = Problem)))]
 async fn all_views(State(app): AppState, _u: KeyUser) -> Reply<Vec<View>> {
-    only_here(&app)?;
+    app.only_here()?;
     Ok(Json(app.own_views().await?))
 }
 
 /// Add a view.
 #[utoipa::path(post, path = "/api/v1/views", request_body = View, responses((status = 200, body = View), (status = 400, body = Problem)))]
 async fn add_view(State(app): AppState, KeyUser(u): KeyUser, body: Body<View>) -> Reply<View> {
-    only_here(&app)?;
+    app.only_here()?;
     let Json(v) = body?;
     Ok(Json(app.keep_view(&u, View { id: String::new(), ..v }).await?))
 }
@@ -910,7 +902,7 @@ async fn add_view(State(app): AppState, KeyUser(u): KeyUser, body: Body<View>) -
 /// Put the views in another order.
 #[utoipa::path(patch, path = "/api/v1/views", request_body = Order, responses((status = 200, body = Vec<View>), (status = 400, body = Problem)))]
 async fn order_views(State(app): AppState, KeyUser(u): KeyUser, body: Body<Order>) -> Reply<Vec<View>> {
-    only_here(&app)?;
+    app.only_here()?;
     let Json(b) = body?;
     app.order_views(&u, &b.order.iter().map(String::as_str).collect::<Vec<_>>()).await?;
     Ok(Json(app.own_views().await?))
@@ -919,7 +911,7 @@ async fn order_views(State(app): AppState, KeyUser(u): KeyUser, body: Body<Order
 /// Replace a view.
 #[utoipa::path(put, path = "/api/v1/views/{id}", params(("id" = String, Path)), request_body = View, responses((status = 200, body = View), (status = 400, body = Problem), (status = 404, body = Problem)))]
 async fn replace_view(State(app): AppState, KeyUser(u): KeyUser, Path(id): Path<String>, body: Body<View>) -> Reply<View> {
-    only_here(&app)?;
+    app.only_here()?;
     let Json(v) = body?;
     if !app.own_views().await?.iter().any(|v| v.id == id) {
         return Err(Fail::new(404, "There is no such view.").into());
@@ -930,21 +922,21 @@ async fn replace_view(State(app): AppState, KeyUser(u): KeyUser, Path(id): Path<
 /// Delete a view. Its titles stay.
 #[utoipa::path(delete, path = "/api/v1/views/{id}", params(("id" = String, Path)), responses((status = 204), (status = 400, body = Problem), (status = 404, body = Problem)))]
 async fn delete_view(State(app): AppState, KeyUser(u): KeyUser, Path(id): Path<String>) -> Done {
-    only_here(&app)?;
+    app.only_here()?;
     found(app.drop_view(&u, &id).await?)
 }
 
 /// What is on every title's page, from top to bottom.
 #[utoipa::path(get, path = "/api/v1/page", responses((status = 200, body = Vec<Piece>), (status = 400, body = Problem)))]
 async fn title_layout(State(app): AppState, _u: KeyUser) -> Reply<Vec<Piece>> {
-    only_here(&app)?;
+    app.only_here()?;
     Ok(Json(app.template().await?))
 }
 
 /// Replace the layout of every title's page.
 #[utoipa::path(put, path = "/api/v1/page", request_body = Vec<Piece>, responses((status = 204), (status = 400, body = Problem)))]
 async fn change_title_layout(State(app): AppState, KeyUser(u): KeyUser, body: Body<Vec<Piece>>) -> Done {
-    only_here(&app)?;
+    app.only_here()?;
     let Json(b) = body?;
     app.save_template(&u, &b).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -953,14 +945,14 @@ async fn change_title_layout(State(app): AppState, KeyUser(u): KeyUser, body: Bo
 /// Every field a title can have, with its options.
 #[utoipa::path(get, path = "/api/v1/fields", responses((status = 200, body = Vec<Column>), (status = 400, body = Problem)))]
 async fn columns(State(app): AppState, _u: KeyUser) -> Reply<Vec<Column>> {
-    only_here(&app)?;
+    app.only_here()?;
     Ok(Json(app.columns().await?))
 }
 
 /// Replace the list of fields and their options. Fields the app fills in can't be deleted.
 #[utoipa::path(put, path = "/api/v1/fields", request_body = NewColumns, responses((status = 200, body = Vec<Column>), (status = 400, body = Problem)))]
 async fn change_columns(State(app): AppState, KeyUser(u): KeyUser, body: Body<NewColumns>) -> Reply<Vec<Column>> {
-    only_here(&app)?;
+    app.only_here()?;
     let Json(b) = body?;
     app.change_fields(&u, b.fields, &b.renamed).await?;
     Ok(Json(app.columns().await?))
@@ -969,7 +961,7 @@ async fn change_columns(State(app): AppState, KeyUser(u): KeyUser, body: Body<Ne
 /// Rename a year.
 #[utoipa::path(patch, path = "/api/v1/trackers/{id}", params(("id" = String, Path)), request_body = NewName, responses((status = 204), (status = 400, body = Problem), (status = 404, body = Problem)))]
 async fn rename_tracker(State(app): AppState, KeyUser(u): KeyUser, Path(id): Path<String>, body: Body<NewName>) -> Done {
-    only_here(&app)?;
+    app.only_here()?;
     let Json(b) = body?;
     app.rename_tracker(&u, &id, &b.name).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -996,7 +988,7 @@ async fn updates(State(app): AppState, _u: KeyUser) -> Reply<Vec<Waiting>> {
 /// Accept or dismiss a title's waiting updates.
 #[utoipa::path(post, path = "/api/v1/entries/{page_id}/updates", params(("page_id" = String, Path)), request_body = Decision, responses((status = 204), (status = 404, body = Problem), (status = 409, body = Problem)))]
 async fn settle(State(app): AppState, KeyUser(u): KeyUser, Path(page_id): Path<String>, body: Body<Decision>) -> Done {
-    only_here(&app)?;
+    app.only_here()?;
     let Json(b) = body?;
     app.settle(&u, &page_id, &b.accept, &b.dismiss).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -1005,7 +997,7 @@ async fn settle(State(app): AppState, KeyUser(u): KeyUser, Path(page_id): Path<S
 /// Compare one title with TMDB now. Answers with everything that differs. Nothing editable changes until it is accepted.
 #[utoipa::path(post, path = "/api/v1/entries/{page_id}/refresh", params(("page_id" = String, Path)), responses((status = 200, body = Option<Waiting>), (status = 404, body = Problem)))]
 async fn refresh(State(app): AppState, _u: KeyUser, Path(page_id): Path<String>) -> Reply<Option<Waiting>> {
-    only_here(&app)?;
+    app.only_here()?;
     let mut t = app.own_title(&page_id).await?;
     app.look(&mut t, Why::Asked).await?;
     Ok(Json(app.waiting_with_clips().await?.into_iter().find(|w| w.is_for(&page_id))))
@@ -1026,7 +1018,7 @@ pub struct Thrown {
 /// Titles that were removed.
 #[utoipa::path(get, path = "/api/v1/trash", responses((status = 200, body = Vec<Thrown>), (status = 400, body = Problem)))]
 async fn trash(State(app): AppState, _u: KeyUser) -> Reply<Vec<Thrown>> {
-    only_here(&app)?;
+    app.only_here()?;
     Ok(Json(
         app.thrown()
             .await?
@@ -1039,7 +1031,7 @@ async fn trash(State(app): AppState, _u: KeyUser) -> Reply<Vec<Thrown>> {
 /// Delete everything in the trash for good. Full access.
 #[utoipa::path(delete, path = "/api/v1/trash", responses((status = 204), (status = 403, body = Problem)))]
 async fn empty_trash(State(app): AppState, FullKey(u): FullKey) -> Done {
-    only_here(&app)?;
+    app.only_here()?;
     app.empty_trash(&u, None).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1047,7 +1039,7 @@ async fn empty_trash(State(app): AppState, FullKey(u): FullKey) -> Done {
 /// Put a removed title back.
 #[utoipa::path(post, path = "/api/v1/trash/{page_id}", params(("page_id" = String, Path)), responses((status = 204), (status = 404, body = Problem)))]
 async fn restore(State(app): AppState, KeyUser(u): KeyUser, Path(page_id): Path<String>) -> Done {
-    only_here(&app)?;
+    app.only_here()?;
     app.restore(&u, &page_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1055,7 +1047,7 @@ async fn restore(State(app): AppState, KeyUser(u): KeyUser, Path(page_id): Path<
 /// Delete one removed title for good. Full access.
 #[utoipa::path(delete, path = "/api/v1/trash/{page_id}", params(("page_id" = String, Path)), responses((status = 204), (status = 403, body = Problem), (status = 404, body = Problem)))]
 async fn delete_for_good(State(app): AppState, FullKey(u): FullKey, Path(page_id): Path<String>) -> Done {
-    only_here(&app)?;
+    app.only_here()?;
     found(app.empty_trash(&u, Some(&page_id)).await? > 0)
 }
 

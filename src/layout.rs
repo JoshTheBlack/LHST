@@ -133,7 +133,7 @@ impl App {
         if !seen.iter().any(|w| *w == "@title") {
             return Err(Fail::bad("The page needs its title."));
         }
-        let setup = serde_json::to_string(pieces).unwrap_or_default();
+        let setup = crate::db::json(pieces);
         self.db()
             .replace(
                 "DELETE FROM title_views WHERE kind = 'page'",
@@ -274,7 +274,17 @@ impl App {
                 f.is = f.is.iter().filter_map(|v| if v.is_empty() { Some(String::new()) } else { now_called(c, v) }).collect();
             }
         }
-        self.save_columns(&columns).await?;
+        {
+            // Adding a title doesn't wait for this, and may have needed a choice of its own in the meantime.
+            let _only = self.choices.lock().await;
+            let mut latest = columns.clone();
+            for now in self.columns().await? {
+                let (Some(was), Some(c)) = (before.iter().find(|b| b.name == now.name), latest.iter_mut().find(|c| c.name == now.name)) else { continue };
+                let newer: Vec<Tag> = now.options.into_iter().filter(|o| !was.options.iter().chain(&c.options).any(|x| x.name == o.name)).collect();
+                c.options.extend(newer);
+            }
+            self.save_columns(&latest).await?;
+        }
         let mut kept = vec![];
         for v in views {
             kept.push(self.check_view(v).await?);
@@ -380,20 +390,10 @@ fn tabs(here: &str) -> Markup {
     }
 }
 
-fn only_here(app: &App) -> Res<()> {
-    if app.own() {
-        Ok(())
-    } else {
-        Err(Fail::bad(
-            "Layout works once titles are kept in this app. At the moment they're in Notion, so its own views and fields are used. An administrator can change that under Settings → Keep titles in this app, and Notion will stay in step.",
-        ))
-    }
-}
-
 // ---- Views ----
 
 pub async fn views(State(app): AppState, Editor(user): Editor) -> Res<Html<String>> {
-    only_here(&app)?;
+    app.only_here()?;
     let views = app.own_views().await?;
     Ok(page(
         &user,
@@ -430,7 +430,7 @@ pub async fn views(State(app): AppState, Editor(user): Editor) -> Res<Html<Strin
 }
 
 pub async fn change_views(State(app): AppState, s: Submitted) -> Res<Redirect> {
-    only_here(&app)?;
+    app.only_here()?;
     if s.form.get("do") == "add" {
         let v = app.keep_view(&s.user, View { id: String::new(), ..View::new(s.form.get("name"), s.form.get("kind"), &["Title", "Air Dates", "Season", "Logline"]) }).await?;
         return Ok(Redirect::to(&format!("/admin/layout/view/{}", v.id)));
@@ -493,7 +493,7 @@ fn sort_row(columns: &[Column], s: &Sort) -> Markup {
 }
 
 pub async fn view(State(app): AppState, Editor(user): Editor, Path(id): Path<String>) -> Res<Response> {
-    only_here(&app)?;
+    app.only_here()?;
     let v = app.own_views().await?.into_iter().find(|v| v.id == id).ok_or_else(|| Fail::new(404, "There is no such view."))?;
     let columns = app.columns().await?;
     let label = |n: &str| columns.iter().find(|c| c.name == n).map_or(n.to_string(), |c| c.label.clone());
@@ -606,7 +606,7 @@ fn read_view(f: &Fields, id: &str) -> View {
 }
 
 pub async fn change_view(State(app): AppState, Path(id): Path<String>, s: Submitted) -> Res<Redirect> {
-    only_here(&app)?;
+    app.only_here()?;
     if s.form.get("do") == "delete" {
         app.drop_view(&s.user, &id).await?;
         return Ok(Redirect::to("/admin/layout"));
@@ -619,7 +619,7 @@ pub async fn change_view(State(app): AppState, Path(id): Path<String>, s: Submit
 }
 
 pub async fn preview_view(State(app): AppState, Path(id): Path<String>, s: Submitted) -> Res<Response> {
-    only_here(&app)?;
+    app.only_here()?;
     let mut v = app.check_view(read_view(&s.form, &id)).await?;
     let columns = app.columns().await?;
     for f in &mut v.fields {
@@ -646,7 +646,7 @@ fn page_row(p: &Piece, label: &str, from: &str) -> Markup {
 }
 
 pub async fn title_page(State(app): AppState, Editor(user): Editor) -> Res<Response> {
-    only_here(&app)?;
+    app.only_here()?;
     let columns = app.columns().await?;
     let known = |w: &str| {
         PARTS.iter().find(|(k, _)| *k == w).map(|(_, n)| (n.to_string(), "Part of the page")).or_else(|| columns.iter().find(|c| c.name == w).map(|c| (c.label.clone(), origin(c))))
@@ -694,14 +694,14 @@ fn read_page(f: &Fields) -> Vec<Piece> {
 }
 
 pub async fn change_page(State(app): AppState, s: Submitted) -> Res<Redirect> {
-    only_here(&app)?;
+    app.only_here()?;
     let pieces = if s.form.get("do") == "reset" { first_template() } else { read_page(&s.form) };
     app.save_template(&s.user, &pieces).await?;
     Ok(Redirect::to("/admin/layout/page"))
 }
 
 pub async fn preview_page(State(app): AppState, s: Submitted) -> Res<Response> {
-    only_here(&app)?;
+    app.only_here()?;
     board::sample_page(&app, &read_page(&s.form)).await
 }
 
@@ -720,7 +720,7 @@ fn option_row(o: &Tag, was: &str) -> Markup {
 }
 
 pub async fn fields(State(app): AppState, Editor(user): Editor) -> Res<Html<String>> {
-    only_here(&app)?;
+    app.only_here()?;
     let columns = app.columns().await?;
     Ok(page(
         &user,
@@ -748,6 +748,7 @@ pub async fn fields(State(app): AppState, Editor(user): Editor) -> Res<Html<Stri
                             }
                             @if matches!(c.kind.as_str(), "select" | "multi_select") {
                                 p .soft { "Choices, in the order they are listed and grouped. Renaming one renames it on every title. Taking one off removes it from every title that has it." }
+                                @for o in &c.options { input type="hidden" name="had" value=(o.name); }
                                 ol .drag.options data-drag { @for o in &c.options { (option_row(o, &o.name)) } }
                                 button type="button" data-new="option" { "Add a choice" }
                                 template data-for="option" { (option_row(&Tag { name: String::new(), color: "default".into() }, "")) }
@@ -770,8 +771,40 @@ pub async fn fields(State(app): AppState, Editor(user): Editor) -> Res<Html<Stri
     ))
 }
 
+/// Changes a field to what its form says. Answers with the choices that got a new name.
+fn read_field(f: &Fields, c: &mut Column) -> HashMap<String, String> {
+    c.label = f.get("label").into();
+    c.public = f.get("public") != "no";
+    let mut renamed = HashMap::new();
+    if !matches!(c.kind.as_str(), "select" | "multi_select") {
+        return renamed;
+    }
+    let (mut options, mut was, mut had): (Vec<Tag>, &str, Vec<&str>) = (vec![], "", vec![]);
+    for (k, x) in &f.0 {
+        match (k.as_str(), options.last_mut()) {
+            ("had", _) => had.push(x),
+            ("was", _) => was = x,
+            ("option", _) => {
+                options.push(Tag { name: x.trim().into(), color: "default".into() });
+                if !was.is_empty() {
+                    renamed.insert(was.to_string(), x.trim().to_string());
+                }
+            }
+            ("color", Some(o)) => o.color = x.clone(),
+            _ => {}
+        }
+    }
+    // A new choice left empty was probably added by mistake.
+    options.retain(|o| !o.name.is_empty());
+    // A choice the form never listed was added while it was open. Dropping it would take it off the title it was added for.
+    let newer: Vec<Tag> = c.options.iter().filter(|o| !had.contains(&o.name.as_str()) && !options.iter().any(|n| n.name == o.name)).cloned().collect();
+    options.extend(newer);
+    c.options = options;
+    renamed
+}
+
 pub async fn change_field(State(app): AppState, s: Submitted) -> Res<Redirect> {
-    only_here(&app)?;
+    app.only_here()?;
     let f = &s.form;
     let mut columns = app.columns().await?;
     let mut renamed = HashMap::new();
@@ -780,32 +813,7 @@ pub async fn change_field(State(app): AppState, s: Submitted) -> Res<Redirect> {
         "delete" => columns.retain(|c| c.name != f.get("field")),
         _ => {
             let c = columns.iter_mut().find(|c| c.name == f.get("field")).ok_or_else(|| Fail::new(404, "There is no such field."))?;
-            c.label = f.get("label").into();
-            c.public = f.get("public") != "no";
-            if matches!(c.kind.as_str(), "select" | "multi_select") {
-                let (mut options, mut was, mut names): (Vec<Tag>, _, HashMap<String, String>) = (vec![], String::new(), HashMap::new());
-                for (k, x) in &f.0 {
-                    match k.as_str() {
-                        "was" => was = x.clone(),
-                        "option" => {
-                            options.push(Tag { name: x.trim().into(), color: "default".into() });
-                            if !was.is_empty() {
-                                names.insert(was.clone(), x.trim().into());
-                            }
-                        }
-                        "color" => {
-                            if let Some(o) = options.last_mut() {
-                                o.color = x.clone()
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                // A new choice left empty was probably added by mistake.
-                options.retain(|o| !o.name.is_empty());
-                c.options = options;
-                renamed.insert(c.name.clone(), names);
-            }
+            renamed.insert(c.name.clone(), read_field(f, c));
         }
     }
     app.change_fields(&s.user, columns, &renamed).await?;
@@ -856,6 +864,25 @@ mod tests {
         assert_eq!(v.fields.iter().map(|f| (f.name.as_str(), f.width, f.wrap)).collect::<Vec<_>>(), [("Title", 300, false), ("Cast", 150, true)]);
         assert_eq!((v.filters[0].is.clone(), v.filters[0].not), (vec!["Movie".to_string(), String::new()], true));
         assert!(v.sorts[0].descending && v.sorts.len() == 1);
+    }
+
+    #[test]
+    fn choices_added_while_the_form_was_open_stay() {
+        let tag = |n: &str| Tag { name: n.into(), color: "default".into() };
+        let mut c = Column { options: vec![tag("Old"), tag("Dropped"), tag("New since")], ..Column::new("Coverage", "select") };
+        let sent = form(&[
+            ("label", "Coverage"),
+            ("had", "Old"),
+            ("had", "Dropped"),
+            ("was", "Old"),
+            ("option", "Renamed"),
+            ("color", "blue"),
+            ("was", ""),
+            ("option", " "),
+            ("color", "red"),
+        ]);
+        assert_eq!(read_field(&sent, &mut c), HashMap::from([("Old".to_string(), "Renamed".to_string())]));
+        assert_eq!(c.options, [Tag { name: "Renamed".into(), color: "blue".into() }, tag("New since")]);
     }
 
     #[test]

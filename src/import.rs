@@ -24,7 +24,7 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
 };
 use maud::{Html as Markup, html};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashMap},
     sync::Arc,
@@ -250,18 +250,9 @@ impl App {
                 views.push(v);
             }
 
-            let mut cursor = None::<String>;
-            loop {
-                let mut body = json!({"page_size": 100});
-                if let Some(c) = &cursor {
-                    body["start_cursor"] = json!(c);
-                }
-                let r = self.notion_post(&format!("data_sources/{}/query", t.source), &body).await?;
-                raw_rows.extend(list(&r["results"]).iter().map(|r| (t.clone(), r.clone())));
-                cursor = s(&r["next_cursor"]);
-                if cursor.is_none() {
-                    break;
-                }
+            let mut parts = App::rows_of(&t.source);
+            while let Some(part) = parts.next(self).await? {
+                raw_rows.extend(part.into_iter().map(|r| (t.clone(), r)));
             }
         }
 
@@ -564,6 +555,7 @@ pub async fn change(State(app): State<Arc<App>>, s: Submitted) -> Res<Redirect> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn notion_values_are_understood() {

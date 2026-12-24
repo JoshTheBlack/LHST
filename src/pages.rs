@@ -10,7 +10,7 @@ use crate::{
     logos::Logo,
     model::{Field, Row},
     tmdb::{self, Kind, is_image_path},
-    tracker::{Content, Draft, MAX_VIDEOS, NewEntry, Tracker, Values, Video, origin, youtube_key},
+    tracker::{Content, Draft, MAX_VIDEOS, NewEntry, Tracker, Values, Video, origin, text_in, youtube_key},
 };
 use axum::{
     extract::{Path, Query, State},
@@ -700,7 +700,7 @@ fn editor(user: &User, trackers: &[Tracker], d: &Draft, edited: Option<&NewEntry
         Some(id) if season.is_empty() => format!("/add/{}/{id}", d.kind.path()),
         Some(id) => format!("/add/{}/{id}/{season}", d.kind.path()),
         None => {
-            let title = if let Some(Content::One(v)) = values.get("Title") { v.as_str() } else { "" };
+            let title = text_in(values, "Title");
             let q = [("kind", d.kind.path()), ("title", title), ("season", &season)];
             format!("/add/by-hand?{}", url::form_urlencoded::Serializer::new(String::new()).extend_pairs(q).finish())
         }
@@ -759,7 +759,7 @@ fn editor(user: &User, trackers: &[Tracker], d: &Draft, edited: Option<&NewEntry
                 @for f in d.fields.iter().filter(|f| !small(f) && f.name != "Trailer") {
                     div id=[(f.name == "Logline").then_some("logline")] { (input(f, values, &d.notes)) }
                     @if f.name == "Logline" {
-                        @let now = match values.get("Logline") { Some(Content::One(v)) => v.trim(), _ => "" };
+                        @let now = text_in(values, "Logline");
                         p .picks { span { (now.chars().count()) " characters" } }
                         @if !d.texts.is_empty() {
                             ul .list.texts {
@@ -783,10 +783,7 @@ fn editor(user: &User, trackers: &[Tracker], d: &Draft, edited: Option<&NewEntry
 
 pub fn input(f: &Field, values: &Values, notes: &BTreeMap<String, String>) -> Markup {
     let name = format!("f:{}", f.name);
-    let one = match values.get(&f.name) {
-        Some(Content::One(v)) => v.as_str(),
-        _ => "",
-    };
+    let one = text_in(values, &f.name);
     let note = html! { @if let Some(n) = notes.get(&f.name) { em { (n) } } };
     let required = f.kind == "title";
     match f.kind.as_str() {
@@ -929,10 +926,7 @@ pub async fn preview(State(app): AppState, s: Submitted) -> Res<Response> {
 }
 
 async fn preview_page(app: &App, user: &User, t: &Tracker, e: &NewEntry, fields: &[Field], also: &[Tracker], duplicate: Option<&str>) -> Response {
-    let one = |f: &str| match e.values.get(f) {
-        Some(Content::One(v)) => v.as_str(),
-        _ => "",
-    };
+    let one = |f: &str| text_in(&e.values, f);
     let television = one("Category") == "Television";
     let logo = match app.entry_logo(e).await {
         Logo::Png { bytes, .. } => Some(format!("data:image/png;base64,{}", STANDARD.encode(bytes))),

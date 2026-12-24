@@ -5,6 +5,7 @@
 //! on every engine; images are stored as base64 text for the same reason.
 
 use crate::error::{Fail, Res};
+use serde::{Serialize, de::DeserializeOwned};
 use sqlx::{
     Any, AnyPool, AssertSqlSafe, Row,
     any::{AnyPoolOptions, AnyRow},
@@ -138,6 +139,16 @@ pub fn text(row: &AnyRow, column: &str) -> String {
 
 pub fn int(row: &AnyRow, column: &str) -> i64 {
     row.try_get(column).unwrap_or_default()
+}
+
+/// A list or a set of values, as it goes into a text column.
+pub fn json<T: Serialize + ?Sized>(v: &T) -> String {
+    serde_json::to_string(v).unwrap_or_default()
+}
+
+/// The other way around. A column that was never filled in counts as an empty list.
+pub fn parsed<T: DeserializeOwned + Default>(v: &str) -> T {
+    serde_json::from_str(v).unwrap_or_default()
 }
 
 impl Db {

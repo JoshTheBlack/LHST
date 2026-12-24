@@ -12,7 +12,7 @@ use crate::{
     activity::{Change, differences},
     auth::{User, now},
     board::{Block, pictures_in, player, sorted_out},
-    db::{Val, int, text},
+    db::{self, Val, int, parsed, text},
     edit::{flat, same_video},
     error::{Fail, Res, Why},
     import::{cover_key, read_values},
@@ -22,11 +22,11 @@ use crate::{
     pictures::id_in,
     run::whole,
     store::{Column, Kept, Title, at},
-    tmdb::{list, s},
+    tmdb::s,
     tracker::{CHUNK, Content, Tracker, cleared, property, video_block},
     vals,
 };
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -221,19 +221,11 @@ fn only_this(f: &Fail) -> bool {
     (f.why == Why::Ours && f.status.is_client_error()) || f.message == MISSING
 }
 
-fn parsed<T: DeserializeOwned + Default>(v: &str) -> T {
-    serde_json::from_str(v).unwrap_or_default()
-}
-
-fn written_down<T: Serialize>(v: &T) -> String {
-    serde_json::to_string(v).unwrap_or_default()
-}
-
 const NEW_LINK: &str = "INSERT INTO notion_pages (page, source, ours, theirs, gone, edited, looked, problem, tried, title) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
 
 /// A link as it is saved, in the order of the statement above.
 fn kept(l: &Link) -> Vec<Val> {
-    vals![&l.page, &l.source, written_down(&l.ours), written_down(&l.theirs), i64::from(l.gone), &l.edited, l.looked, &l.problem, l.tried, &l.title].to_vec()
+    vals![&l.page, &l.source, db::json(&l.ours), db::json(&l.theirs), i64::from(l.gone), &l.edited, l.looked, &l.problem, l.tried, &l.title].to_vec()
 }
 
 impl App {
@@ -466,14 +458,9 @@ impl App {
 
     async fn look_through(&self, t: &Tracker, trackers: &[Tracker], fields: &[Field], links: &mut HashMap<String, Link>) -> Res<()> {
         let mut seen = HashSet::new();
-        let mut cursor = None::<String>;
-        loop {
-            let mut body = json!({"page_size": 100});
-            if let Some(c) = &cursor {
-                body["start_cursor"] = json!(c);
-            }
-            let r = self.notion_post(&format!("data_sources/{}/query", t.source), &body).await?;
-            for row in list(&r["results"]) {
+        let mut parts = App::rows_of(&t.source);
+        while let Some(part) = parts.next(self).await? {
+            for row in &part {
                 let Some(page) = s(&row["id"]) else { continue };
                 let known = links.values().find(|l| l.page == page).cloned();
                 seen.insert(page);
@@ -492,10 +479,6 @@ impl App {
                     Err(f) if only_this(&f) => f.log(),
                     Err(f) => return Err(f),
                 }
-            }
-            cursor = s(&r["next_cursor"]);
-            if cursor.is_none() {
-                break;
             }
         }
 
@@ -818,7 +801,7 @@ impl Body {
     /// The text as it is saved. Videos this app sent as plain links are left out, since they're already with the videos.
     pub fn notes(&self, videos: &[String]) -> String {
         let rest: Vec<&Block> = self.blocks.iter().filter(|b| !matches!(b, Block::Link(u) if videos.contains(u))).collect();
-        if rest.is_empty() { String::new() } else { written_down(&rest) }
+        if rest.is_empty() { String::new() } else { db::json(&rest) }
     }
 }
 

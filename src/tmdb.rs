@@ -25,6 +25,44 @@ impl Kind {
     }
 }
 
+/// A title or season on TMDB. It is saved as `tv:1399:2` or `movie:603`.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Item {
+    pub kind: Kind,
+    pub id: u64,
+    pub season: Option<u32>,
+}
+
+impl Item {
+    /// The one a title is about, going by its season label.
+    pub fn labelled(kind: Kind, id: u64, label: &str) -> Self {
+        Self { kind, id, season: (kind == Kind::Tv).then(|| season_number(label)) }
+    }
+
+    /// Nothing for a title that was added without TMDB, which is saved in a form of its own.
+    pub fn read(saved: &str) -> Option<Self> {
+        let mut parts = saved.split(':');
+        let kind = match parts.next()? {
+            "tv" => Kind::Tv,
+            "movie" => Kind::Movie,
+            _ => return None,
+        };
+        Some(Self { kind, id: parts.next()?.parse().ok()?, season: parts.next().and_then(|n| n.parse().ok()) })
+    }
+}
+
+impl std::fmt::Display for Item {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.kind.path(), self.id)?;
+        self.season.map_or(Ok(()), |n| write!(f, ":{n}"))
+    }
+}
+
+/// The number in a label such as `S02`. Limited series and shows without a label have one season.
+pub fn season_number(label: &str) -> u32 {
+    label.trim_start_matches('S').parse().unwrap_or(1)
+}
+
 #[derive(Serialize, ToSchema)]
 pub struct Hit {
     pub kind: Kind,
@@ -156,6 +194,25 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use super::{Item, Kind};
+
+    #[test]
+    fn items_come_back_the_same() {
+        for (saved, item) in [
+            ("tv:1399:2", Item { kind: Kind::Tv, id: 1399, season: Some(2) }),
+            ("tv:1399", Item { kind: Kind::Tv, id: 1399, season: None }),
+            ("movie:603", Item { kind: Kind::Movie, id: 603, season: None }),
+        ] {
+            assert_eq!((Item::read(saved), item.to_string().as_str()), (Some(item), saved));
+        }
+        for other in ["", "tv", "tv:x", "hand:x12ab", "person:5"] {
+            assert_eq!(Item::read(other), None, "{other}");
+        }
+        assert_eq!(Item::labelled(Kind::Tv, 1, "S11").to_string(), "tv:1:11");
+        assert_eq!(Item::labelled(Kind::Tv, 1, "Limited").to_string(), "tv:1:1");
+        assert_eq!(Item::labelled(Kind::Movie, 1, "").to_string(), "movie:1");
+    }
+
     #[test]
     fn image_paths() {
         assert!(super::is_image_path("/2I1OFQJ0L9T0dpU6FobKFWV2PxX.jpg"));

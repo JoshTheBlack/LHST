@@ -315,7 +315,7 @@ impl App {
                 let what = text(r, "what");
                 // Taken out of the set once used, so a title that was removed twice is offered at its latest removal only.
                 let restores = removal(&what).and_then(|id| gone.take(id));
-                Happened { at: int(r, "happened"), who: text(r, "who"), what, restores, changes: serde_json::from_str(&text(r, "data")).unwrap_or_default() }
+                Happened { at: int(r, "happened"), who: text(r, "who"), what, restores, changes: crate::db::parsed(&text(r, "data")) }
             })
             .collect())
     }

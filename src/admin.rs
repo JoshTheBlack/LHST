@@ -265,7 +265,7 @@ impl App {
             }
             f
         })?;
-        self.save_setting("s3", &serde_json::to_string(&b).unwrap_or_default()).await?;
+        self.save_setting("s3", &crate::db::json(&b)).await?;
         self.record(&by.name, &format!("Set up picture storage in the bucket “{}”", b.bucket)).await;
         Ok(())
     }

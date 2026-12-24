@@ -15,7 +15,7 @@ use crate::{
     pages::{allow_image, csrf, page, thumbnail},
     run::{FILED, whole},
     store::{Episode, Kept, Title, clock},
-    tmdb::{Kind, is_image_path, list, s},
+    tmdb::{Item, Kind, is_image_path, list, s, season_number},
     tracker::{Content, Tracker, Values, web_link, youtube_key},
     vals,
 };
@@ -43,22 +43,17 @@ const DAY: i64 = 86400;
 /// Listed among a title's updates when TMDB seems to have got a title that was added without it. Not a field.
 pub const MATCH: &str = "TMDB match";
 
-/// The title and season an address on TMDB stands for, as `tv:1399:2` or `movie:603`.
+/// The title and season an address on TMDB stands for, as titles save it.
 fn item_at(link: &str, season: &str) -> Option<String> {
     let (kind, id) = link.strip_prefix("https://www.themoviedb.org/")?.split_once('/')?;
-    let id: u64 = id.parse().ok()?;
-    match kind {
-        // Limited series and shows without a label have one season.
-        "tv" => Some(format!("tv:{id}:{}", season.trim_start_matches('S').parse().unwrap_or(1))),
-        "movie" => Some(format!("movie:{id}")),
-        _ => None,
-    }
+    let on = Item::read(&format!("{kind}:{id}"))?;
+    Some(Item::labelled(on.kind, on.id, season).to_string())
 }
 
 /// Whether a name on TMDB can be this title, going by the year. Undated titles are left to a person.
 fn plausible(t: &Title, kind: Kind, year: &str) -> bool {
     let (Some(starts), Ok(year)) = (t.start().map(|d| i64::from(d.year())), year.parse::<i64>()) else { return true };
-    let later_season = kind == Kind::Tv && t.one("Season").trim_start_matches('S').parse().is_ok_and(|n: u32| n > 1);
+    let later_season = kind == Kind::Tv && season_number(&t.one("Season")) > 1;
     // TMDB has the year a show first aired, which for a later season can be long ago.
     if later_season { year <= starts } else { (year - starts).abs() <= 1 }
 }
@@ -267,7 +262,7 @@ impl Title {
 impl Title {
     /// Takes over what people changed while this title was being compared with TMDB. `live` is how it is now. False if
     /// it was connected to something else on TMDB meanwhile, because then what was found is about the wrong title.
-    fn join(&mut self, live: Title) -> bool {
+    fn take_in(&mut self, live: Title) -> bool {
         let known = |i: &str| !i.is_empty() && !crate::tracker::by_hand(i);
         if known(&live.item) && live.item != self.item {
             return false;
@@ -295,27 +290,20 @@ impl Title {
 
 impl App {
     /// Which TMDB title and season this is, looking it up the first time.
-    async fn identify(&self, t: &mut Title) -> Res<Option<(Kind, u64, Option<u32>)>> {
+    async fn identify(&self, t: &mut Title) -> Res<Option<Item>> {
         if t.item.is_empty() || crate::tracker::by_hand(&t.item) {
             let e = t.entry(&self.columns().await?, "");
             let Some((kind, id)) = self.on_tmdb(&e).await? else { return Ok(None) };
-            t.item = match kind {
-                // Limited series and shows without a label have one season.
-                Kind::Tv => format!("tv:{id}:{}", e.row.season.trim_start_matches('S').parse().unwrap_or(1)),
-                Kind::Movie => format!("movie:{id}"),
-            };
+            t.item = Item::labelled(kind, id, &e.row.season).to_string();
         }
-        let mut p = t.item.split(':');
-        let kind = if p.next() == Some("tv") { Kind::Tv } else { Kind::Movie };
-        let Some(Ok(id)) = p.next().map(str::parse) else { return Ok(None) };
-        Ok(Some((kind, id, p.next().and_then(|n| n.parse().ok()))))
+        Ok(Item::read(&t.item))
     }
 
     /// Compares one title with TMDB and saves the outcome. Returns how many changes are waiting.
     pub async fn look(&self, t: &mut Title, why: Why) -> Res<usize> {
         let trackers = self.trackers().await?;
         let home = trackers.iter().find(|x| x.source == t.source).cloned().ok_or_else(|| Fail::new(404, "This title's year is gone."))?;
-        let Some((kind, id, season)) = self.identify(t).await? else {
+        let Some(Item { kind, id, season }) = self.identify(t).await? else {
             // Whoever added it by hand had just searched.
             if why != Why::Added {
                 match self.namesake(t, why).await? {
@@ -392,7 +380,7 @@ impl App {
         let _only = self.editing.lock().await;
         // Deleted for good in the meantime, and saving it would bring it back.
         let Some(live) = self.find_title(&t.id).await? else { return Ok(()) };
-        if t.join(live) { self.save_title(t).await } else { Ok(()) }
+        if t.take_in(live) { self.save_title(t).await } else { Ok(()) }
     }
 
     /// When a season's first episode starts, in Eastern time. TMDB only has dates, so this asks TVmaze,
@@ -869,16 +857,16 @@ mod tests {
         let mut looked = Title { item: "tv:1:1".into(), updates: offered.clone(), seen: Some(offered.clone()), ..base.clone() };
         let mut live = Title { seen: Some(Values::new()), by_hand: vec!["Logline".into()], ignored: set(&[("Trailer", "https://a.test")]), ..base.clone() };
         live.set("Genre", &one("Comedy"));
-        assert!(looked.join(live));
+        assert!(looked.take_in(live));
         assert_eq!((looked.one("Genre"), &looked.by_hand[..]), ("Comedy".into(), &["Logline".to_string()][..]));
         assert_eq!(names(looked.updates.clone()), ["Logline"], "one was turned down and one is there by now");
         assert!(looked.ignored.contains_key("Trailer"));
 
         let mut first = Title { by_hand: vec!["Logline".into()], ..base.clone() };
-        assert!(first.join(Title { by_hand: vec!["Air Time".into()], ..base.clone() }));
+        assert!(first.take_in(Title { by_hand: vec!["Air Time".into()], ..base.clone() }));
         assert_eq!(first.by_hand, ["Logline", "Air Time"], "a time that came with the title is still somebody's choice");
         let mut other = Title { item: "tv:1:1".into(), ..base.clone() };
-        assert!(!other.join(Title { item: "tv:2:1".into(), ..base }), "connected to another show meanwhile");
+        assert!(!other.take_in(Title { item: "tv:2:1".into(), ..base }), "connected to another show meanwhile");
     }
 
     #[test]

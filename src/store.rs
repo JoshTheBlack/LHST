@@ -8,7 +8,7 @@ use crate::{
     auth::{User, now},
     board::{Group, View},
     crypto,
-    db::{Val, int, text},
+    db::{Val, int, json, parsed, text},
     edit::flat,
     error::{Fail, Res},
     logos,
@@ -17,7 +17,7 @@ use crate::{
     tracker::{Content, Tracker, Values, quarter_year, week_day},
     vals,
 };
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 use sqlx::any::AnyRow;
 use std::{
     collections::{BTreeMap, HashMap},
@@ -98,14 +98,6 @@ pub struct Episode {
     pub kind: String,
 }
 
-fn parsed<T: DeserializeOwned + Default>(r: &AnyRow, column: &str) -> T {
-    serde_json::from_str(&text(r, column)).unwrap_or_default()
-}
-
-fn json<T: Serialize>(v: &T) -> String {
-    serde_json::to_string(v).unwrap_or_default()
-}
-
 /// Keeps every query a literal, so no value can ever be formatted into one.
 macro_rules! titles {
     ($rest:literal) => {
@@ -149,17 +141,17 @@ fn title(r: &AnyRow) -> Title {
         id: text(r, "id"),
         source: text(r, "source"),
         item: text(r, "item"),
-        data: parsed(r, "data"),
-        facts: parsed(r, "facts"),
-        episodes: parsed(r, "episodes"),
+        data: parsed(&text(r, "data")),
+        facts: parsed(&text(r, "facts")),
+        episodes: parsed(&text(r, "episodes")),
         cover: text(r, "cover"),
         icon: text(r, "icon"),
-        videos: parsed(r, "videos"),
+        videos: parsed(&text(r, "videos")),
         notes: text(r, "notes"),
-        by_hand: parsed(r, "by_hand"),
-        seen: parsed(r, "seen"),
-        updates: parsed(r, "updates"),
-        ignored: parsed(r, "ignored"),
+        by_hand: parsed(&text(r, "by_hand")),
+        seen: parsed(&text(r, "seen")),
+        updates: parsed(&text(r, "updates")),
+        ignored: parsed(&text(r, "ignored")),
         created: int(r, "created"),
         checked: int(r, "checked"),
         removed: int(r, "removed"),
@@ -519,6 +511,16 @@ impl App {
         self.own.load(Ordering::Relaxed)
     }
 
+    /// Refuses what the app can't do while titles are in Notion.
+    pub fn only_here(&self) -> Res<()> {
+        if self.own() {
+            return Ok(());
+        }
+        Err(Fail::bad(
+            "This works once titles are kept in this app. At the moment they're in Notion, so its own views and fields are used. An administrator can change that under Settings → Keep titles in this app, and Notion will stay in step.",
+        ))
+    }
+
     pub async fn use_own(&self, yes: bool) -> Res<()> {
         self.save_setting("titles_in", if yes { "app" } else { "notion" }).await?;
         self.own.store(yes, Ordering::Relaxed);
@@ -561,7 +563,7 @@ impl App {
         let rows = self.db().rows("SELECT name, label, kind, options, shown FROM title_fields ORDER BY place", &[]).await?;
         Ok(rows
             .iter()
-            .map(|r| Column { name: text(r, "name"), label: text(r, "label"), kind: text(r, "kind"), options: parsed(r, "options"), public: int(r, "shown") == 1 })
+            .map(|r| Column { name: text(r, "name"), label: text(r, "label"), kind: text(r, "kind"), options: parsed(&text(r, "options")), public: int(r, "shown") == 1 })
             .collect())
     }
 

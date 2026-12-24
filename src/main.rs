@@ -138,7 +138,7 @@ impl App {
         let _ = db.run("DELETE FROM activity_changes WHERE happened < ?", vals![when - 180 * 86400]).await;
         let saved = async {
             if !changes.is_empty() {
-                let data = serde_json::to_string(changes).unwrap_or_default();
+                let data = db::json(changes);
                 db.run("INSERT INTO activity_changes (id, happened, data) VALUES (?, ?, ?)", vals![&id, when, data]).await?;
             }
             db.run("INSERT INTO activity (id, happened, who, what) VALUES (?, ?, ?, ?)", vals![&id, when, who, what]).await

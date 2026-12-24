@@ -1002,11 +1002,18 @@ fn back_to(t: &Tracker, view: &str) -> String {
 fn without_hidden(v: &mut View, groups: &mut Vec<Group>, columns: &[crate::store::Column]) {
     let hidden = |n: &str| columns.iter().any(|c| c.name == n && !c.public);
     v.fields.retain(|f| f.name == "Title" || !hidden(&f.name));
+    let by_date = |all: &mut Vec<Entry>| {
+        all.sort_by(|a, b| (a.row.start.is_empty(), &a.row.start, &a.row.title, &a.row.page_id).cmp(&(b.row.start.is_empty(), &b.row.start, &b.row.title, &b.row.page_id)));
+    };
+    if v.sorts.iter().any(|s| hidden(&s.field)) {
+        // The order would show which titles have the same value.
+        groups.iter_mut().for_each(|g| by_date(&mut g.entries));
+    }
     if v.group_by.as_deref().is_some_and(hidden) {
         v.group_by = None;
         // Put in date order, so that the order doesn't give the groups away either.
         let mut all: Vec<Entry> = std::mem::take(groups).into_iter().flat_map(|g| g.entries).collect();
-        all.sort_by(|a, b| (a.row.start.is_empty(), &a.row.start, &a.row.title, &a.row.page_id).cmp(&(b.row.start.is_empty(), &b.row.start, &b.row.title, &b.row.page_id)));
+        by_date(&mut all);
         all.dedup_by(|a, b| a.row.page_id == b.row.page_id);
         if !all.is_empty() {
             groups.push(Group { name: String::new(), entries: all });
@@ -1332,7 +1339,7 @@ pub async fn title(State(app): State<Arc<App>>, Visitor(user): Visitor, Path(id)
 pub async fn title_view(app: &App, user: Option<&User>, (mut e, t): (Entry, Tracker), m: Mode<'_>) -> Res<Response> {
     let kept = if app.own() { Some(app.own_title(&e.row.page_id).await?) } else { None };
     let blocks: Vec<Block> = match &kept {
-        Some(k) => serde_json::from_str(&k.notes).unwrap_or_default(),
+        Some(k) => crate::db::parsed(&k.notes),
         None if user.is_none() => app.blocks_for_visitor(&e.row.page_id).await?,
         None => app.blocks(&e.row.page_id, 0, &mut PAGE_BUDGET.clone()).await?,
     };
@@ -1697,6 +1704,21 @@ mod tests {
         assert_eq!(rich(&link, true).into_string(), "x");
         assert!(!cell(&Cell::Link("javascript:alert(1)".into()), true).into_string().contains("href"));
         assert_eq!(hosts.allow("http://plain.test/a.png"), None);
+    }
+
+    #[test]
+    fn hidden_fields_do_not_show_in_the_order() {
+        let mut rows = ["b", "a", "c"].map(|id| sample(id, id, None, &[])).to_vec();
+        rows[2].row.start = "2026-01-01".into();
+        let order = |groups: &[Group]| groups.iter().flat_map(|g| &g.entries).map(|e| e.row.title.clone()).collect::<String>();
+        let hidden = crate::store::Column { public: false, ..crate::store::Column::new("Coverage", "select") };
+        for (field, want) in [("Coverage", "cab"), ("Genre", "bac")] {
+            let mut v = View::new("x", "table", &["Title"]);
+            v.sorts = vec![Sort { field: field.into(), descending: false }];
+            let mut groups = vec![Group { name: String::new(), entries: rows.clone() }];
+            without_hidden(&mut v, &mut groups, std::slice::from_ref(&hidden));
+            assert_eq!(order(&groups), want, "sorted by {field}");
+        }
     }
 
     #[test]

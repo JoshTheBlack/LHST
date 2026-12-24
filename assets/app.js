@@ -208,6 +208,7 @@ for (const a of document.querySelectorAll(".jump a[data-month]")) {
 
 // ---- Getting around the timeline ----
 
+const LANE = 38; // The height of a row, as drawn by the server.
 const timelines = [...document.querySelectorAll("#titles .timeline")].map((el) => {
   const svg = el.querySelector("svg");
   const of = (n, k) => Number(n.getAttribute(k));
@@ -225,7 +226,6 @@ const timelines = [...document.querySelectorAll("#titles .timeline")].map((el) =
   };
 });
 if (timelines.length) {
-  const LANE = 38; // The height of a row, as drawn by the server.
   let zoom = 1;
   // Zoomed out all the way, the whole timeline fits.
   const least = () => Math.min(1, ...timelines.map((t) => t.el.clientWidth / t.width));
@@ -569,7 +569,8 @@ if (editor) {
     const r = await fetch(editor.dataset.preview, { method: "POST", body: new URLSearchParams(new FormData(editor)) }).catch(() => null);
     // An earlier, slower answer must not replace a newer one.
     if (mine !== latest) return;
-    if (!r) return (box.textContent = "The preview couldn't be loaded.");
+    // Someone signed out in the meantime gets the sign-in page instead.
+    if (!r || r.redirected) return (box.textContent = "The preview couldn't be loaded.");
     // Parsed as a separate document first, so anything unexpected in it stays inert.
     const page = new DOMParser().parseFromString(await r.text(), "text/html");
     box.replaceChildren(...page.body.childNodes);
@@ -592,11 +593,9 @@ if (editor) {
 
 // ---- Filtering Browse while typing ----
 
-const find = finder;
-if (find) {
-  const LANE = 38; // The height of a row on the timeline, as drawn by the server.
-  const box = find.querySelector("input");
-  const icon = find.querySelector("button");
+if (finder) {
+  const box = finder.querySelector("input");
+  const icon = finder.querySelector("button");
   const list = document.getElementById("titles");
   // Accents and punctuation don't count, so "margos" finds "Margo’s".
   const plain = (t) => t.normalize("NFD").replace(/[\u0300-\u036f'’‘]/g, "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
@@ -643,7 +642,7 @@ if (find) {
     for (const a of list.querySelectorAll(".jump a[data-month]")) a.classList.toggle("unmatched", on && !list.querySelector(`tr[data-month="${a.dataset.month}"]:not(.unmatched)`));
     for (const p of list.querySelectorAll(".part")) p.classList.toggle("unmatched", on && !inside(p));
     const found = new Set(items.filter((i) => !i.el.classList.contains("unmatched")).map((i) => i.id)).size;
-    find.querySelector("output").textContent = on ? `${found} of ${total}` : "";
+    finder.querySelector("output").textContent = on ? `${found} of ${total}` : "";
     // Folded up, the icon is all that says titles are being left out.
     icon.classList.toggle("on", on);
     icon.title = on ? `Showing ${found} of ${total} titles` : "Filter titles";
@@ -692,7 +691,7 @@ if (find) {
     box.value = "";
     filter();
   });
-  find.hidden = total === 0;
+  finder.hidden = total === 0;
   box.value = new URLSearchParams(location.search).get("q") || "";
   if (box.value) filter();
 }
