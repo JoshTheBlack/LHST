@@ -16,7 +16,9 @@ import jwt, requests
 from cryptography.hazmat.primitives.asymmetric import rsa
 
 APP, SQL = sys.argv[1], sys.argv[2:]
-ISS = "http://host.docker.internal:47913"
+# Another port lets several of these runs work side by side, each with its own app.
+PORT = int(os.environ.get("PROVIDER_PORT", 47913))
+ISS = f"http://host.docker.internal:{PORT}"
 KEY, ROGUE = (rsa.generate_private_key(65537, 2048) for _ in range(2))
 codes, people, tokens, refreshes = {}, {}, {}, {}
 INVITES = os.environ.get("INVITES")
@@ -110,7 +112,7 @@ def notice(claims, **k):
     return requests.post(APP + "/auth/backchannel-logout", data={"logout_token": sign({k: v for k, v in base.items() if v is not None}, **k)}).status_code
 def age(seconds): subprocess.run([*SQL, f"UPDATE sessions SET checked = checked - {seconds}"], check=True, capture_output=True)
 
-srv = ThreadingHTTPServer(("127.0.0.1", 47913), Provider); threading.Thread(target=srv.serve_forever, daemon=True).start()
+srv = ThreadingHTTPServer(("127.0.0.1", PORT), Provider); threading.Thread(target=srv.serve_forever, daemon=True).start()
 
 # Nothing is open without signing in
 for path in ["/add", "/updates", "/admin/people", "/admin/settings", "/admin/titles", "/admin/trash", "/admin/layout", "/admin/layout/page", "/admin/layout/fields", "/admin/layout/view/x", "/add/movie/1"]:
@@ -360,7 +362,7 @@ age(400); check("recheck ends blocked sessions", not inside(e))
 people["ed"]["active"] = True; e, _ = login("ed", sid="e5")
 srv.shutdown(); srv.server_close(); age(400); check("short provider outage tolerated", inside(e))
 age(1500); check("long outage ends sessions", not inside(e))
-srv = ThreadingHTTPServer(("127.0.0.1", 47913), Provider); threading.Thread(target=srv.serve_forever, daemon=True).start()
+srv = ThreadingHTTPServer(("127.0.0.1", PORT), Provider); threading.Thread(target=srv.serve_forever, daemon=True).start()
 
 # The app removes someone
 e, _ = login("ed", sid="e6"); a, _ = login("admin", sid="a2"); t = token(a)

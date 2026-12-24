@@ -78,7 +78,44 @@ const MANAGE: [(&str, &str); 4] = [("/admin/trackers", "Trackers"), ("/admin/tra
 const ADMIN: [(&str, &str); 3] = [("/admin/people", "People"), ("/admin/settings", "Settings"), ("/admin/activity", "Activity")];
 const YOURS: [(&str, &str); 1] = [("/admin/keys", "API keys")];
 
+/// Where Browse can go from here, each as its address, its name and whether it is the present one.
+#[derive(Default)]
+pub struct Ways {
+    pub years: Vec<(String, String, bool)>,
+    pub views: Vec<(String, String, bool)>,
+    /// Whether the page lists them itself. The strip then waits until that list is out of sight.
+    pub on_page: bool,
+}
+
+impl Ways {
+    /// A thin strip under the menu that names the year and the view, and opens to the others when it is
+    /// pointed at, tapped or reached with the keyboard. Visitors have the years in the menu when there is room.
+    fn strip(&self, visitor: bool) -> Markup {
+        let way = |label: &str, list: &[(String, String, bool)], spare: bool| {
+            let now = list.iter().find(|x| x.2).map_or(label, |x| x.1.as_str());
+            html! {
+                div .way.spare[spare] role="group" aria-label=(label) {
+                    button type="button" { span { (now) } }
+                    div .options { div { @for (to, name, here) in list { a href=(to) aria-current=[here.then_some("true")] { (name) } } } }
+                }
+            }
+        };
+        html! {
+            @if self.years.len() > 1 || self.views.len() > 1 {
+                nav .ways.on-page[self.on_page] aria-label="Years and views" {
+                    @if self.years.len() > 1 { (way("Years", &self.years, visitor)) }
+                    @if self.views.len() > 1 { (way("Views", &self.views, false)) }
+                }
+            }
+        }
+    }
+}
+
 pub fn page(user: &User, title: &str, here: &str, body: Markup) -> Html<String> {
+    page_with(user, title, here, &Ways::default(), body)
+}
+
+pub fn page_with(user: &User, title: &str, here: &str, ways: &Ways, body: Markup) -> Html<String> {
     let link = |to: &str, name: &str| html! { a href=(to) aria-current=[(here == to).then_some("page")] { (name) } };
     let links = |list: &[(&str, &str)]| html! { @for (to, name) in list { (link(to, name)) } };
     let sign_out = || html! { form method="post" action="/logout" { (csrf(user)) button { "Sign out" } } };
@@ -120,6 +157,7 @@ pub fn page(user: &User, title: &str, here: &str, body: Markup) -> Html<String> 
                     }
                 }
             }
+            (ways.strip(false))
             main #main { (body) }
             (credits())
         },
@@ -128,16 +166,17 @@ pub fn page(user: &User, title: &str, here: &str, body: Markup) -> Html<String> 
 }
 
 /// What people see without signing in: the logo, the years and a way to sign in.
-pub fn public_page(title: &str, years: &[(String, String, bool)], body: Markup) -> Html<String> {
+pub fn public_page(title: &str, ways: &Ways, body: Markup) -> Html<String> {
     shell(
         title,
         html! {
             a .skip href="#main" { "Skip to content" }
             header .top {
                 (brand())
-                nav aria-label="Years" { @for (to, name, here) in years { a href=(to) aria-current=[here.then_some("page")] { (name) } } }
+                nav aria-label="Years" { @if ways.years.len() > 1 { @for (to, name, here) in &ways.years { a href=(to) aria-current=[here.then_some("true")] { (name) } } } }
                 a .button href="/login" { "Sign in" }
             }
+            (ways.strip(true))
             main #main { (body) }
             (credits())
         },

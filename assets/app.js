@@ -44,6 +44,149 @@ if (next && !location.hash && !new URLSearchParams(location.search).get("q") && 
   next.scrollIntoView({ block: "center" });
 }
 
+// ---- The strip with the years and views ----
+
+const strip = document.querySelector(".ways.on-page");
+const tabs = document.querySelector(".browse .views");
+if (strip && tabs) {
+  strip.classList.add("waiting");
+  // Out of sight means behind the menu as well, which is what the margin is for.
+  new IntersectionObserver(([e]) => strip.classList.toggle("waiting", e.isIntersecting || e.boundingClientRect.top > 0), { rootMargin: "-60px 0px 0px" }).observe(tabs);
+}
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && document.activeElement.closest(".way")) document.activeElement.blur();
+});
+
+const gently = matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth";
+
+// A list scrolls inside its own box, so going to the top means both.
+for (const a of document.querySelectorAll('.jump a[href="#top"]')) {
+  a.addEventListener("click", () => document.querySelectorAll(".sheet").forEach((s) => s.scrollTo({ top: 0, behavior: gently })));
+}
+
+// While filtering, the first title of a month may be hidden, so this goes to the first that isn't.
+for (const a of document.querySelectorAll(".jump a[data-month]")) {
+  a.addEventListener("click", (e) => {
+    const row = document.querySelector(`tr[data-month="${a.dataset.month}"]:not(.unmatched) .first`);
+    if (!row) return;
+    e.preventDefault();
+    const sheet = row.closest(".sheet");
+    if (sheet.getBoundingClientRect().top < 60 || sheet.getBoundingClientRect().bottom > innerHeight) sheet.scrollIntoView({ behavior: gently });
+    const head = sheet.querySelector("thead").offsetHeight;
+    sheet.scrollTo({ top: sheet.scrollTop + row.getBoundingClientRect().top - sheet.getBoundingClientRect().top - head, behavior: gently });
+    // The last months can't be brought to the top of the list, so the row is pointed out as well.
+    for (const r of document.querySelectorAll("tr.fresh")) r.classList.remove("fresh");
+    void row.offsetWidth;
+    row.closest("tr").classList.add("fresh");
+  });
+}
+
+// ---- Getting around the timeline ----
+
+const timelines = [...document.querySelectorAll("#titles .timeline")].map((el) => {
+  const svg = el.querySelector("svg");
+  const of = (n, k) => Number(n.getAttribute(k));
+  return {
+    el,
+    svg,
+    width: of(svg, "width"),
+    months: [...el.querySelectorAll(".months > span")].map((m) => ({ el: m, width: Number(m.className.slice(1)) * 5, from: m.dataset.from, name: m.textContent })),
+    marks: [...svg.querySelectorAll("line")].map((l) => ({ el: l, x: of(l, "x1") })),
+    bars: [...svg.querySelectorAll("a")].map((a) => {
+      const bar = a.querySelector(".bar");
+      const x = of(bar, "x");
+      return { a, bar, x, width: of(bar, "width"), text: a.querySelector("text"), rest: [...a.querySelectorAll("image, text")].map((n) => ({ el: n, by: of(n, "x") - x })) };
+    }),
+  };
+});
+if (timelines.length) {
+  const LANE = 38; // The height of a row, as drawn by the server.
+  const buttons = document.querySelector(".jump .zoom");
+  let zoom = 1;
+  // Zoomed out all the way, the whole timeline fits.
+  const least = () => Math.min(1, ...timelines.map((t) => t.el.clientWidth / t.width));
+  const MOST = 6;
+
+  // `at` is the place in the window that should stay put, and otherwise the middle does.
+  const apply = (to, at) => {
+    to = Math.min(MOST, Math.max(least(), to));
+    for (const t of timelines) {
+      const box = t.el.getBoundingClientRect();
+      const beside = at === undefined ? box.width / 2 : at - box.left;
+      const day = (t.el.scrollLeft + beside) / zoom;
+      for (const m of t.months) {
+        const w = m.width * to;
+        m.el.style.width = `${w}px`;
+        m.el.firstElementChild.textContent = w > 118 ? m.name : w > 42 ? m.name.slice(0, 3) : m.name[0];
+      }
+      for (const l of t.marks) for (const k of ["x1", "x2"]) l.el.setAttribute(k, l.x * to);
+      let end = t.width * to;
+      for (const b of t.bars) {
+        b.bar.setAttribute("x", b.x * to);
+        b.bar.setAttribute("width", b.width * to);
+        // Pictures and words keep their size, and their distance from the start of the bar.
+        for (const r of b.rest) {
+          r.el.setAttribute("x", b.x * to + r.by);
+          if (r.el === b.text) end = Math.max(end, b.x * to + r.by + b.text.getComputedTextLength() + 16);
+        }
+      }
+      t.svg.setAttribute("width", end);
+      // These only told the browser where to open.
+      const spacers = t.el.querySelector(".spacers");
+      if (spacers) spacers.remove();
+      t.el.scrollLeft = day * to - beside;
+    }
+    zoom = to;
+    buttons.querySelector("[data-zoom=out]").disabled = zoom <= least() + 0.001;
+    buttons.querySelector("[data-zoom=in]").disabled = zoom >= MOST;
+    try {
+      localStorage.setItem("zoom", zoom);
+    } catch {
+      // Remembering it is only a convenience, and some browsers don't allow it.
+    }
+  };
+
+  const go = (where, behavior) => {
+    for (const t of timelines) {
+      const now = t.marks.find((l) => l.el.classList.contains("now"));
+      const month = t.months.findIndex((m) => m.from === where);
+      if (where === "now" ? !now : month < 0) continue;
+      const x = where === "now" ? now.x : t.months.slice(0, month).reduce((n, m) => n + m.width, 0);
+      const rows = t.bars.filter((b) => !b.a.classList.contains("unmatched"));
+      // Today shows what is still running, and a quarter what starts in it.
+      const row = rows.findIndex((b) => (where === "now" ? b.x + b.width >= x : b.x >= x));
+      t.el.scrollTo({ left: x * zoom - (where === "now" ? t.el.clientWidth / 3 : 8), top: (row < 0 ? rows.length : row) * LANE, behavior });
+    }
+  };
+
+  buttons.hidden = false;
+  buttons.addEventListener("click", (e) => e.target.dataset.zoom && apply(e.target.dataset.zoom === "in" ? zoom * 1.5 : zoom / 1.5));
+  for (const a of document.querySelectorAll(".jump a[data-go]")) {
+    a.addEventListener("click", (e) => {
+      e.preventDefault();
+      go(a.dataset.go, gently);
+    });
+  }
+  for (const t of timelines) {
+    // Pinching on a trackpad arrives as scrolling with Ctrl held too.
+    t.el.addEventListener("wheel", (e) => {
+      if (!e.ctrlKey) return;
+      e.preventDefault();
+      apply(zoom * Math.exp(-e.deltaY * (e.deltaMode ? 0.05 : 0.0025)), e.clientX);
+    }, { passive: false });
+  }
+  let before = 1;
+  try {
+    before = Number(localStorage.getItem("zoom")) || 1;
+  } catch {
+    // Starts at the usual size.
+  }
+  if (Math.abs(before - 1) > 0.01) {
+    apply(before);
+    go("now", "auto");
+  }
+}
+
 // A link to a folded group opens it, or there would be nothing to see on arrival.
 for (const a of document.querySelectorAll(".jump a")) {
   const group = document.getElementById(a.hash.slice(1));
@@ -274,7 +417,7 @@ if (find) {
   const groups = [...list.querySelectorAll(".group")].map((el, i) => ({ el, open: el.open, count: el.querySelector("summary small"), all: el.querySelector("summary small").textContent, jump: list.querySelector(`.jump a[href="#group-${i}"]`) }));
   const lines = [...list.querySelectorAll(".timeline")].map((el) => ({ el, svg: el.querySelector("svg"), height: el.querySelector("svg").getAttribute("height"), at: null }));
   const inside = (el) => el.querySelectorAll("[data-words]:not(.unmatched)").length;
-  const links = document.querySelectorAll(".views a, .years a, nav[aria-label=Years] a");
+  const links = document.querySelectorAll(".views a, .years a, .ways a, nav[aria-label=Years] a");
   let on = false;
 
   // Each word typed has to begin a word of the title. Matching anywhere would find "hbo" in "Neighborhood".
@@ -309,6 +452,7 @@ if (find) {
       if (on && left.length) l.el.scrollTo(Math.max(0, Math.min(...left.map((b) => +b.querySelector(".bar").getAttribute("x"))) - 40), 0);
       else if (ending && l.at) l.el.scrollTo(...l.at);
     }
+    for (const a of list.querySelectorAll(".jump a[data-month]")) a.classList.toggle("unmatched", on && !list.querySelector(`tr[data-month="${a.dataset.month}"]:not(.unmatched)`));
     for (const p of list.querySelectorAll(".part")) p.classList.toggle("unmatched", on && !inside(p));
     const found = new Set(items.filter((i) => !i.el.classList.contains("unmatched")).map((i) => i.id)).size;
     find.querySelector("output").textContent = on ? `${found} of ${total}` : "";

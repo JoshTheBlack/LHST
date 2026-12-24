@@ -11,7 +11,7 @@ use crate::{
     layout::Piece,
     model::{Cell, Entry, Icon, Run, Tag},
     notion::{entry, runs},
-    pages::{csrf, page as layout},
+    pages::{Ways, csrf, page_with},
     tmdb::{list, s},
     tracker::{Tracker, Values, mismatches, web_link, youtube_key},
     vals,
@@ -808,7 +808,21 @@ fn gallery(v: &View, g: &Group, have: &HashSet<String>, hosts: &mut Hosts, next:
     }
 }
 
-fn table(v: &View, g: &Group, have: &HashSet<String>, hosts: &mut Hosts, next: &str) -> Markup {
+/// The month of a year a title starts in, or 0 for one without a date. Nothing if it started in another year.
+fn month_in(e: &Entry, year: i64) -> Option<i8> {
+    match day(&e.row.start) {
+        Some(d) => (d.year() as i64 == year).then(|| d.month()),
+        None => Some(0),
+    }
+}
+
+/// Whether a table runs from one month to the next, so that links to the months make sense.
+fn by_month(v: &View) -> bool {
+    v.kind == "table" && v.group_by.is_none() && v.sorts.iter().find(|s| !crate::run::FILED.contains(&s.field.as_str())).is_some_and(|s| s.field == "Air Dates")
+}
+
+fn table(v: &View, g: &Group, have: &HashSet<String>, hosts: &mut Hosts, next: &str, months: Option<i64>) -> Markup {
+    let mut met = HashSet::new();
     html! {
         table width=(v.fields.iter().map(|f| f.width).sum::<u64>()) {
             // Widths are attributes because the page's security policy refuses inline styles.
@@ -816,10 +830,12 @@ fn table(v: &View, g: &Group, have: &HashSet<String>, hosts: &mut Hosts, next: &
             thead { tr { @for f in &v.fields { th scope="col" .first[f.name == "Title"] { (f.label) } } } }
             tbody {
                 @for e in &g.entries {
-                    tr .next[e.row.page_id == next] id=[(e.row.page_id == next).then_some("next")] data-words=(findable(e)) {
+                    @let month = months.and_then(|y| month_in(e, y));
+                    @let first = month.filter(|m| met.insert(*m));
+                    tr data-month=[month] .next[e.row.page_id == next] id=[(e.row.page_id == next).then_some("next")] data-words=(findable(e)) {
                         @for f in &v.fields {
                             @if f.name == "Title" {
-                                th .first scope="row" { a href=(title_link(e, v)) data-details=[details_link(e, v)] { (icon(e, have, hosts)) span { (e.row.title) } } }
+                                th .first scope="row" id=[first.map(|m| format!("month-{m}"))] { a href=(title_link(e, v)) data-details=[details_link(e, v)] { (icon(e, have, hosts)) span { (e.row.title) } } }
                             } @else { td { div .wrap[f.wrap] { @if let Some(c) = e.cell(&f.name) { (cell(c, true)) } } } }
                         }
                     }
@@ -850,7 +866,8 @@ fn months(n: i32) -> jiff::Span {
 }
 
 /// Drawn as SVG because each bar needs its own position, and the security policy refuses inline styles.
-fn timeline(v: &View, g: &Group, have: &HashSet<String>, hosts: &mut Hosts, next: &str) -> Markup {
+/// Also returns the months it covers.
+fn timeline(v: &View, g: &Group, have: &HashSet<String>, hosts: &mut Hosts, next: &str) -> (Markup, Vec<Date>) {
     let span = |e: &Entry| {
         let Some(Cell::Dates { start, end }) = v.date.as_ref().and_then(|f| e.cell(f)) else { return None };
         let start = day(start)?;
@@ -880,9 +897,8 @@ fn timeline(v: &View, g: &Group, have: &HashSet<String>, hosts: &mut Hosts, next
     let now = days(today()) * DAY;
     // Where the timeline opens: a few rows above the first title that hasn't finished.
     let open = dated.iter().position(|(_, (_, b))| *b >= today()).unwrap_or(dated.len().saturating_sub(1)) as i64;
-    html! {
+    let picture = html! {
         @if !dated.is_empty() {
-            @if (0..=width).contains(&now) { p .earlier { a href="#now" { "Jump to today" } } }
             div .timeline tabindex="0" role="region" aria-label="Timeline" {
                 // Browsers only open at an HTML element, and without inline styles its place has to be built up from spacers.
                 @if (0..=width).contains(&now) {
@@ -891,7 +907,7 @@ fn timeline(v: &View, g: &Group, have: &HashSet<String>, hosts: &mut Hosts, next
                         div { @for m in shown.iter().take_while(|m| m.saturating_add(months(1)) <= today()) { span .{ "m" (m.days_in_month()) } {} } b #now {} }
                     }
                 }
-                div .months { @for m in &shown { span .{ "m" (m.days_in_month()) } { span { (m.strftime("%B %Y")) } } } }
+                div .months { @for m in &shown { span .{ "m" (m.days_in_month()) } data-from=(m) { span { (m.strftime("%B %Y")) } } } }
                 svg width=(width) height=(height) {
                     @for m in &shown { line .grid x1=(days(*m) * DAY) x2=(days(*m) * DAY) y1="0" y2=(height) {} }
                     @if (0..=width).contains(&now) {
@@ -923,7 +939,8 @@ fn timeline(v: &View, g: &Group, have: &HashSet<String>, hosts: &mut Hosts, next
                 ul .list.panel { @for e in undated { li data-words=(findable(e)) { a href=(title_link(e, v)) data-details=[details_link(e, v)] { span .what { strong { (e.row.title) } } span .soft { @if e.row.start.is_empty() { "No date" } @else { (long(&e.row.start)) } } } } } }
             }
         }
-    }
+    };
+    (picture, if dated.is_empty() { vec![] } else { shown })
 }
 
 fn check() -> Markup {
@@ -1051,7 +1068,7 @@ pub async fn show(State(app): State<Arc<App>>, Visitor(user): Visitor, Query(q):
     let Some(t) = chosen.or(trackers.first().cloned()) else {
         let body =
             html! { h1 { "Browse" } p .empty { "There's nothing here yet." @if user.is_some_and(|u| u.editor) { " " a href="/admin/trackers" { "Add the first year" } "." } } };
-        return Ok(shown_to(user, "Browse", "/", &[], body).into_response());
+        return Ok(shown_to(user, "Browse", "/", &Ways::default(), body).into_response());
     };
     if !q.fresh.is_empty() && user.is_some() {
         // Not within seconds of the last time, so holding down reload can't use up Notion's request limit.
@@ -1065,7 +1082,7 @@ pub async fn show(State(app): State<Arc<App>>, Visitor(user): Visitor, Query(q):
     // A view that is gone shouldn't leave a bookmark broken, so an unknown one opens the first.
     let wanted = views.views.iter().find(|v| v.id == q.v).map(|v| v.id.as_str());
     if views.views.is_empty() {
-        return Ok(shown_to(user, "Browse", "/", &[], html! { h1 { (t.name) } p .empty { "This tracker has no views yet." } }).into_response());
+        return Ok(shown_to(user, "Browse", "/", &Ways::default(), html! { h1 { (t.name) } p .empty { "This tracker has no views yet." } }).into_response());
     }
     let (mut v, mut groups, age) = app.board(&t.source, wanted, user.is_none()).await?;
     drop(turn);
@@ -1114,8 +1131,12 @@ pub async fn show(State(app): State<Arc<App>>, Visitor(user): Visitor, Query(q):
             div #titles { (sheets) }
         }
     };
-    let links: Vec<(String, String, bool)> = trackers.iter().map(|o| (year(o), o.year.to_string(), o.id == t.id)).collect();
-    Ok(hosts.attach(shown_to(user, &v.name, "/", if trackers.len() > 1 { &links } else { &[] }, body), false))
+    let ways = Ways {
+        years: trackers.iter().map(|o| (year(o), o.year.to_string(), o.id == t.id)).collect(),
+        views: views.views.iter().map(|o| (back_to(&t, &o.id), o.name.clone(), o.id == v.id)).collect(),
+        on_page: true,
+    };
+    Ok(hosts.attach(shown_to(user, &v.name, "/", &ways, body), false))
 }
 
 /// Whether a group is a quarter that is already over. Earlier years stay open, because whoever opens one came to look back.
@@ -1143,17 +1164,44 @@ fn drawn(v: &View, groups: &[Group], have: &HashSet<String>, hosts: &mut Hosts, 
                 @for (i, g) in groups.iter().enumerate() { @let n = name(g); a href={ "#group-" (i) } title=(n) { (n) } }
             }
         }
+        @if let Some(y) = year.filter(|_| by_month(v)) {
+            @let there: HashSet<i8> = groups.iter().flat_map(|g| &g.entries).filter_map(|e| month_in(e, y)).collect();
+            nav .jump aria-label="Jump to a month" {
+                a href="#top" { "↑ Top" }
+                @for (m, n) in (1..).zip(["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]) {
+                    @if there.contains(&m) { a href={ "#month-" (m) } data-month=(m) { (n) } } @else { span .off title="Nothing starts then" { (n) } }
+                }
+                @if there.contains(&0) { a href="#month-0" data-month="0" title="No date yet" { "TBD" } }
+            }
+        }
         @if !cards && !matches!(v.kind.as_str(), "table" | "list" | "timeline") {
             p .notice { "This is a " (v.kind) " view in Notion, which can't be drawn here, so its titles are shown as a table." }
         }
         @if groups.is_empty() { p .empty { "Nothing in this view yet." } }
         @else if v.kind == "timeline" {
-            @for g in groups { div .part { @if v.group_by.is_some() { h2 .split { (g.name) } } (timeline(v, g, have, hosts, &next)) } }
+            @let drawn: Vec<(Markup, Vec<Date>)> = groups.iter().map(|g| timeline(v, g, have, hosts, &next)).collect();
+            @if let Some(y) = year {
+                // Only what the drawing reaches can be gone to.
+                @let reached = |d: Date| drawn.iter().any(|(_, months)| months.contains(&d.first_of_month()));
+                nav .jump aria-label="Jump to a quarter" {
+                    @if reached(today()) { a href="#now" data-go="now" { "Today" } } @else { span .off title="Not on this timeline" { "Today" } }
+                    @for q in 1..=4 {
+                        @let starts = Date::new(y as i16, q * 3 - 2, 1).unwrap_or_else(|_| today());
+                        @if reached(starts) { a href="#titles" data-go=(starts) { "Q" (q) } } @else { span .off title="Nothing starts this late" { "Q" (q) } }
+                    }
+                    // Zooming happens in the browser, so its buttons only appear once the script is there.
+                    span .zoom hidden {
+                        button type="button" data-zoom="out" title="Zoom out (or hold Ctrl and scroll)" aria-label="Zoom out" { "−" }
+                        button type="button" data-zoom="in" title="Zoom in (or hold Ctrl and scroll)" aria-label="Zoom in" { "+" }
+                    }
+                }
+            }
+            @for (g, (picture, _)) in groups.iter().zip(&drawn) { div .part { @if v.group_by.is_some() { h2 .split { (g.name) } } (picture) } }
         } @else {
             div .sheet[!cards] {
                 @for (i, g) in groups.iter().enumerate() {
                     @let mark = if g.entries.iter().any(|e| e.row.page_id == left) { std::mem::take(&mut left) } else { "" };
-                    @let inside = if cards { gallery(v, g, have, hosts, mark) } else { table(v, g, have, hosts, mark) };
+                    @let inside = if cards { gallery(v, g, have, hosts, mark) } else { table(v, g, have, hosts, mark, year.filter(|_| by_month(v))) };
                     @if v.group_by.is_some() {
                         // Whatever is up next is always in sight, even if someone filed it under an earlier quarter.
                         details .group id={ "group-" (i) } open[!mark.is_empty() || !year.is_some_and(|y| is_over(v, &g.name, y, today()))] {
@@ -1184,10 +1232,10 @@ pub async fn sample_view(app: &App, v: &View) -> Res<Response> {
     Ok(Html(body.into_string()).into_response())
 }
 
-fn shown_to(user: Option<&User>, title: &str, here: &str, years: &[(String, String, bool)], body: Markup) -> Html<String> {
+fn shown_to(user: Option<&User>, title: &str, here: &str, ways: &Ways, body: Markup) -> Html<String> {
     match user {
-        Some(u) => layout(u, title, here, body),
-        None => crate::pages::public_page(title, years, body),
+        Some(u) => page_with(u, title, here, ways, body),
+        None => crate::pages::public_page(title, ways, body),
     }
 }
 
@@ -1392,7 +1440,14 @@ pub async fn title_view(app: &App, user: Option<&User>, (mut e, t): (Entry, Trac
         @if m.edit.is_empty() { @if let Some(p) = m.problem { p .notice.bad role="alert" { (p) } } }
         article { @for p in &parts { (p) } }
     };
-    Ok(hosts.attach(shown_to(user, &e.row.title, "/", &[], body), !there.is_empty()))
+    // Views in Notion belong to one year and cost requests to read, so only the years are offered then.
+    let (years, views) = (app.trackers().await?, if app.own() { app.own_views().await? } else { vec![] });
+    let ways = Ways {
+        years: years.iter().map(|o| (if app.own() { back_to(o, m.view) } else { format!("/?t={}", o.id) }, o.year.to_string(), o.id == t.id)).collect(),
+        views: views.iter().map(|o| (back_to(&t, &o.id), o.name.clone(), o.id == m.view)).collect(),
+        on_page: false,
+    };
+    Ok(hosts.attach(shown_to(user, &e.row.title, "/", &ways, body), !there.is_empty()))
 }
 
 /// A short look at a title, for the window that opens when someone points at it. It lists what the title page does, in the same order, apart from how the title is filed.
@@ -1596,8 +1651,8 @@ mod tests {
                 let mut hosts = Hosts::default();
                 let made = match kind {
                     "gallery" => gallery(&v, &g, &none, &mut hosts, ""),
-                    "table" => table(&v, &g, &none, &mut hosts, ""),
-                    _ => timeline(&v, &g, &none, &mut hosts, ""),
+                    "table" => table(&v, &g, &none, &mut hosts, "", None),
+                    _ => timeline(&v, &g, &none, &mut hosts, "").0,
                 };
                 let made = made.into_string();
                 let at = |f: &str| {
@@ -1620,7 +1675,7 @@ mod tests {
         let raw = json!({"id": "v", "type": "table", "configuration": {"date_property_id": "d", "properties": [{"property_id": "t", "visible": true}, {"property_id": "q", "visible": true}]}});
         let v = view(&raw, &names).unwrap();
         let (g, none, mut hosts) = (Group { name: String::new(), entries: vec![sample("a", evil, Some(evil), &[evil])] }, HashSet::new(), Hosts::default());
-        for made in [table(&v, &g, &none, &mut hosts, ""), gallery(&v, &g, &none, &mut hosts, ""), timeline(&v, &g, &none, &mut hosts, "")] {
+        for made in [table(&v, &g, &none, &mut hosts, "", None), gallery(&v, &g, &none, &mut hosts, ""), timeline(&v, &g, &none, &mut hosts, "").0] {
             let made = made.into_string();
             assert!(made.contains("&lt;script&gt;") && !made.contains("<script") && !made.contains("onload=\""), "{made}");
         }
