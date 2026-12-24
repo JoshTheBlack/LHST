@@ -310,6 +310,13 @@ a.card.later { background: #26474c; }
 .timeline.canvas { cursor: grab; user-select: none; overscroll-behavior: contain; scrollbar-width: thin; }
 .timeline.held, .timeline.held a { cursor: grabbing; }
 .timeline:fullscreen { border: 0; border-radius: 0; }
+/* Takes up no room of its own, and stays in the corner while the canvas moves underneath */
+.corner { position: sticky; left: 0; bottom: .75rem; z-index: 2; display: flex; justify-content: flex-end; align-items: flex-end; height: 0; padding-right: .75rem; pointer-events: none; }
+.corner button { display: grid; place-items: center; flex: none; width: 2.3rem; height: 2.3rem; padding: 0; color: var(--soft); background: var(--deep); border: 1px solid var(--line-strong); border-radius: var(--radius); box-shadow: 0 4px 16px rgb(0 0 0 / .3); pointer-events: auto; }
+.corner button[hidden], .corner .in, .timeline:fullscreen .corner .out { display: none; }
+.timeline:fullscreen .corner .in { display: inline; }
+.corner button:hover { color: var(--ink); }
+.corner svg { fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
 /* The links come along, in the same place or along the bottom of a narrow screen */
 .timeline:fullscreen .jump { position: fixed; cursor: default; box-shadow: 0 4px 16px rgb(0 0 0 / .3); }
 @media (max-width: 900px) { .timeline:fullscreen .jump { top: auto !important; bottom: 1rem; left: 50%; translate: -50%; margin: 0; } }
@@ -406,6 +413,7 @@ tr.next > * { background: #17474a !important; box-shadow: inset 0 1px var(--warm
 
 /* A title's details, opened by pointing at it. The script puts it beside the title. */
 #details { position: fixed; inset: auto; margin: 0; padding: 0; width: min(320px, calc(100vw - 1rem)); max-height: calc(100vh - 1rem); overflow: auto; color: var(--ink); background: var(--deep); border: 1px solid var(--line-strong); border-radius: var(--radius); box-shadow: 0 12px 32px rgb(0 0 0 / .45); font-size: .84rem; }
+#details.whole { width: max-content; max-width: min(28rem, calc(100vw - 1rem)); padding: .7rem .9rem; line-height: 1.55; white-space: pre-line; overflow-wrap: anywhere; }
 #details .cover { display: block; width: 100%; height: auto; aspect-ratio: 2 / 1; object-fit: cover; }
 #details .stand { display: grid; }
 #details .inside { display: grid; gap: .5rem; padding: .75rem .9rem .85rem; }

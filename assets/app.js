@@ -243,7 +243,7 @@ if (timelines.length) {
       dragged = false;
       const box = el.getBoundingClientRect();
       const onScrollbar = e.clientX > box.left + el.clientLeft + el.clientWidth || e.clientY > box.top + el.clientTop + el.clientHeight;
-      if (e.pointerType === "touch" || e.button !== 0 || onScrollbar || e.target.closest(".jump")) return;
+      if (e.pointerType === "touch" || e.button !== 0 || onScrollbar || e.target.closest(".jump, .corner")) return;
       held = { x: e.clientX, y: e.clientY, left: el.scrollLeft, top: el.scrollTop };
     });
     el.addEventListener("pointermove", (e) => {
@@ -280,18 +280,24 @@ if (timelines.length) {
     const middle = () => [el.scrollLeft + size[0] / 2, el.scrollTop + size[1] / 2];
     let size = [el.clientWidth, el.clientHeight];
     let kept = null;
-    el.addEventListener("dblclick", (e) => {
-      if (e.target.closest("a, .jump")) return;
+    const button = el.querySelector(".corner button");
+    button.hidden = false;
+    const toggle = () => {
       size = [el.clientWidth, el.clientHeight];
       // Kept from before, because near an edge the browser moves the canvas when its size changes.
       kept = middle();
       const done = document.fullscreenElement === el ? document.exitFullscreen() : el.requestFullscreen();
       done.catch(() => (kept = null));
-    });
+    };
+    button.addEventListener("click", toggle);
+    el.addEventListener("dblclick", (e) => e.target.closest("a, .jump, .corner") || toggle());
     el.addEventListener("fullscreenchange", () => {
       const [x, y] = kept || middle();
       // Only what is inside the canvas is shown on a full screen.
-      if (jump) (document.fullscreenElement === el ? el : document.getElementById("titles")).prepend(jump);
+      const full = document.fullscreenElement === el;
+      button.title = `${full ? "Leave full screen" : "Full screen"} (or double-click the background)`;
+      button.setAttribute("aria-label", full ? "Leave full screen" : "Full screen");
+      if (jump) (full ? el : document.getElementById("titles")).prepend(jump);
       kept = null;
       size = [el.clientWidth, el.clientHeight];
       el.scrollTo({ left: x - size[0] / 2, top: y - size[1] / 2, behavior: "instant" });
@@ -317,7 +323,7 @@ for (const a of document.querySelectorAll(".jump a")) {
   if (group) a.addEventListener("click", () => (group.open = true));
 }
 
-// ---- A title's details, when it is pointed at ----
+// ---- A title's details, and the whole of a text that was cut off, when pointed at ----
 
 if (HTMLElement.prototype.showPopover) {
   const box = Object.assign(document.createElement("div"), { id: "details", popover: "manual" });
@@ -333,11 +339,22 @@ if (HTMLElement.prototype.showPopover) {
     on = null;
     if (box.matches(":popover-open")) box.hidePopover();
   };
+  // What there is to show for a place on the page: a title's details from anywhere in its cell, or a cell whose
+  // text doesn't fit. One that fits is already saying everything it has.
+  const about = (at) => {
+    const a = at.closest("[data-details]");
+    if (a) return a;
+    const cell = at.closest(".sheet tbody th, .sheet td");
+    if (!cell) return null;
+    if (cell.tagName === "TH") return cell.querySelector("[data-details]");
+    const text = cell.firstElementChild;
+    return text && (text.scrollWidth > text.clientWidth || text.scrollHeight > text.clientHeight + 1) ? text : null;
+  };
   const open = async (a, x) => {
     close();
     on = a;
     const from = a.dataset.details;
-    if (!seen.has(from)) {
+    if (from && !seen.has(from)) {
       const r = await fetch(from).catch(() => null);
       // Someone signed out in the meantime gets the sign-in page instead, which doesn't belong here.
       if (!r || !r.ok || r.redirected) return;
@@ -345,10 +362,12 @@ if (HTMLElement.prototype.showPopover) {
     }
     // The pointer may have moved on while this was loading.
     if (on !== a || !a.isConnected) return;
-    box.replaceChildren(...new DOMParser().parseFromString(seen.get(from), "text/html").body.childNodes);
+    box.replaceChildren(...(from ? new DOMParser().parseFromString(seen.get(from), "text/html").body : a.cloneNode(true)).childNodes);
+    box.classList.toggle("whole", !from);
     localise(box);
     box.showPopover();
-    a.setAttribute("aria-describedby", "details");
+    // Screen readers have the whole text already, because it is only cut off to the eye.
+    if (from) a.setAttribute("aria-describedby", "details");
     const at = a.getBoundingClientRect();
     const fit = (v, room) => Math.max(8, Math.min(v, room - 8)) + "px";
     const wide = box.offsetWidth;
@@ -368,11 +387,19 @@ if (HTMLElement.prototype.showPopover) {
   // Not for touch, where a tap opens the title itself.
   document.addEventListener("pointerover", (e) => {
     if (e.pointerType !== "mouse") return;
-    const a = e.target.closest("[data-details]");
+    const a = about(e.target);
     // Moving onto the details keeps them open, so they can be read and scrolled.
     if ((a && a === on) || box.contains(e.target)) clearTimeout(timer);
     else if (a) soon(() => open(a, e.clientX), 350);
     else soon(close, 200);
+  });
+  // A click or a tap shows a cut-off text at once, and the next one elsewhere puts it away.
+  document.addEventListener("click", (e) => {
+    if (box.contains(e.target)) return;
+    const a = !e.target.closest("a, button") && about(e.target);
+    if (a && !a.dataset.details) {
+      if (a !== on || !box.matches(":popover-open")) open(a, e.clientX);
+    } else if (on && !on.dataset.details) close();
   });
   document.documentElement.addEventListener("pointerleave", close);
   document.addEventListener("focusin", (e) => {
