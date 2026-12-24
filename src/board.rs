@@ -1124,8 +1124,11 @@ pub async fn show(State(app): State<Arc<App>>, Visitor(user): Visitor, Query(q):
             }
             // Filtering happens in the browser, so the box only appears once the script is there to do it.
             div .find hidden {
-                input type="search" placeholder="Filter titles" aria-label="Filter titles" autocomplete="off" spellcheck="false" maxlength="100";
-                output {}
+                div .field {
+                    input type="search" placeholder="Filter titles" aria-label="Filter titles" autocomplete="off" spellcheck="false" maxlength="100";
+                    output {}
+                }
+                button type="button" title="Filter titles" aria-label="Filter titles" { svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" { path d="M4 5h16l-6.2 7.4V19l-3.6-2v-4.6z" {} } }
             }
             p .empty.none hidden { "Nothing in this view matches. It may be in another view or year, and the filter stays on when you switch." }
             div #titles { (sheets) }
@@ -1191,8 +1194,8 @@ fn drawn(v: &View, groups: &[Group], have: &HashSet<String>, hosts: &mut Hosts, 
                     }
                     // Zooming happens in the browser, so its buttons only appear once the script is there.
                     span .zoom hidden {
-                        button type="button" data-zoom="out" title="Zoom out (or hold Ctrl and scroll)" aria-label="Zoom out" { "−" }
-                        button type="button" data-zoom="in" title="Zoom in (or hold Ctrl and scroll)" aria-label="Zoom in" { "+" }
+                        button type="button" data-zoom="out" title="Zoom out (or scroll over the timeline)" aria-label="Zoom out" { "−" }
+                        button type="button" data-zoom="in" title="Zoom in (or scroll over the timeline)" aria-label="Zoom in" { "+" }
                     }
                 }
             }

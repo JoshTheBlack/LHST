@@ -305,6 +305,10 @@ a.card.later { background: #26474c; }
 .sheet td > .wrap { white-space: normal; overflow-wrap: anywhere; }
 
 .timeline { overflow: auto; max-height: calc(100vh - var(--pinned) - 4rem); scroll-margin-top: 2.6rem; border: 1px solid var(--line); border-radius: var(--radius); background: #04333a; }
+/* On Browse it fits in the window under the views, so there is nothing to scroll but the canvas itself */
+.browse #titles .timeline { max-height: max(20rem, calc(100vh - 12.5rem)); }
+.timeline.canvas { cursor: grab; user-select: none; overscroll-behavior: contain; scrollbar-width: thin; }
+.timeline.held, .timeline.held a { cursor: grabbing; }
 .timeline svg { display: block; }
 /* Words can run on past the last month. The shadow carries the header's colour over them without making the drawing any wider. */
 .months { display: flex; width: max-content; min-width: 100%; position: sticky; top: 0; z-index: 1; background: #0a3f46; font-size: .82rem; color: var(--soft); box-shadow: 50vw 0 0 #0a3f46; }
@@ -423,7 +427,19 @@ tr.next > * { background: #17474a !important; box-shadow: inset 0 1px var(--warm
 .sheet .group { scroll-margin-top: 0; }
 
 /* The filter stays in reach, because Browse opens partway down the page. */
-.find { position: sticky; top: calc(var(--pinned) + .5rem); z-index: 4; width: min(19rem, 100%); margin: 0 0 1rem auto; border-radius: var(--radius); background: var(--deep); box-shadow: 0 4px 16px rgb(0 0 0 / .3); }
+.find { position: sticky; top: calc(var(--pinned) + .5rem); z-index: 4; width: min(19rem, 100%); margin: 0 0 1rem auto; }
+.find .field { position: relative; border-radius: var(--radius); background: var(--deep); box-shadow: 0 4px 16px rgb(0 0 0 / .3); transition: translate .25s ease, opacity .25s ease; }
+/* Once the views are out of sight it slides off to the right and leaves its icon at the edge of the window */
+.find.folded { pointer-events: none; }
+.find.folded .field { translate: calc(100% + 2rem); opacity: 0; visibility: hidden; transition: translate .25s ease, opacity .25s ease, visibility .25s; }
+.find > button { position: fixed; right: 0; top: calc(var(--pinned) + .6rem); display: grid; place-items: center; width: 2.4rem; height: 2.3rem; padding: 0; color: var(--soft); background: var(--deep); border: 1px solid var(--line-strong); border-right: 0; border-radius: var(--radius) 0 0 var(--radius); box-shadow: 0 4px 16px rgb(0 0 0 / .3); translate: 100%; visibility: hidden; transition: translate .25s ease, visibility .25s; }
+.find.folded > button { translate: none; visibility: visible; pointer-events: auto; }
+.find > button:hover { color: var(--ink); }
+.find > button.on { color: var(--warm); border-color: var(--warm); }
+.find > button svg { fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linejoin: round; }
+/* Or sliding off would make the page wider */
+main:has(.find) { overflow-x: clip; }
+@media (prefers-reduced-motion: reduce) { .find .field, .find.folded .field, .find > button { transition: none; } }
 .find[hidden], .unmatched { display: none !important; }
 /* Beside the views while the page is at the top, and pinned to the window after that */
 @media (min-width: 901px) {
@@ -437,6 +453,7 @@ tr.next > * { background: #17474a !important; box-shadow: inset 0 1px var(--warm
 @media (max-width: 900px) {
   .find { width: 100%; }
   .find ~ #titles .jump { top: calc(var(--pinned) + 3.9rem); }
+  .find.folded ~ #titles .jump { max-width: calc(100% - 2rem); top: calc(var(--pinned) + .5rem); }
   .find ~ #titles .group { scroll-margin-top: 7.5rem; }
   .find ~ #titles .sheet .group { scroll-margin-top: 0; }
   .sheet, .timeline { max-height: calc(100vh - var(--pinned) - 8rem); scroll-margin-top: 6.8rem; }

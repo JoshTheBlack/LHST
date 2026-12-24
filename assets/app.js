@@ -48,14 +48,44 @@ if (next && !location.hash && !new URLSearchParams(location.search).get("q") && 
 
 const strip = document.querySelector(".ways.on-page");
 const tabs = document.querySelector(".browse .views");
-if (strip && tabs) {
-  strip.classList.add("waiting");
-  // Out of sight means behind the menu as well, which is what the margin is for.
-  new IntersectionObserver(([e]) => strip.classList.toggle("waiting", e.isIntersecting || e.boundingClientRect.top > 0), { rootMargin: "-60px 0px 0px" }).observe(tabs);
+const finder = document.querySelector(".find");
+let away = false; // Whether the page's own list of views has gone behind the menu.
+let finding = false; // Whether the filter is in use, which keeps it open.
+const fold = () => {
+  if (!finder) return;
+  const folded = finder.classList.toggle("folded", away && !finding);
+  if (folded && finder.querySelector("input") === document.activeElement) document.activeElement.blur();
+};
+if (tabs) {
+  // Measured on every scroll. An observer only speaks up when an edge is crossed, and a slow scroll and a fast
+  // one cross it at different places, which left the strip hidden for good after some of them.
+  const look = () => {
+    const at = tabs.getBoundingClientRect();
+    const bar = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--bar")) || 0;
+    away = (at.top + at.bottom) / 2 < bar;
+    if (strip) strip.classList.toggle("waiting", !away);
+    fold();
+  };
+  look();
+  addEventListener("scroll", look, { passive: true });
+  for (const e of ["resize", "load", "pageshow"]) addEventListener(e, look);
 }
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && document.activeElement.closest(".way")) document.activeElement.blur();
 });
+
+// The link back to Browse goes to the place it was left at, where a new visit would start from the top.
+const crumb = document.querySelector('.crumb a[href^="/?"]');
+if (crumb && document.referrer && history.length > 1) {
+  const from = new URL(document.referrer);
+  const year = from.searchParams.get("t");
+  const same = from.origin === location.origin && from.pathname === "/" && (!year || year === new URL(crumb.href).searchParams.get("t"));
+  crumb.addEventListener("click", (e) => {
+    if (!same || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+    e.preventDefault();
+    history.back();
+  });
+}
 
 const gently = matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth";
 
@@ -107,6 +137,10 @@ if (timelines.length) {
   const least = () => Math.min(1, ...timelines.map((t) => t.el.clientWidth / t.width));
   const MOST = 6;
 
+  // Measuring words makes the browser lay the page out again, so it is done once and not at every step.
+  const long = (b) => (b.long ??= b.text.getComputedTextLength());
+  document.fonts.ready.then(() => timelines.forEach((t) => t.bars.forEach((b) => (b.long = undefined))));
+
   // `at` is the place in the window that should stay put, and otherwise the middle does.
   const apply = (to, at) => {
     to = Math.min(MOST, Math.max(least(), to));
@@ -127,7 +161,7 @@ if (timelines.length) {
         // Pictures and words keep their size, and their distance from the start of the bar.
         for (const r of b.rest) {
           r.el.setAttribute("x", b.x * to + r.by);
-          if (r.el === b.text) end = Math.max(end, b.x * to + r.by + b.text.getComputedTextLength() + 16);
+          if (r.el === b.text) end = Math.max(end, b.x * to + r.by + long(b) + 16);
         }
       }
       t.svg.setAttribute("width", end);
@@ -167,13 +201,61 @@ if (timelines.length) {
       go(a.dataset.go, gently);
     });
   }
-  for (const t of timelines) {
-    // Pinching on a trackpad arrives as scrolling with Ctrl held too.
-    t.el.addEventListener("wheel", (e) => {
-      if (!e.ctrlKey) return;
+  // A wheel can send several steps before the next one is drawn, so they are added up and drawn together.
+  let turned = 0;
+  let place = 0;
+  for (const { el } of timelines) {
+    el.classList.add("canvas");
+    el.addEventListener("wheel", (e) => {
+      // Sideways is still scrolling: Shift with a wheel, or two fingers on a trackpad.
+      if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
       e.preventDefault();
-      apply(zoom * Math.exp(-e.deltaY * (e.deltaMode ? 0.05 : 0.0025)), e.clientX);
+      if (!turned) requestAnimationFrame(() => {
+        apply(zoom * Math.exp(-turned), place);
+        turned = 0;
+      });
+      turned += e.deltaY * (e.deltaMode ? 0.05 : 0.0025);
+      place = e.clientX;
     }, { passive: false });
+
+    // Dragging works from a title too, because they fill most of the canvas. Touch already scrolls this way.
+    let held = null;
+    let dragged = false;
+    el.addEventListener("pointerdown", (e) => {
+      dragged = false;
+      const box = el.getBoundingClientRect();
+      const onScrollbar = e.clientX > box.left + el.clientLeft + el.clientWidth || e.clientY > box.top + el.clientTop + el.clientHeight;
+      if (e.pointerType === "touch" || e.button !== 0 || onScrollbar) return;
+      held = { x: e.clientX, y: e.clientY, left: el.scrollLeft, top: el.scrollTop };
+    });
+    el.addEventListener("pointermove", (e) => {
+      if (!held) return;
+      // The button was let go outside the window.
+      if (!(e.buttons & 1)) return drop();
+      const [x, y] = [e.clientX - held.x, e.clientY - held.y];
+      if (!dragged && Math.hypot(x, y) < 5) return;
+      if (!dragged) {
+        dragged = true;
+        el.setPointerCapture(e.pointerId);
+        el.classList.add("held");
+      }
+      el.scrollTo({ left: held.left - x, top: held.top - y, behavior: "instant" });
+    });
+    const drop = () => {
+      held = null;
+      el.classList.remove("held");
+    };
+    el.addEventListener("pointerup", drop);
+    el.addEventListener("pointercancel", drop);
+    el.addEventListener("dragstart", (e) => e.preventDefault());
+    // Letting go over a title would open it. The keyboard's clicks have no detail and always count.
+    el.addEventListener("click", (e) => {
+      if (dragged && e.detail) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+      dragged = false;
+    }, true);
   }
   let before = 1;
   try {
@@ -405,10 +487,11 @@ if (editor) {
 
 // ---- Filtering Browse while typing ----
 
-const find = document.querySelector(".find");
+const find = finder;
 if (find) {
   const LANE = 38; // The height of a row on the timeline, as drawn by the server.
   const box = find.querySelector("input");
+  const icon = find.querySelector("button");
   const list = document.getElementById("titles");
   // Accents and punctuation don't count, so "margos" finds "Margo’s".
   const plain = (t) => t.normalize("NFD").replace(/[\u0300-\u036f'’‘]/g, "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
@@ -456,6 +539,9 @@ if (find) {
     for (const p of list.querySelectorAll(".part")) p.classList.toggle("unmatched", on && !inside(p));
     const found = new Set(items.filter((i) => !i.el.classList.contains("unmatched")).map((i) => i.id)).size;
     find.querySelector("output").textContent = on ? `${found} of ${total}` : "";
+    // Folded up, the icon is all that says titles are being left out.
+    icon.classList.toggle("on", on);
+    icon.title = on ? `Showing ${found} of ${total} titles` : "Filter titles";
     document.querySelector(".browse > .none").hidden = !on || found > 0;
     // In the address too, so it is still there after opening a title and coming back.
     const typed = on ? box.value.trim() : "";
@@ -471,7 +557,30 @@ if (find) {
     if (on && list.getBoundingClientRect().top < 0) list.scrollIntoView({ block: "start", behavior: "instant" });
   };
 
-  box.addEventListener("input", filter);
+  icon.addEventListener("click", () => {
+    finding = true;
+    fold();
+    box.focus({ preventScroll: true });
+  });
+  box.addEventListener("focus", () => {
+    finding = true;
+    fold();
+  });
+  box.addEventListener("blur", () => {
+    finding = false;
+    fold();
+  });
+  // Moving on through the page is a sign of being done with it. Typing scrolls the page as well, but without these.
+  for (const e of ["wheel", "touchmove"]) {
+    addEventListener(e, () => {
+      finding = false;
+      fold();
+    }, { passive: true });
+  }
+  box.addEventListener("input", () => {
+    finding = true;
+    filter();
+  });
   box.addEventListener("keydown", (e) => {
     if (e.key !== "Escape" || !box.value) return;
     e.preventDefault();
