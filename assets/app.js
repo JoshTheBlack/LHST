@@ -35,13 +35,107 @@ document.addEventListener("keydown", (e) => {
   menu.open = false;
 });
 
+// ---- Lists and timelines, which move about like a canvas ----
+
+const jump = document.querySelector("#titles .jump");
+
+// `anchor` is the part that stays in place when the size changes: 0 for the top left corner, 0.5 for the middle.
+function canvas(el, anchor) {
+  el.classList.add("canvas");
+
+  // Dragging works from a title or a field too, because they fill most of the canvas. Touch already scrolls this way.
+  let held = null;
+  let dragged = false;
+  el.addEventListener("pointerdown", (e) => {
+    dragged = false;
+    const box = el.getBoundingClientRect();
+    const onScrollbar = e.clientX > box.left + el.clientLeft + el.clientWidth || e.clientY > box.top + el.clientTop + el.clientHeight;
+    if (e.pointerType === "touch" || e.button !== 0 || onScrollbar || e.target.closest(".jump, .corner")) return;
+    held = { x: e.clientX, y: e.clientY, left: el.scrollLeft, top: el.scrollTop };
+  });
+  el.addEventListener("pointermove", (e) => {
+    if (!held) return;
+    // The button was let go outside the window.
+    if (!(e.buttons & 1)) return drop();
+    const [x, y] = [e.clientX - held.x, e.clientY - held.y];
+    if (!dragged && Math.hypot(x, y) < 5) return;
+    if (!dragged) {
+      dragged = true;
+      el.setPointerCapture(e.pointerId);
+      el.classList.add("held");
+    }
+    el.scrollTo({ left: held.left - x, top: held.top - y, behavior: "instant" });
+  });
+  const drop = () => {
+    held = null;
+    el.classList.remove("held");
+  };
+  el.addEventListener("pointerup", drop);
+  el.addEventListener("pointercancel", drop);
+  el.addEventListener("dragstart", (e) => e.preventDefault());
+  // Letting go over a title would open it. The keyboard's clicks have no detail and always count.
+  el.addEventListener("click", (e) => {
+    if (dragged && e.detail) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+    dragged = false;
+  }, true);
+
+  // Twice on the background fills the screen, and twice again goes back. Escape does as well, which the browser sees to.
+  if (!el.requestFullscreen) return;
+  const place = () => [el.scrollLeft + size[0] * anchor, el.scrollTop + size[1] * anchor];
+  let size = [el.clientWidth, el.clientHeight];
+  let kept = null;
+  const button = el.querySelector(".corner button");
+  button.hidden = false;
+  const toggle = () => {
+    size = [el.clientWidth, el.clientHeight];
+    // Kept from before, because near an edge the browser moves the canvas when its size changes.
+    kept = place();
+    const done = document.fullscreenElement === el ? document.exitFullscreen() : el.requestFullscreen();
+    done.catch(() => (kept = null));
+  };
+  button.addEventListener("click", toggle);
+  el.addEventListener("dblclick", (e) => e.target.closest("a, summary, .jump, .corner") || toggle());
+  el.addEventListener("fullscreenchange", () => {
+    const [x, y] = kept || place();
+    // Only what is inside the canvas is shown on a full screen.
+    const full = document.fullscreenElement === el;
+    button.title = `${full ? "Leave full screen" : "Full screen"} (or double-click the background)`;
+    button.setAttribute("aria-label", full ? "Leave full screen" : "Full screen");
+    if (jump) (full ? el : document.getElementById("titles")).prepend(jump);
+    kept = null;
+    size = [el.clientWidth, el.clientHeight];
+    el.scrollTo({ left: x - size[0] * anchor, top: y - size[1] * anchor, behavior: "instant" });
+  });
+}
+
+const canvases = [...document.querySelectorAll("#titles .sheet, #titles .timeline")];
+for (const el of canvases) canvas(el, el.matches(".timeline") ? 0.5 : 0);
+
+// They end where the window does, so that the bar for scrolling sideways is always in sight. What is above them
+// differs with the width, the views and the messages, so it is measured. A phone has too little room left for that.
+if (canvases.length) {
+  const fit = () => {
+    const room = innerHeight - canvases[0].getBoundingClientRect().top - scrollY - 16;
+    for (const el of canvases) if (document.fullscreenElement !== el) el.style.maxHeight = innerWidth > 900 ? `${Math.max(320, room)}px` : "";
+  };
+  fit();
+  for (const e of ["resize", "load"]) addEventListener(e, fit);
+  document.fonts.ready.then(fit);
+}
+
 // ---- Browse opens at whatever airs next ----
 
 // Not when going back or following a link to part of the page, where the browser already knows the place.
 const arrived = performance.getEntriesByType("navigation")[0];
 const next = document.getElementById("next");
 if (next && !location.hash && !new URLSearchParams(location.search).get("q") && !(arrived && arrived.type === "back_forward")) {
-  next.scrollIntoView({ block: "center" });
+  const sheet = next.closest(".sheet");
+  // Only the list moves, because the page would otherwise move as well.
+  if (sheet) sheet.scrollTop += next.getBoundingClientRect().top - sheet.getBoundingClientRect().top - (sheet.clientHeight - next.offsetHeight) / 2;
+  else next.scrollIntoView({ block: "center" });
 }
 
 // ---- The strip with the years and views ----
@@ -101,7 +195,8 @@ for (const a of document.querySelectorAll(".jump a[data-month]")) {
     if (!row) return;
     e.preventDefault();
     const sheet = row.closest(".sheet");
-    if (sheet.getBoundingClientRect().top < 60 || sheet.getBoundingClientRect().bottom > innerHeight) sheet.scrollIntoView({ behavior: gently });
+    const box = sheet.getBoundingClientRect();
+    if (!document.fullscreenElement && (box.top < 60 || box.bottom > innerHeight)) sheet.scrollIntoView({ behavior: gently });
     const head = sheet.querySelector("thead").offsetHeight;
     sheet.scrollTo({ top: sheet.scrollTop + row.getBoundingClientRect().top - sheet.getBoundingClientRect().top - head, behavior: gently });
     // The last months can't be brought to the top of the list, so the row is pointed out as well.
@@ -131,7 +226,6 @@ const timelines = [...document.querySelectorAll("#titles .timeline")].map((el) =
 });
 if (timelines.length) {
   const LANE = 38; // The height of a row, as drawn by the server.
-  const jump = document.querySelector("#titles .jump");
   let zoom = 1;
   // Zoomed out all the way, the whole timeline fits.
   const least = () => Math.min(1, ...timelines.map((t) => t.el.clientWidth / t.width));
@@ -204,7 +298,6 @@ if (timelines.length) {
   let turned = 0;
   let place = 0;
   for (const { el } of timelines) {
-    el.classList.add("canvas");
     el.addEventListener("wheel", (e) => {
       // Sideways is still scrolling: Shift with a wheel, or two fingers on a trackpad.
       if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
@@ -236,74 +329,8 @@ if (timelines.length) {
       apart = now;
     }, { passive: false });
 
-    // Dragging works from a title too, because they fill most of the canvas. Touch already scrolls this way.
-    let held = null;
-    let dragged = false;
-    el.addEventListener("pointerdown", (e) => {
-      dragged = false;
-      const box = el.getBoundingClientRect();
-      const onScrollbar = e.clientX > box.left + el.clientLeft + el.clientWidth || e.clientY > box.top + el.clientTop + el.clientHeight;
-      if (e.pointerType === "touch" || e.button !== 0 || onScrollbar || e.target.closest(".jump, .corner")) return;
-      held = { x: e.clientX, y: e.clientY, left: el.scrollLeft, top: el.scrollTop };
-    });
-    el.addEventListener("pointermove", (e) => {
-      if (!held) return;
-      // The button was let go outside the window.
-      if (!(e.buttons & 1)) return drop();
-      const [x, y] = [e.clientX - held.x, e.clientY - held.y];
-      if (!dragged && Math.hypot(x, y) < 5) return;
-      if (!dragged) {
-        dragged = true;
-        el.setPointerCapture(e.pointerId);
-        el.classList.add("held");
-      }
-      el.scrollTo({ left: held.left - x, top: held.top - y, behavior: "instant" });
-    });
-    const drop = () => {
-      held = null;
-      el.classList.remove("held");
-    };
-    el.addEventListener("pointerup", drop);
-    el.addEventListener("pointercancel", drop);
-    el.addEventListener("dragstart", (e) => e.preventDefault());
-    // Letting go over a title would open it. The keyboard's clicks have no detail and always count.
-    el.addEventListener("click", (e) => {
-      if (dragged && e.detail) {
-        e.preventDefault();
-        e.stopPropagation();
-      }
-      dragged = false;
-    }, true);
-
-    // Twice on the background fills the screen, and twice again goes back. Escape does as well, which the browser sees to.
-    if (!el.requestFullscreen) continue;
-    const middle = () => [el.scrollLeft + size[0] / 2, el.scrollTop + size[1] / 2];
-    let size = [el.clientWidth, el.clientHeight];
-    let kept = null;
-    const button = el.querySelector(".corner button");
-    button.hidden = false;
-    const toggle = () => {
-      size = [el.clientWidth, el.clientHeight];
-      // Kept from before, because near an edge the browser moves the canvas when its size changes.
-      kept = middle();
-      const done = document.fullscreenElement === el ? document.exitFullscreen() : el.requestFullscreen();
-      done.catch(() => (kept = null));
-    };
-    button.addEventListener("click", toggle);
-    el.addEventListener("dblclick", (e) => e.target.closest("a, .jump, .corner") || toggle());
-    el.addEventListener("fullscreenchange", () => {
-      const [x, y] = kept || middle();
-      // Only what is inside the canvas is shown on a full screen.
-      const full = document.fullscreenElement === el;
-      button.title = `${full ? "Leave full screen" : "Full screen"} (or double-click the background)`;
-      button.setAttribute("aria-label", full ? "Leave full screen" : "Full screen");
-      if (jump) (full ? el : document.getElementById("titles")).prepend(jump);
-      kept = null;
-      size = [el.clientWidth, el.clientHeight];
-      el.scrollTo({ left: x - size[0] / 2, top: y - size[1] / 2, behavior: "instant" });
-      // How far out it can go depends on the width.
-      apply(zoom);
-    });
+    // How far out it can go depends on the width.
+    el.addEventListener("fullscreenchange", () => apply(zoom));
   }
   let before = 1;
   try {
@@ -320,7 +347,15 @@ if (timelines.length) {
 // A link to a folded group opens it, or there would be nothing to see on arrival.
 for (const a of document.querySelectorAll(".jump a")) {
   const group = document.getElementById(a.hash.slice(1));
-  if (group) a.addEventListener("click", () => (group.open = true));
+  if (!group) continue;
+  a.addEventListener("click", (e) => {
+    group.open = true;
+    const sheet = group.closest(".sheet");
+    if (!sheet) return;
+    // Only the list moves here too.
+    e.preventDefault();
+    sheet.scrollTo({ top: sheet.scrollTop + group.getBoundingClientRect().top - sheet.getBoundingClientRect().top, behavior: gently });
+  });
 }
 
 // ---- A title's details, and the whole of a text that was cut off, when pointed at ----
@@ -402,6 +437,7 @@ if (HTMLElement.prototype.showPopover) {
     } else if (on && !on.dataset.details) close();
   });
   document.documentElement.addEventListener("pointerleave", close);
+  document.addEventListener("fullscreenchange", close);
   document.addEventListener("focusin", (e) => {
     const a = e.target.closest("[data-details]");
     if (a && a.matches(":focus-visible")) soon(() => open(a), 350);

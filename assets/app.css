@@ -305,21 +305,27 @@ a.card.later { background: #26474c; }
 .sheet td > .wrap { white-space: normal; overflow-wrap: anywhere; }
 
 .timeline { overflow: auto; max-height: calc(100vh - var(--pinned) - 4rem); scroll-margin-top: 2.6rem; border: 1px solid var(--line); border-radius: var(--radius); background: #04333a; }
-/* On Browse it fits in the window under the views, so there is nothing to scroll but the canvas itself */
-.browse #titles .timeline { max-height: max(20rem, calc(100vh - 12.5rem)); }
-.timeline.canvas { cursor: grab; user-select: none; overscroll-behavior: contain; scrollbar-width: thin; }
-.timeline.held, .timeline.held a { cursor: grabbing; }
-.timeline:fullscreen { border: 0; border-radius: 0; }
+/* On Browse these fit in the window under the views, so there is nothing to scroll but the canvas itself. The script measures it exactly. */
+.browse #titles :is(.sheet, .timeline) { max-height: max(20rem, calc(100vh - 12.5rem)); }
+.canvas { cursor: grab; user-select: none; overscroll-behavior: contain; scrollbar-width: thin; }
+.held, .held * { cursor: grabbing !important; }
+.canvas:fullscreen { border: 0; border-radius: 0; }
+/* The links would lie over the first columns of a list, so it makes room for them. A border, because the pinned column stays inside it. */
+.sheet:fullscreen:has(.jump) { border-left: 7rem solid var(--deep); }
+.sheet:fullscreen:has(.jump.long) { border-left-width: 11rem; }
 /* Takes up no room of its own, and stays in the corner while the canvas moves underneath */
 .corner { position: sticky; left: 0; bottom: .75rem; z-index: 2; display: flex; justify-content: flex-end; align-items: flex-end; height: 0; padding-right: .75rem; pointer-events: none; }
 .corner button { display: grid; place-items: center; flex: none; width: 2.3rem; height: 2.3rem; padding: 0; color: var(--soft); background: var(--deep); border: 1px solid var(--line-strong); border-radius: var(--radius); box-shadow: 0 4px 16px rgb(0 0 0 / .3); pointer-events: auto; }
-.corner button[hidden], .corner .in, .timeline:fullscreen .corner .out { display: none; }
-.timeline:fullscreen .corner .in { display: inline; }
+.corner button[hidden], .corner .in, .canvas:fullscreen .corner .out { display: none; }
+.canvas:fullscreen .corner .in { display: inline; }
 .corner button:hover { color: var(--ink); }
 .corner svg { fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
 /* The links come along, in the same place or along the bottom of a narrow screen */
-.timeline:fullscreen .jump { position: fixed; cursor: default; box-shadow: 0 4px 16px rgb(0 0 0 / .3); }
-@media (max-width: 900px) { .timeline:fullscreen .jump { top: auto !important; bottom: 1rem; left: 50%; translate: -50%; margin: 0; } }
+.canvas:fullscreen .jump { position: fixed; cursor: default; box-shadow: 0 4px 16px rgb(0 0 0 / .3); }
+@media (max-width: 900px) {
+  .canvas:fullscreen .jump { top: auto !important; bottom: 1rem; left: 50%; translate: -50%; margin: 0; }
+  .sheet:fullscreen:has(.jump) { border-left: 0; border-bottom: 4.5rem solid var(--deep); }
+}
 .timeline svg { display: block; }
 /* Words can run on past the last month. The shadow carries the header's colour over them without making the drawing any wider. */
 .months { display: flex; width: max-content; min-width: 100%; position: sticky; top: 0; z-index: 1; background: #0a3f46; font-size: .82rem; color: var(--soft); box-shadow: 50vw 0 0 #0a3f46; }

@@ -845,6 +845,18 @@ fn table(v: &View, g: &Group, have: &HashSet<String>, hosts: &mut Hosts, next: &
     }
 }
 
+/// The button that fills the screen with a list or a timeline. It comes last inside it, so that it can be pinned
+/// to the bottom. The script shows it where a full screen is allowed.
+fn corner() -> Markup {
+    html! {
+        div .corner {
+            button type="button" hidden title="Full screen (or double-click the background)" aria-label="Full screen" {
+                svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" { path .out d="M14 4h6v6M20 4l-7 7M10 20H4v-6M4 20l7-7" {} path .in d="M20 10h-6V4M14 10l7-7M4 14h6v6M10 14l-7 7" {} }
+            }
+        }
+    }
+}
+
 /// Pixels per day, about the same as Notion's quarter zoom.
 const DAY: i64 = 5;
 const LANE: i64 = 38;
@@ -931,12 +943,7 @@ fn timeline(v: &View, g: &Group, have: &HashSet<String>, hosts: &mut Hosts, next
                         }
                     }
                 }
-                // After the drawing, so that it can be pinned to the bottom. The script shows it where a full screen is allowed.
-                div .corner {
-                    button type="button" hidden title="Full screen (or double-click the background)" aria-label="Full screen" {
-                        svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" { path .out d="M14 4h6v6M20 4l-7 7M10 20H4v-6M4 20l7-7" {} path .in d="M20 10h-6V4M14 10l7-7M4 14h6v6M10 14l-7 7" {} }
-                    }
-                }
+                (corner())
             }
         }
         @if !undated.is_empty() {
@@ -1214,6 +1221,7 @@ fn drawn(v: &View, groups: &[Group], have: &HashSet<String>, hosts: &mut Hosts, 
                         }
                     } @else { (inside) }
                 }
+                @if !cards { (corner()) }
             }
         }
     }
