@@ -3,6 +3,7 @@
 use crate::{
     App, Outside,
     blocks::{Block, player},
+    brand,
     dates::{dated, day, eastern, long, today},
     error::Res,
     model::{Cell, Entry, Icon, Run, Tag},
@@ -117,8 +118,8 @@ pub fn stand_in(e: &Entry, have: &HashSet<String>, hosts: &mut Hosts) -> Markup 
                 img .front src=(p) alt="" loading="lazy" referrerpolicy="no-referrer";
             } @else if let Some(l) = logo {
                 img .logo src=(l) alt="" loading="lazy" referrerpolicy="no-referrer";
-                img .mark src="/assets/wordmark.png" alt="" loading="lazy";
-            } @else { img .mark.alone src="/assets/wordmark.png" alt="" loading="lazy"; }
+                @if let Some(mark) = brand::current().mark("") { (mark) }
+            } @else { span .alone { (brand::current().mark("").unwrap_or_else(|| html! { img .logo src=(brand::current().icon_link()) alt=""; })) } }
         }
     }
 }

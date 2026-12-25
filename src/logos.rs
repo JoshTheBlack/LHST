@@ -199,7 +199,7 @@ fn squash(name: &str) -> String {
 /// The most pixels an image may have. Each takes at least four bytes once it is opened, however small the file is.
 const PIXELS: u64 = 3000 * 1700;
 
-fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+pub fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?.into_dimensions().ok()
 }
 
@@ -283,6 +283,16 @@ pub fn custom(bytes: &[u8]) -> Res<Vec<u8>> {
     encode(centred(&fit(&read(bytes)?, SIZE), Rgba([0, 0, 0, 0])))
 }
 
+/// The server's own logo, in its own shape and no larger than a sharp screen needs. Every page has it, so its size matters.
+pub fn wordmark(bytes: &[u8]) -> Res<Vec<u8>> {
+    const MOST: (u32, u32) = (840, 400);
+    let img = read(bytes)?;
+    let (w, h) = img.dimensions();
+    let scale = (MOST.0 as f32 / w as f32).min(MOST.1 as f32 / h as f32);
+    let to = |n: u32| ((n as f32 * scale) as u32).max(1);
+    encode(if scale < 1.0 { imageops::resize(&img, to(w), to(h), imageops::FilterType::Lanczos3) } else { img })
+}
+
 fn square(bytes: &[u8]) -> Res<Vec<u8>> {
     encode(frame(&centred(&fit(&read(bytes)?, SIZE), Rgba([255; 4]))))
 }
@@ -328,6 +338,13 @@ mod tests {
             let ours = (0..SIZE).find(|x| dark_back.get_pixel(*x, y)[3] > 128).unwrap();
             assert!(ours.abs_diff(edge) <= 1, "row {y} starts at {ours}, not {edge}");
         }
+    }
+
+    #[test]
+    fn wordmarks_keep_their_shape() {
+        let size = |w, h| dimensions(&wordmark(&png(w, h, [9; 4])).unwrap()).unwrap();
+        assert_eq!((size(635, 285), size(1680, 200), size(100, 800), size(3000, 1)), ((635, 285), (840, 100), (50, 400), (840, 1)));
+        assert!(wordmark(b"<svg xmlns='http://www.w3.org/2000/svg'/>").is_err());
     }
 
     #[test]

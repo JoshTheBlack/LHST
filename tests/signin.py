@@ -168,7 +168,7 @@ check("names are escaped", evil not in a.get(APP + "/admin/people").text and "&l
 check("editor can't open admin pages", e.get(APP + "/admin/people").status_code == 403)
 check("editor can't post admin forms", post(e, "/admin/people", csrf=token(e, "/"), do="add", email="y@example.com", role="admin").status_code == 403)
 te = token(e, "/"); nav = e.get(APP + "/").text
-check("editors see only their pages", all("/admin/" + p in nav for p in ["trackers", "trash", "layout", "logos", "keys"]) and not any("/admin/" + p in nav for p in ["people", "settings", "activity"]))
+check("editors see only their pages", all("/admin/" + p in nav for p in ["trackers", "trash", "layout", "logos", "keys"]) and not any("/admin/" + p in nav for p in ["people", "settings", "branding", "activity"]))
 for p in ["people", "settings", "activity", "titles"]: check("editor can't open " + p, e.get(APP + "/admin/" + p).status_code == 403)
 for p, d in [("keys", {"do": "add", "name": "x", "days": "30", "access": "full"}), ("settings", {"do": "tmdb_key", "value": "x"})]: check("editor can't change " + p, post(e, "/admin/" + p, csrf=te, **d).status_code == 403)
 check("editor can open trackers and logos", all(e.get(APP + "/admin/" + p).status_code == 200 for p in ["trackers", "logos"]))
@@ -218,7 +218,7 @@ check("keys are standard unless asked", api("GET", "me", L).json()["admin"] is F
 check("listing never shows keys", "lhst_" not in api("GET", "keys").text)
 png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
 guarded = [("GET", "people", None), ("POST", "people", {"email": "z@example.com", "admin": True}), ("PATCH", "people/x", {"admin": True}), ("DELETE", "people/x", None), ("POST", "people/x/invitation", {"email": False}),
-           ("DELETE", "people/x/invitation", None), ("GET", "keys", None), ("POST", "keys", {"name": "x", "days": 30, "full_access": True}), ("DELETE", "keys/x", None), ("GET", "settings", None),
+           ("DELETE", "people/x/invitation", None), ("GET", "keys", None), ("POST", "keys", {"name": "x", "days": 30, "full_access": True}), ("DELETE", "keys/x", None), ("GET", "settings", None), ("PUT", "branding", {"name": "x", "background": "#000000", "accent": "#ffffff", "highlight": "#ffffff"}), ("PUT", "branding/logo", None), ("DELETE", "branding/icon", None),
            ("PUT", "settings/tmdb_key", {"value": "x"}), ("POST", "storage", {"url": "postgres://x"}), ("GET", "activity", None), ("GET", "import", None), ("POST", "import", None), ("PUT", "titles-in", {"in_app": False}), ("GET", "notion", None), ("POST", "notion", None), ("DELETE", "notion", None),
            ("GET", "pictures/storage", None), ("PUT", "pictures/storage", {"endpoint": "http://x", "bucket": "x", "region": "x", "key": "x", "secret": "x"}), ("POST", "pictures/move", {"to_s3": True}), ("DELETE", "trash", None), ("DELETE", "trash/x", None)]
 for m, p, b in guarded: check(f"standard key refused: {m} {p}", api(m, p, L, json=b).status_code == 403)
@@ -398,6 +398,26 @@ e, _ = login("ed", sid="e6"); a, _ = login("admin", sid="a2"); t = token(a)
 ed = re.findall(r'name="id" value="(\w+)"', a.get(APP + "/admin/people").text)[0]
 check("removal signs out at once", post(a, "/admin/people", csrf=t, do="remove", id=ed).status_code == 303 and not inside(e))
 s, r = login("ed"); check("removed person stays out", r.status_code == 403)
+
+# The server's own name, logo and colors
+theme = lambda: requests.get(APP + "/assets/theme.css"); front = lambda: requests.get(APP + "/login").text
+looks = {"name": "Night Owls", "background": "#f6f3ec", "accent": "#7a1f2b", "highlight": "#8a4b00"}
+check("a new server has a plain look", "Show Tracker" in front() and "Lorehounds" not in front() and "#01343b" in theme().text and requests.get(APP + "/assets/logo.png").status_code == 404 and requests.get(APP + "/assets/icon.svg").headers["Content-Type"] == "image/svg+xml")
+form = lambda s, tok, do, files=None, **k: s.post(APP + "/admin/branding", data={"csrf": tok, "do": do, **looks, **k}, files=files or {"logo": ("", b""), "icon": ("", b"")}, allow_redirects=False).status_code
+r = form(a, t, "save", {"logo": ("x.png", png), "icon": ("y.png", png)}); shown = requests.get(APP + "/assets/logo.png")
+check(f"the look can be changed, and everyone sees it {r}", r == 303 and "Night Owls" in front() and "color-scheme: light" in theme().text and shown.content[:4] == b"\x89PNG" and requests.get(APP + "/assets/icon.png").status_code == 200)
+check("branding needs a token", form(a, "x", "save") == 403)
+check("strangers can't change branding", form(requests.Session(), t, "save") in (303, 401, 403) and "Night Owls" in front())
+was = theme().text
+check("nothing can be slipped into the stylesheet", all(form(a, t, "save", **{k: v}) == 400 for k in ["background", "accent", "highlight"] for v in ["#01343b;}body{display:none}", "red", "url(//x.test)"]) and theme().text == was)
+check("unreadable colors are refused", form(a, t, "save", background="#808080") == 400 and form(a, t, "save", accent=looks["background"]) == 400 and theme().text == was)
+check("names are written out safely", api("PUT", "branding", json={**looks, "name": "<b>Owls"}).status_code == 204 and "&lt;b&gt;Owls" in front() and "<b>Owls" not in front())
+check("a bad picture changes nothing", form(a, t, "save", {"logo": ("x.svg", b"<svg onload=alert(1)>")}, name="Other") == 400 and "Other" not in front() and requests.get(APP + "/assets/logo.png").content == shown.content)
+q = {k: looks[k] for k in ["background", "accent", "highlight"]}
+check("colors can be tried out", "#123456" in a.get(APP + "/admin/branding/theme.css", params={**q, "background": "#123456", "accent": "#ffffff", "highlight": "#ffcc88"}).text and a.get(APP + "/admin/branding/theme.css", params={**q, "accent": "x"}).status_code == 400 and theme().text == was and requests.get(APP + "/admin/branding/theme.css", params=q, allow_redirects=False).status_code == 303)
+check("the API does the same", api("GET", "branding").json() == {**looks, "name": "<b>Owls", "logo": True, "icon": True} and api("DELETE", "branding/logo").status_code == 204 and api("PUT", "branding/icon", data=b"x").status_code == 400 and api("PUT", "branding/other", data=png).status_code in (400, 404))
+check("without a logo there is the name", requests.get(APP + "/assets/logo.png").status_code == 404 and '<span class="name">' in requests.get(APP + "/").text)
+check("the colors can be reset", form(a, t, "no-icon") == 303 and form(a, t, "reset") == 303 and "#01343b" in theme().text and api("GET", "branding").json()["name"] == "<b>Owls" and api("GET", "branding").json()["icon"] is False)
 
 # Custom logos survive, and sign-out really ends the session
 png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")

@@ -347,7 +347,7 @@ pub const FROM_TMDB: [&str; 16] = [
     "Wikipedia",
 ];
 
-/// The Lorehounds' fields, for starting without Notion.
+/// The fields a tracker starts with when it isn't copied from Notion.
 pub fn first_columns() -> Vec<Column> {
     let with = |n: &str, k: &str, o: Vec<Tag>| Column { options: o, ..Column::new(n, k) };
     let mut out = vec![
@@ -412,7 +412,7 @@ pub fn first_columns() -> Vec<Column> {
             ),
         ),
         with("Logline", "rich_text", vec![]),
-        with("Podcast", "multi_select", options(&[("Lorehounds", "blue")])),
+        with("Podcast", "multi_select", vec![]),
         with("Coverage", "select", options(&[("Full", "green"), ("Check-in", "gray"), ("Oneshot", "orange"), ("TBD", "yellow")])),
         with("Trailer", "url", vec![]),
         with("IMDb", "url", vec![]),

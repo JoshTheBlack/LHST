@@ -4,7 +4,7 @@
 use crate::{
     App, Outside,
     auth::{Editor, Fields, Submitted, User, Visitor},
-    crypto,
+    brand, crypto,
     dates::today,
     error::{Fail, Res},
     logos::Logo,
@@ -39,6 +39,7 @@ static VERSION: LazyLock<String> = LazyLock::new(|| crypto::hash(concat!(include
 const SORTABLE: &str = "sortable-1.15.7.min.js";
 
 fn shell(title: &str, body: Markup, arranging: bool) -> Html<String> {
+    let brand = brand::current();
     Html(
         html! {
             (DOCTYPE)
@@ -46,12 +47,11 @@ fn shell(title: &str, body: Markup, arranging: bool) -> Html<String> {
                 head {
                     meta charset="utf-8";
                     meta name="viewport" content="width=device-width, initial-scale=1";
-                    meta name="color-scheme" content="dark";
-                    title { (title) " · Lorehounds Show Tracker" }
+                    title { (title) " · " (brand.look.name) }
+                    (brand.head())
                     link rel="stylesheet" href={ "/assets/app.css?v=" (*VERSION) };
                     @if arranging { script src={ "/assets/" (SORTABLE) } defer {} }
                     script src={ "/assets/app.js?v=" (*VERSION) } defer {}
-                    link rel="icon" href="/assets/icon.png";
                 }
                 body { (body) }
             }
@@ -69,13 +69,13 @@ fn credits() -> Markup {
     }
 }
 
-fn brand() -> Markup {
-    html! { a .brand href="/" { img src="/assets/wordmark.png" alt="The Lorehounds Podcast" width="635" height="285"; } }
+fn home_link() -> Markup {
+    html! { a .brand href="/" { (brand::current().mark_or_name()) } }
 }
 
 /// Pages that are needed less often, grouped into menus.
 const MANAGE: [(&str, &str); 4] = [("/admin/trackers", "Trackers"), ("/admin/trash", "Trash"), ("/admin/layout", "Layout"), ("/admin/logos", "Logos")];
-const ADMIN: [(&str, &str); 3] = [("/admin/people", "People"), ("/admin/settings", "Settings"), ("/admin/activity", "Activity")];
+const ADMIN: [(&str, &str); 4] = [("/admin/people", "People"), ("/admin/settings", "Settings"), ("/admin/branding", "Branding"), ("/admin/activity", "Activity")];
 const YOURS: [(&str, &str); 1] = [("/admin/keys", "API keys")];
 
 /// Where Browse can go from here, each as its address, its name and whether it is the present one.
@@ -133,7 +133,7 @@ pub fn page_with(user: &User, title: &str, here: &str, ways: &Ways, body: Markup
         html! {
             a .skip href="#main" { "Skip to content" }
             header .top.signed-in {
-                (brand())
+                (home_link())
                 nav aria-label="Main" {
                     (link("/", "Browse"))
                     (link("/add", "Add a title"))
@@ -172,7 +172,7 @@ pub fn public_page(title: &str, ways: &Ways, body: Markup) -> Html<String> {
         html! {
             a .skip href="#main" { "Skip to content" }
             header .top {
-                (brand())
+                (home_link())
                 nav aria-label="Years" { @if ways.years.len() > 1 { @for (to, name, here) in &ways.years { a href=(to) aria-current=[here.then_some("true")] { (name) } } } }
                 a .button href="/login" { "Sign in" }
             }
@@ -193,13 +193,15 @@ pub fn message(title: &str, text: &str) -> Html<String> {
 }
 
 pub fn login(next: &str) -> Html<String> {
+    let brand = brand::current();
     let next: String = url::form_urlencoded::byte_serialize(next.as_bytes()).collect();
     shell(
         "Sign in",
         html! {
             main .lone {
-                img .mark src="/assets/wordmark.png" alt="The Lorehounds Podcast" width="635" height="285";
-                h1 { "Show tracker" }
+                // The heading says the name already.
+                @if let Some(logo) = brand.mark("") { (logo) }
+                h1 { (brand.look.name) }
                 p .soft { "For the people who keep the tracker up to date." }
                 a .button.main href={ "/auth/start?next=" (next) } { "Sign in" }
             }
@@ -209,15 +211,17 @@ pub fn login(next: &str) -> Html<String> {
 }
 
 pub async fn asset(Path(file): Path<String>) -> Response {
+    const KEEP: (header::HeaderName, &str) = (header::CACHE_CONTROL, "public, max-age=86400");
+    if let Some((kind, bytes)) = brand::current().file(&file) {
+        return ([(header::CONTENT_TYPE, kind), KEEP], bytes).into_response();
+    }
     let (kind, bytes): (_, &'static [u8]) = match file.as_str() {
         "app.css" => ("text/css; charset=utf-8", include_bytes!("../assets/app.css")),
         "app.js" => ("text/javascript; charset=utf-8", include_bytes!("../assets/app.js")),
         SORTABLE => ("text/javascript; charset=utf-8", include_bytes!("../assets/vendor/sortable-1.15.7.min.js")),
-        "wordmark.png" => ("image/png", include_bytes!("../assets/wordmark.png")),
-        "icon.png" => ("image/png", include_bytes!("../assets/icon.png")),
         _ => return Fail::new(404, "There's nothing at this address.").into_response(),
     };
-    ([(header::CONTENT_TYPE, kind), (header::CACHE_CONTROL, "public, max-age=86400")], bytes).into_response()
+    ([(header::CONTENT_TYPE, kind), KEEP], bytes).into_response()
 }
 
 pub fn logo_link(slot: &str) -> String {

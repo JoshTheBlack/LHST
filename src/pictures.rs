@@ -162,7 +162,7 @@ impl Bucket {
     /// Writes, reads and removes a small file, so mistakes show up before anything depends on it.
     pub async fn try_out(&self, http: &reqwest::Client) -> Res<()> {
         self.check()?;
-        let (id, what) = (crate::crypto::id(), b"Lorehounds Show Tracker storage check".to_vec());
+        let (id, what) = (crate::crypto::id(), b"Show Tracker storage check".to_vec());
         self.put(http, &id, "text/plain", what.clone()).await?;
         let back = self.get(http, &id).await?;
         self.delete(http, &id).await?;

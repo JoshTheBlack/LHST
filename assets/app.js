@@ -591,6 +591,49 @@ if (editor) {
   show();
 }
 
+// ---- Trying out branding ----
+
+const branding = document.getElementById("branding");
+if (branding) {
+  const problem = branding.querySelector("[data-problem]");
+  let waiting = 0;
+  let latest = 0;
+  // The server decides what goes with the colors, so the page only swaps its stylesheet for another.
+  const paint = async () => {
+    const mine = ++latest;
+    const at = "/admin/branding/theme.css?" + new URLSearchParams(["background", "accent", "highlight"].map((n) => [n, branding.elements[n].value]));
+    const r = await fetch(at).catch(() => null);
+    const said = r && !r.redirected && r.status === 400 ? await r.text() : r && r.ok && !r.redirected ? "" : "The preview couldn't be loaded.";
+    if (mine !== latest) return;
+    problem.textContent = said;
+    problem.hidden = !said;
+    if (said) return;
+    // The present one stays until the new one is ready, or the page would flash.
+    const [old] = document.querySelectorAll("link[data-theme]");
+    const next = old.cloneNode();
+    next.addEventListener("load", () => old.remove());
+    next.href = at;
+    old.after(next);
+  };
+  branding.addEventListener("input", (e) => {
+    if (e.target.type === "color") {
+      clearTimeout(waiting);
+      waiting = setTimeout(paint, 300);
+    }
+    const name = document.querySelector(".brand .name");
+    if (e.target.name === "name" && name) name.textContent = e.target.value;
+    if (e.target.type !== "file" || !e.target.files[0]) return;
+    const reader = new FileReader();
+    reader.addEventListener("load", () => {
+      const img = document.createElement("img");
+      img.src = reader.result;
+      img.alt = "";
+      branding.querySelector(`[data-shows=${e.target.name}]`).replaceChildren(img);
+    });
+    reader.readAsDataURL(e.target.files[0]);
+  });
+}
+
 // ---- Filtering Browse while typing ----
 
 if (finder) {

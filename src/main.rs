@@ -4,6 +4,7 @@ mod api;
 mod auth;
 mod blocks;
 mod board;
+mod brand;
 mod config;
 mod crypto;
 mod dates;
@@ -228,6 +229,8 @@ fn router(app: Arc<App>) -> Router {
         .route("/admin/logos/fetch", post(admin::fetch_logos))
         .route("/admin/keys", get(admin::keys).post(admin::change_keys))
         .route("/admin/settings", get(admin::settings).post(admin::change_settings))
+        .route("/admin/branding", get(brand::show).post(brand::change))
+        .route("/admin/branding/theme.css", get(brand::preview))
         .route("/admin/activity", get(activity::activity))
         .route("/login", get(auth::login_page))
         .route("/logout", post(auth::logout))
@@ -305,6 +308,7 @@ async fn run() -> Result<(), String> {
     });
     let say = |e: Fail| format!("{} ({})", e.message, e.detail);
     app.find_titles().await.map_err(say)?;
+    app.load_brand().await.map_err(say)?;
     app.gather_logos().await.unwrap_or_else(|f| f.log());
     tokio::spawn(refresh::keep_up(app.clone()));
     tokio::spawn(sync::keep_in_step(app.clone()));

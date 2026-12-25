@@ -7,6 +7,7 @@ use crate::{
     App,
     admin::{Invitation, STILL_INVITED},
     auth::{FullKey, KeyUser, now},
+    brand::{self, Image, Look},
     db::{int, text},
     edit::{Change, Suggestions},
     error::Fail,
@@ -84,7 +85,7 @@ type Q<T> = Result<Query<T>, QueryRejection>;
 #[derive(OpenApi)]
 #[openapi(
     info(
-        title = "Lorehounds Show Tracker"
+        title = "Show Tracker"
     ),
     security(("key" = [])),
     modifiers(&KeyScheme)
@@ -93,7 +94,7 @@ struct Doc;
 
 /// Written for an assistant that has been handed a key and a request in plain words.
 const GUIDE: &str = "\
-Adds shows and movies to the Lorehounds' show tracker, and changes what is there. Send an API key with every request as `Authorization: Bearer <key>`. \
+Adds shows and movies to a show tracker, and changes what is there. Send an API key with every request as `Authorization: Bearer <key>`. \
 Endpoints marked “Full access” need a key made with full access, owned by an administrator.
 
 ## Adding a title
@@ -113,7 +114,7 @@ A 409 saying the title is already in a tracker means just that. Change that row 
 
 - `values` is keyed by field name. `fields` in the draft lists every field with its type and, for dropdowns, its `options`.
 - Text, links and single dropdowns are a string: `\"Coverage\": \"Full\"`.
-- `multi_select` fields are a list, even for one choice: `\"Podcast\": [\"Lorehounds\"]`.
+- `multi_select` fields are a list, even for one choice: `\"Genre\": [\"Drama\"]`.
 - Dates are `{\"start\": \"2026-01-08\", \"end\": \"2026-03-05\"}`.
 - Dropdown values must match an option exactly. Don't create new options with `new_options` unless you were asked to.
 
@@ -185,6 +186,8 @@ pub fn router() -> (axum::Router<Arc<App>>, utoipa::openapi::OpenApi) {
         .routes(routes!(settings))
         .routes(routes!(change_setting))
         .routes(routes!(move_storage))
+        .routes(routes!(branding, change_branding))
+        .routes(routes!(change_brand_image, remove_brand_image))
         .routes(routes!(activity))
         .routes(routes!(all_views, add_view, order_views))
         .routes(routes!(replace_view, delete_view))
@@ -845,6 +848,48 @@ async fn settings(State(app): AppState, _u: FullKey) -> Reply<Settings> {
 async fn change_setting(State(app): AppState, FullKey(u): FullKey, Path(name): Path<String>, body: Body<Secret>) -> Done {
     let Json(b) = body?;
     app.change_setting(&u, &name, b.value.trim()).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct Branding {
+    #[serde(flatten)]
+    look: Look,
+    /// Whether there is a logo of its own, at `/assets/logo.png`.
+    logo: bool,
+    /// Whether there is an icon of its own, at `/assets/icon.png`.
+    icon: bool,
+}
+
+/// The server's name and colors, and which pictures it has.
+#[utoipa::path(get, path = "/api/v1/branding", responses((status = 200, body = Branding), (status = 401, body = Problem)))]
+async fn branding(_u: KeyUser) -> Json<Branding> {
+    let b = brand::current();
+    Json(Branding { look: b.look.clone(), logo: b.has(Image::Logo), icon: b.has(Image::Icon) })
+}
+
+/// Replace the name and colors. Colors that would leave something unreadable are refused. Full access.
+#[utoipa::path(put, path = "/api/v1/branding", request_body = Look, responses((status = 204), (status = 400, body = Problem), (status = 403, body = Problem)))]
+async fn change_branding(State(app): AppState, FullKey(u): FullKey, body: Body<Look>) -> Done {
+    let Json(look) = body?;
+    app.change_brand(&u, Some(look), vec![]).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Replace the server's `logo` or `icon`. Send the image itself as the body: PNG, JPEG or WebP, up to 3 MB. Full access.
+#[utoipa::path(
+    put, path = "/api/v1/branding/{image}", params(("image" = Image, Path)), request_body(content = Vec<u8>, content_type = "application/octet-stream"),
+    responses((status = 204), (status = 400, body = Problem), (status = 403, body = Problem), (status = 413, body = Problem))
+)]
+async fn change_brand_image(State(app): AppState, FullKey(u): FullKey, Path(image): Path<Image>, body: Result<Bytes, BytesRejection>) -> Done {
+    app.change_brand(&u, None, vec![(image, Some(body?))]).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Remove the server's `logo` or `icon`. Its name, or a plain icon, takes the place. Full access.
+#[utoipa::path(delete, path = "/api/v1/branding/{image}", params(("image" = Image, Path)), responses((status = 204), (status = 403, body = Problem)))]
+async fn remove_brand_image(State(app): AppState, FullKey(u): FullKey, Path(image): Path<Image>) -> Done {
+    app.change_brand(&u, None, vec![(image, None)]).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

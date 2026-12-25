@@ -16,6 +16,7 @@ use crate::{
     vals,
 };
 use axum::{
+    body::Bytes,
     extract::{Multipart, State},
     http::HeaderMap,
     response::{Html, IntoResponse, Redirect, Response},
@@ -23,7 +24,7 @@ use axum::{
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use maud::{Html as Markup, html};
 use serde::Deserialize;
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 use utoipa::ToSchema;
 
 type AppState = State<Arc<App>>;
@@ -690,23 +691,38 @@ async fn logos_page(app: &App, user: &User, said: Option<&str>) -> Res<Html<Stri
     ))
 }
 
-pub async fn change_logo(State(app): AppState, user: User, headers: HeaderMap, mut form: Multipart) -> Res<Redirect> {
-    let broken = |e: axum::extract::multipart::MultipartError| Fail::bad("The upload was too large or incomplete. The limit is 3 MB.").detail(e);
-    let (mut token, mut platform, mut file, mut reset) = (String::new(), String::new(), vec![], false);
-    while let Some(part) = form.next_field().await.map_err(broken)? {
-        match part.name().unwrap_or_default() {
-            "csrf" => token = part.text().await.map_err(broken)?,
-            "platform" => platform = part.text().await.map_err(broken)?,
-            "reset" => reset = true,
-            "file" => file = part.bytes().await.map_err(broken)?.to_vec(),
-            _ => {}
+/// What a form with files in it sent.
+pub struct Upload(HashMap<String, Bytes>);
+
+impl Upload {
+    pub async fn read(mut form: Multipart) -> Res<Self> {
+        let broken = |e: axum::extract::multipart::MultipartError| Fail::bad("The upload was too large or incomplete. The limit is 3 MB.").detail(e);
+        let mut parts = HashMap::new();
+        while let Some(part) = form.next_field().await.map_err(broken)? {
+            let name = part.name().unwrap_or_default().to_string();
+            parts.insert(name, part.bytes().await.map_err(broken)?);
         }
+        Ok(Self(parts))
     }
-    check_csrf(&app, &headers, &user, &token)?;
+
+    pub fn text(&self, name: &str) -> String {
+        self.0.get(name).map(|b| String::from_utf8_lossy(b).trim().to_string()).unwrap_or_default()
+    }
+
+    /// Empty if none was chosen.
+    pub fn file(&mut self, name: &str) -> Bytes {
+        self.0.remove(name).unwrap_or_default()
+    }
+}
+
+pub async fn change_logo(State(app): AppState, user: User, headers: HeaderMap, form: Multipart) -> Res<Redirect> {
+    let mut sent = Upload::read(form).await?;
+    check_csrf(&app, &headers, &user, &sent.text("csrf"))?;
     if !user.editor {
         return Err(only_editors());
     }
-    app.change_logo(&user, &platform, (!reset).then_some(&file)).await?;
+    let file = sent.file("file");
+    app.change_logo(&user, &sent.text("platform"), sent.text("reset").is_empty().then_some(&file)).await?;
     Ok(Redirect::to("/admin/logos"))
 }
 
@@ -719,10 +735,11 @@ pub async fn keys(State(app): AppState, Editor(user): Editor) -> Res<Html<String
 /// What to paste to an assistant along with a request. The API's own description has the details.
 fn briefing(app: &App, key: &str) -> String {
     format!(
-        "You can use the Lorehounds Show Tracker for me. It adds shows and movies to our tracker.\n\
+        "You can use {} for me. It adds shows and movies to our tracker.\n\
          Instructions: {} (read the description at the top first)\n\
          Send this header with every request: Authorization: Bearer {key}\n\
          Keep the key private, and don't put it in anything you write or publish.",
+        crate::brand::current().look.name,
         app.cfg.link("/api/openapi.json")
     )
 }
