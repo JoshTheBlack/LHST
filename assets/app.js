@@ -591,6 +591,44 @@ if (editor) {
   show();
 }
 
+// ---- Large pictures ----
+
+// Opening a large picture takes far more memory than the server has, and none is kept at more than
+// this many pixels across, so the browser makes it smaller first. The server still checks what arrives.
+const ACROSS = 1000;
+const shrinking = new Set();
+async function shrink(input) {
+  const file = input.files[0];
+  const picture = await createImageBitmap(file);
+  const scale = ACROSS / Math.max(picture.width, picture.height);
+  if (scale >= 1) return;
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(picture.width * scale));
+  canvas.height = Math.max(1, Math.round(picture.height * scale));
+  const pen = canvas.getContext("2d");
+  pen.imageSmoothingQuality = "high";
+  pen.drawImage(picture, 0, 0, canvas.width, canvas.height);
+  picture.close();
+  const made = await new Promise((done) => canvas.toBlob(done, "image/png"));
+  // Another may have been chosen in the meantime.
+  if (!made || input.files[0] !== file) return;
+  const list = new DataTransfer();
+  list.items.add(new File([made], "picture.png", { type: "image/png" }));
+  input.files = list.files;
+}
+document.addEventListener("change", (e) => {
+  if (e.target.type !== "file" || !e.target.files[0]) return;
+  // One the browser can't open is sent as it is, and the server says what is wrong with it.
+  const work = shrink(e.target).catch(() => {}).finally(() => shrinking.delete(work));
+  shrinking.add(work);
+});
+document.addEventListener("submit", async (e) => {
+  if (!shrinking.size) return;
+  e.preventDefault();
+  await Promise.all(shrinking);
+  e.target.requestSubmit(e.submitter);
+});
+
 // ---- Trying out branding ----
 
 const branding = document.getElementById("branding");

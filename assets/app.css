@@ -595,7 +595,7 @@ input[type=color] { height: 2.6rem; padding: .25rem; cursor: pointer; }
 .shown { display: grid; place-items: center; min-height: 6rem; margin-top: .5rem; padding: .75rem; border: 1px solid var(--line); border-radius: var(--radius); background: var(--shade-2); }
 .shown:empty { display: none; }
 .shown img { width: auto; max-width: 100%; height: auto; max-height: 5rem; }
-.actions .swatch { margin-left: auto; }
+.shown.sampler { display: flex; gap: .6rem; align-items: center; min-height: 0; margin-top: 0; }
 
 @media (max-width: 900px) { .editor { grid-template-columns: minmax(0, 1fr); } .editor .sample { position: static; max-height: none; } }
 @media (max-width: 680px) {

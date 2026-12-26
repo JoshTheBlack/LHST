@@ -357,6 +357,8 @@ pub async fn show(State(_): State<Arc<App>>, Admin(user): Admin) -> Html<String>
                     (color("accent", "Accent", "Buttons and selections.", &look.accent))
                     (color("highlight", "Highlight", "What airs next.", &look.highlight))
                 }
+                // Samples of what these colors are used for and this page has none of.
+                div .field { span { "Preview" } div .shown.sampler { span .pill { "Drama" } span .count { "3" } span .flag { "Airs next" } } }
                 p .notice.bad role="alert" hidden data-problem {}
                 div .inline {
                     (picture(Image::Logo, "logo", "Logo", "Wide, on a clear background. The name is shown without one.", brand.mark("")))
@@ -365,7 +367,6 @@ pub async fn show(State(_): State<Arc<App>>, Admin(user): Admin) -> Html<String>
                 div .actions {
                     button .main name="do" value="save" { "Save" }
                     button .quiet name="do" value="reset" formnovalidate { "Reset the colors" }
-                    span .swatch { span .pill { "Drama" } " " span .count { "3" } " " span .flag { "Airs next" } }
                 }
             }
         },
