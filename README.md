@@ -12,6 +12,7 @@ A calendar of shows and movies for a podcast or a group of friends, first made f
 - Sign-in through any OpenID Connect provider, limited to people on the app's own list.
 - SQLite by default; MySQL, MariaDB and PostgreSQL are supported, with a copy-and-switch option in Settings. Pictures can go to any S3 storage.
 - Everything can be copied over from a Notion tracker, which is then kept in step until you turn it off.
+- Other apps can ask for titles through a webhook. An editor adds or dismisses each one.
 - The name, logo, icon and colors are your own, on a dark or a light background, with a live preview.
 - The container holds one static binary and runs as a non-root user. The only scripts are one small file and a copy of [SortableJS](https://github.com/SortableJS/Sortable) kept in this repository. Nothing is loaded from elsewhere.
 
@@ -67,11 +68,23 @@ Administrators can invite people who have no account with the sign-in provider y
 
 Editors and administrators can create a key under **API keys**. The page also gives a message to paste to an AI assistant, which can then add titles from a plain request. To use a key yourself, send it as `Authorization: Bearer <key>`. The API is described at `/api/openapi.json`, which is generated from the code, and can do everything the pages can.
 
-- A standard key covers titles, updates from TMDB, views, fields, years and logos.
-- A full key, which only administrators can create, also covers people, invitations, keys, settings, branding, storage, copying from Notion, emptying the trash and activity. Anyone holding one can add administrators, so keep it short-lived.
+- A standard key covers titles, requests, updates from TMDB, views, fields, years and logos.
+- A full key, which only administrators can create, also covers people, invitations, keys, webhooks, settings, branding, storage, copying from Notion, emptying the trash and activity. Anyone holding one can add administrators, so keep it short-lived.
 - Either kind works as the person who made it, and stops working if they are removed.
 
 To replace a logo: `curl -X PUT -H "Authorization: Bearer $KEY" --data-binary @logo.png https://<your address>/api/v1/logos/Netflix`
+
+## Webhooks
+
+Another app can ask for titles, such as a calendar in which someone marks a show as watching. An administrator makes a webhook under **Admin → Webhooks** and pastes its address into that app. What it sends waits under **Requests**, and only gets on a tracker when an editor adds it. The address can do nothing else.
+
+The other app posts one JSON object. `title` and `type` (`show` or `movie`) are enough, and `tmdb_id` and `season` make the match exact:
+
+```sh
+curl -H "Content-Type: application/json" -d '{"title": "Silo", "type": "show", "season": 2, "tmdb_id": 125988, "person": "Sam"}' https://<your address>/hooks/<secret>
+```
+
+All the fields and answers are described at `/api/openapi.json`. If something in front of the app asks people to sign in, it has to let `/hooks/` through. The secret is part of the address, so it also ends up in that server's access log if it keeps one.
 
 ## Develop
 

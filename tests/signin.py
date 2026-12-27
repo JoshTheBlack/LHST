@@ -26,6 +26,7 @@ invites, mailed, broken = {}, [], set()
 # The app allows each person 240 requests in a clock minute, and most of these are made as the same administrator.
 spent, paced, plain_send = [0, 0], True, requests.Session.send
 def pace(self, *a, **k):
+    if "/hooks/" in a[0].url: return plain_send(self, *a, **k)
     minute = int(time.time() // 60)
     if spent[0] != minute: spent[:] = [minute, 0]
     spent[1] += 1
@@ -125,13 +126,13 @@ def age(seconds): subprocess.run([*SQL, f"UPDATE sessions SET checked = checked 
 srv = ThreadingHTTPServer(("127.0.0.1", PORT), Provider); threading.Thread(target=srv.serve_forever, daemon=True).start()
 
 # Nothing is open without signing in
-for path in ["/add", "/updates", "/admin/people", "/admin/settings", "/admin/titles", "/admin/trash", "/admin/layout", "/admin/layout/page", "/admin/layout/fields", "/admin/layout/view/x", "/add/movie/1"]:
+for path in ["/add", "/updates", "/requests", "/admin/webhooks", "/admin/people", "/admin/settings", "/admin/titles", "/admin/trash", "/admin/layout", "/admin/layout/page", "/admin/layout/fields", "/admin/layout/view/x", "/add/movie/1"]:
     check("closed: " + path, requests.get(APP + path, allow_redirects=False).status_code == 303)
 for path in ["/api/v1/me", "/api/v1/entries", "/api/v1/search?q=x"]:
     check("closed: " + path, requests.get(APP + path).status_code == 401)
 x = requests.get(APP + "/"); check("Browse is open, with nothing to change", x.status_code == 200 and "Sign in" in x.text and 'name="csrf"' not in x.text and "/admin/" not in x.text)
 for path in ["/title/" + "a" * 32, "/picture/" + "a" * 40, "/picture/..%2Fusers", "/logo/None"]: check("nothing there for visitors: " + path, requests.get(APP + path, allow_redirects=False).status_code == 404)
-for path in ["/updates", "/admin/titles", "/admin/trash", "/admin/layout", "/admin/layout/page/preview", "/title/" + "a" * 32 + "/refresh"]: check("closed to changes: " + path, requests.post(APP + path, data={"do": "own"}, allow_redirects=False).status_code == 303)
+for path in ["/updates", "/requests", "/admin/webhooks", "/admin/titles", "/admin/trash", "/admin/layout", "/admin/layout/page/preview", "/title/" + "a" * 32 + "/refresh"]: check("closed to changes: " + path, requests.post(APP + path, data={"do": "own"}, allow_redirects=False).status_code == 303)
 check("removing a title is closed", requests.post(APP + "/title/" + "a" * 32, allow_redirects=False).status_code == 303)
 check("save is closed", requests.post(APP + "/save", data={}, allow_redirects=False).status_code == 303)
 
@@ -168,9 +169,9 @@ check("names are escaped", evil not in a.get(APP + "/admin/people").text and "&l
 check("editor can't open admin pages", e.get(APP + "/admin/people").status_code == 403)
 check("editor can't post admin forms", post(e, "/admin/people", csrf=token(e, "/"), do="add", email="y@example.com", role="admin").status_code == 403)
 te = token(e, "/"); nav = e.get(APP + "/").text
-check("editors see only their pages", all("/admin/" + p in nav for p in ["trackers", "trash", "layout", "logos", "keys"]) and not any("/admin/" + p in nav for p in ["people", "settings", "branding", "activity"]))
-for p in ["people", "settings", "activity", "titles"]: check("editor can't open " + p, e.get(APP + "/admin/" + p).status_code == 403)
-for p, d in [("keys", {"do": "add", "name": "x", "days": "30", "access": "full"}), ("settings", {"do": "tmdb_key", "value": "x"})]: check("editor can't change " + p, post(e, "/admin/" + p, csrf=te, **d).status_code == 403)
+check("editors see only their pages", all("/admin/" + p in nav for p in ["trackers", "trash", "layout", "logos", "keys"]) and "/requests" in nav and not any("/admin/" + p in nav for p in ["people", "settings", "branding", "webhooks", "activity"]))
+for p in ["people", "settings", "activity", "titles", "webhooks"]: check("editor can't open " + p, e.get(APP + "/admin/" + p).status_code == 403)
+for p, d in [("keys", {"do": "add", "name": "x", "days": "30", "access": "full"}), ("settings", {"do": "tmdb_key", "value": "x"}), ("webhooks", {"do": "add", "name": "x", "may": "requests"})]: check("editor can't change " + p, post(e, "/admin/" + p, csrf=te, **d).status_code == 403)
 check("editor can open trackers and logos", all(e.get(APP + "/admin/" + p).status_code == 200 for p in ["trackers", "logos"]))
 check("editor can change trackers", post(e, "/admin/trackers", csrf=te, do="remove", id="none").status_code == 303)
 check("removing a title needs a token", post(e, "/title/" + "a" * 32, v="x").status_code == 403 and post(e, "/title/" + "a" * 32, csrf="wrong").status_code == 403)
@@ -181,8 +182,8 @@ role = lambda r: subprocess.run([*SQL, f"UPDATE users SET role = '{r}' WHERE ema
 # Every account is an editor or an administrator. Should the database ever hold any other role, it must not be able to change anything.
 role("unknown")
 check("an unknown role can only look", inside(e) and e.get(APP + "/tracker").status_code == 200)
-check("an unknown role can't change anything", all(post(e, p, csrf=te, part="art", do="remove", id="x").status_code == 403 for p in ["/title/" + "a" * 32, "/title/" + "a" * 32 + "/edit", "/save", "/undo", "/updates", "/title/" + "a" * 32 + "/refresh", "/admin/layout", "/admin/layout/page", "/admin/layout/fields", "/admin/trash", "/admin/titles", "/admin/trackers", "/admin/logos/fetch", "/admin/people"]))
-check("an unknown role can't open editors' pages", all(e.get(APP + p).status_code == 403 for p in ["/add", "/updates", "/admin/layout", "/admin/trash", "/admin/trackers"]))
+check("an unknown role can't change anything", all(post(e, p, csrf=te, part="art", do="remove", id="x").status_code == 403 for p in ["/title/" + "a" * 32, "/title/" + "a" * 32 + "/edit", "/save", "/undo", "/updates", "/requests", "/admin/webhooks", "/title/" + "a" * 32 + "/refresh", "/admin/layout", "/admin/layout/page", "/admin/layout/fields", "/admin/trash", "/admin/titles", "/admin/trackers", "/admin/logos/fetch", "/admin/people"]))
+check("an unknown role can't open editors' pages", all(e.get(APP + p).status_code == 403 for p in ["/add", "/updates", "/requests", "/admin/webhooks", "/admin/layout", "/admin/trash", "/admin/trackers"]))
 check("an unknown role can't have keys", e.get(APP + "/admin/keys").status_code == 403 and post(e, "/admin/keys", csrf=te, do="add", name="x", days="30").status_code == 403)
 check("an unknown role can't upload logos", e.post(APP + "/admin/logos", data={"csrf": te, "platform": "Hulu", "reset": "yes"}, files={"file": ("", b"")}, allow_redirects=False).status_code == 403)
 role("editor")
@@ -220,10 +221,13 @@ png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4
 guarded = [("GET", "people", None), ("POST", "people", {"email": "z@example.com", "admin": True}), ("PATCH", "people/x", {"admin": True}), ("DELETE", "people/x", None), ("POST", "people/x/invitation", {"email": False}),
            ("DELETE", "people/x/invitation", None), ("GET", "keys", None), ("POST", "keys", {"name": "x", "days": 30, "full_access": True}), ("DELETE", "keys/x", None), ("GET", "settings", None), ("PUT", "branding", {"name": "x", "background": "#000000", "accent": "#ffffff", "highlight": "#ffffff"}), ("PUT", "branding/logo", None), ("DELETE", "branding/icon", None),
            ("PUT", "settings/tmdb_key", {"value": "x"}), ("POST", "storage", {"url": "postgres://x"}), ("GET", "activity", None), ("GET", "import", None), ("POST", "import", None), ("PUT", "titles-in", {"in_app": False}), ("GET", "notion", None), ("POST", "notion", None), ("DELETE", "notion", None),
-           ("GET", "pictures/storage", None), ("PUT", "pictures/storage", {"endpoint": "http://x", "bucket": "x", "region": "x", "key": "x", "secret": "x"}), ("POST", "pictures/move", {"to_s3": True}), ("DELETE", "trash", None), ("DELETE", "trash/x", None)]
+           ("GET", "pictures/storage", None), ("PUT", "pictures/storage", {"endpoint": "http://x", "bucket": "x", "region": "x", "key": "x", "secret": "x"}), ("POST", "pictures/move", {"to_s3": True}), ("DELETE", "trash", None), ("DELETE", "trash/x", None),
+           ("GET", "webhooks", None), ("POST", "webhooks", {"name": "x", "may": ["requests"]}), ("PATCH", "webhooks/x", {"paused": True}), ("DELETE", "webhooks/x", None)]
 for m, p, b in guarded: check(f"standard key refused: {m} {p}", api(m, p, L, json=b).status_code == 403)
 spec = requests.get(APP + "/api/openapi.json").json()["paths"]
+check("the address other apps post to is described, and needs no key", spec["/hooks/{secret}"]["post"]["security"] in ([], [{}]))
 for path, methods in spec.items():
+    if path.startswith("/hooks/"): continue
     for m in methods: check(f"closed without a key: {m} {path}", requests.request(m, APP + re.sub(r"\{\w+\}", "1", path)).status_code == 401)
 before = a.get(APP + "/logo/Hulu").content
 r = api("PUT", "logos/Hulu", L, data=png); check("a standard key can replace a logo", r.status_code == 204 and a.get(APP + "/logo/Hulu").content != before and api("GET", "logos/Hulu", L).content == a.get(APP + "/logo/Hulu").content)
@@ -330,6 +334,68 @@ check("and restores it", post(a, "/admin/trash", csrf=token(a), do="restore", id
 check("editors can't delete for good", post(e, "/admin/trash", csrf=te, do="empty").status_code == 403 and post(e, "/admin/trash", csrf=te, do="delete", id=pid).status_code == 403)
 check("Browse can be closed", api("PUT", "settings/browse_public", json={"value": "no"}).status_code == 204 and all(requests.get(APP + p, allow_redirects=False).status_code == 303 for p in ["/", "/title/" + pid, "/title/" + pid + "/details", "/logo/Hulu"]) and inside(e) and api("PUT", "settings/browse_public", json={"value": "yes"}).status_code == 204)
 check("storage is tried before it's saved", api("PUT", "pictures/storage", json={"endpoint": "http://127.0.0.1:1", "bucket": "x", "region": "x", "key": "x", "secret": "x"}).status_code == 500 and api("GET", "pictures/storage").json()["bucket"] is None)
+
+# Webhooks, and the titles other apps ask for through them
+made = post(a, "/admin/webhooks", csrf=t, do="add", name="Home " + evil, may="requests").text; hook = re.search(r'id="fresh">([^<]+)<', made).group(1)
+check("a webhook's address is long and shown once", hook.startswith(APP + "/hooks/") and len(hook.split("/")[-1]) >= 43 and hook not in a.get(APP + "/admin/webhooks").text and evil not in made)
+kept = subprocess.run([*SQL, "SELECT * FROM webhooks"], check=True, capture_output=True).stdout.decode(); check("only its hash is kept", "Home" in kept and hook.split("/")[-1] not in kept)
+check("making one needs a token, a name and a choice", [post(a, "/admin/webhooks", **d).status_code for d in [{"do": "add", "name": "x", "may": "requests"}, {"csrf": t, "do": "add", "name": " ", "may": "requests"}, {"csrf": t, "do": "add", "name": "x"}]] == [403, 400, 400])
+def tell(b=None, to=None, ip="198.51.100.7", **k): return requests.post(to or hook, headers={"X-Forwarded-For": ip}, json=b, **k)
+def said(b, **k): r = tell(b, **k); return r.json().get("result") if r.status_code == 200 else r.status_code
+queue = lambda more="": api("GET", "requests" + more, L).json()
+full = {"event": "watching", "text": "x", "content": "x", "person": "Josh", "title": "Silo", "year": 2023, "type": "show", "season": 2, "episodes": 10, "starts": "2024-11-15", "network": "Apple TV+", "genres": "drama", "overview": "o", "poster": "https://wsrv.nl/?url=x", "link": "https://calendar.example.com/title/1",
+        "tmdb_id": 125988, "tvdb_id": 403245, "imdb_id": "tt14688458", "trakt_id": 180770, "simkl_id": None, "at": 1735689600, "allowed_mentions": {"parse": []}, "nobody_knows_this": [1]}
+check("a test queues nothing", said({"event": "test", "title": None, "type": None}) == "ignored" and queue() == [])
+check("someone who stopped watching isn't a request", said({**full, "event": "unwatched"}) == "ignored" and queue() == [])
+rows_before = api("GET", "entries", L).text
+check("a title is queued", said(full) == "queued" and [(x["title"], x["season"], x["people"], x["through"], x["tmdb_id"], x["poster"]) for x in queue()] == [("Silo", 2, ["Josh"], ["Home " + evil], 125988, None)])
+check("the same delivery twice is one request", said(full) == "already_waiting" and len(queue()) == 1 and queue()[0]["people"] == ["Josh"])
+check("a second person joins the line", said({**full, "person": "Anna"}) == "already_waiting" and [x["people"] for x in queue()] == [["Josh", "Anna"]])
+check("another season has a line of its own", said({**full, "season": 3, "tmdb_id": "125988"}) == "queued" and len(queue()) == 2)
+check("without a number the name counts", said({"title": "silo", "type": "tv", "season": 2}) == "already_waiting" and said({"title": "Unlisted", "type": "series", "season": 1}) == "queued")
+check("films have no season", said({"title": "Heat", "type": "film", "year": 1995, "season": 4}) == "queued" and next(x for x in queue() if x["title"] == "Heat")["season"] is None)
+check("at the same moment it's still one", sorted(together([lambda: said({"title": "Twice", "type": "tv", "season": 1})] * 6)) == ["already_waiting"] * 5 + ["queued"])
+check("nothing on the tracker changes", api("GET", "entries", L).text == rows_before)
+check("a title on the tracker isn't queued", said({"title": "x", "type": "tv", "tmdb_id": 1, "season": 1}) == "already_on_tracker" and said({"title": "TEST " + evil, "type": "tv", "season": 1}) == "already_on_tracker")
+check("text from strangers is only text", said({"title": "Bad " + evil, "type": "movie", "person": evil, "link": "javascript:alert(1)", "network": evil}) == "queued" and next(x for x in queue() if x["title"].startswith("Bad"))["link"] is None)
+x = e.get(APP + "/requests"); check("the page shows it safely", x.status_code == 200 and evil not in x.text and "Bad &lt;script&gt;" in x.text and "javascript:" not in x.text and "wsrv" not in x.text and "https://calendar.example.com/title/1" in x.text and "Josh, Anna" in x.text and f'/add/tv/125988/2?request={next(i["id"] for i in queue() if i["season"] == 2)}' in x.text)
+check("it is counted in the menu", re.search(r'Requests <span class="count">%d<' % len(queue()), x.text) is not None)
+check("what can't be understood is refused for good", [tell(b).status_code for b in [[], "x", {"title": "x"}, {"type": "show"}, {"title": "x", "type": "song"}]] == [400] * 5 and requests.post(hook, data=b"{", headers={"X-Forwarded-For": "198.51.100.7"}).status_code == 400 and tell({**full, "overview": "x" * 70000}).status_code == 400)
+qid = lambda name: next((x["id"] for x in queue() if x["title"] == name), "x")
+gone = qid("Twice")
+check("dismissing needs a token", post(e, "/requests", do="dismiss", id=gone).status_code == 403 and qid("Twice") == gone)
+check("a dismissed title doesn't come back", post(e, "/requests", csrf=te, do="dismiss", id=gone).status_code == 303 and said({"title": "Twice", "type": "tv", "season": 1}) == "ignored" and qid("Twice") == "x" and [x["id"] for x in queue("?dismissed=true")] == [gone])
+check("unless someone puts it back", api("POST", "requests/" + gone, L).status_code == 204 and qid("Twice") == gone and api("POST", "requests/" + gone, L).status_code == 404)
+check("the API dismisses too", api("DELETE", "requests/" + gone, L).status_code == 204 and api("DELETE", "requests/" + gone, L).status_code == 404 and qid("Twice") == "x")
+hand = lambda title, **k: api("POST", "entries", L, json={"kind": "tv", "values": {"Title": title, "Category": "Television", "Season": "S01", "Air Dates": {"start": "2026-03-01", "end": "2026-04-01"}}, **k})
+extra = [hand("Unlisted").json()["page_id"]]; check("added another way, its request goes too", qid("Unlisted") == "x")
+said({"title": "Nameless", "type": "tv"}); rid = qid("Nameless")
+x = e.get(APP + "/add/by-hand?kind=tv&title=Known+as+this&season=1&request=" + rid).text; check("opening the form changes nothing", f'name="request" value="{rid}"' in x and qid("Nameless") == rid)
+f = [("csrf", te), ("kind", "tv"), ("season", "1"), ("request", rid), ("f:Title", "Known as this"), ("f:Category", "Television"), ("f:Season", "S01"), ("s:Air Dates", "2026-03-01"), ("e:Air Dates", "2026-04-01")]
+x = e.post(APP + "/preview", data=f).text; check("nor does the preview, which takes it along", f'name="request" value="{rid}"' in x and qid("Nameless") == rid)
+r = e.post(APP + "/save", data=f, allow_redirects=False); extra.append(re.search(r"added=(\w+)", r.headers.get("Location", "added=x")).group(1)); check("saving takes it off the queue, whatever its name", r.status_code == 303 and qid("Nameless") == "x")
+log = [x["what"] for x in api("GET", "activity").json()]; check("adding, dismissing and webhooks are in the activity list", all(any(w.startswith(s) for w in log) for s in ["Answered the request for “Nameless”", "Dismissed the request for “Twice”", "Created the webhook “Home"]))
+unknown = tell(full, to=APP + "/hooks/" + "a" * 43); hid = api("GET", "webhooks").json()[0]
+check("webhooks are listed without their address", hid["last_used"] and hid["may"] == ["requests"] and hid["made_by"] and "address" not in hid and "hash" not in hid)
+waiting = len(queue()); same = lambda r: (r.status_code, r.content) == (404, unknown.content)
+check("a paused address looks unknown, at once", post(a, "/admin/webhooks", csrf=t, do="pause", id=hid["id"]).status_code == 303 and same(tell(full)) and same(tell({"event": "test"})) and same(requests.post(hook, data=b"{", headers={"X-Forwarded-For": "198.51.100.7"})) and same(requests.post(APP + "/hooks/%FF", headers={"X-Forwarded-For": "198.51.100.7"})))
+check("and works again after", api("PATCH", "webhooks/" + hid["id"], json={"paused": False}).status_code == 204 and said({"event": "test"}) == "ignored")
+check("the address opens nothing else", requests.get(hook).status_code == 405 and requests.get(APP + "/api/v1/requests", headers={"Authorization": "Bearer " + hook.split("/")[-1]}).status_code == 401)
+two = api("POST", "webhooks", json={"name": "Busy", "may": ["requests"]}).json()
+r = next((r for r in (tell({"event": "test"}, to=two["address"], ip=f"203.0.{n // 250}.{n % 250}") for n in range(485)) if r.status_code != 200), None)
+check("each webhook has a limit", r is not None and r.status_code == 429 and 0 < int(r.headers["Retry-After"]) <= 60)
+r = next((r for r in (tell({}, to=APP + "/hooks/x", ip="192.0.2.1, 203.0.113.9") for _ in range(485)) if r.status_code != 404), None)
+check("so has each caller, for wrong addresses too", r is not None and r.status_code == 429 and same(tell({}, to=APP + "/hooks/x", ip="203.0.113.10")))
+filler = json.dumps({"title": "Filler", "kind": "tv", "season": 9, "people": [], "through": []}); sql = lambda q: subprocess.run([*SQL, q], check=True, capture_output=True)
+sql(f"INSERT INTO requests (id, created, dismissed, looked, data) VALUES ('zz', 1, 0, 1, '{filler}')")
+for c in "abcdefghi": sql(f"INSERT INTO requests (id, created, dismissed, looked, data) SELECT CONCAT(id, '{c}'), created, dismissed, looked, data FROM requests WHERE id LIKE 'zz%'")
+r = tell({"title": "One too many", "type": "tv", "season": 1}); check("a full queue asks to come back later", r.status_code == 429 and int(r.headers["Retry-After"]) > 60 and said(full) == "already_waiting" and e.get(APP + "/requests").status_code == 200)
+sql("DELETE FROM requests WHERE id LIKE 'zz%'")
+check("a removed webhook looks unknown, and its requests stay", post(a, "/admin/webhooks", csrf=t, do="remove", id=hid["id"]).status_code == 303 and same(tell(full)) and len(queue()) == waiting)
+check("removing again finds nothing", api("DELETE", "webhooks/" + hid["id"]).status_code == 404 and api("DELETE", "webhooks/" + two["id"]).status_code == 204)
+role("unknown"); check("an unknown role can't open requests", e.get(APP + "/requests").status_code == 403); role("editor")
+for p in extra: api("DELETE", "entries/" + p, L); api("DELETE", "trash/" + p)
+for x in queue(): api("DELETE", "requests/" + x["id"], L)
 
 # Notion stays available as the way back
 check("no way back without a key", api("PUT", "titles-in", json={"in_app": False}).status_code == 400)

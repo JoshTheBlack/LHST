@@ -9,6 +9,7 @@ use crate::{
     error::{Fail, Res},
     logos::Logo,
     model::{Field, Row},
+    refresh, requests,
     tmdb::{self, Kind, is_image_path},
     tracker::{Content, Draft, MAX_VIDEOS, NewEntry, Tracker, Values, Video, origin, text_in, youtube_key},
 };
@@ -22,7 +23,10 @@ use maud::{DOCTYPE, Html as Markup, html};
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
-    sync::{Arc, LazyLock},
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    },
 };
 
 type AppState = State<Arc<App>>;
@@ -75,7 +79,8 @@ fn home_link() -> Markup {
 
 /// Pages that are needed less often, grouped into menus.
 const MANAGE: [(&str, &str); 4] = [("/admin/trackers", "Trackers"), ("/admin/trash", "Trash"), ("/admin/layout", "Layout"), ("/admin/logos", "Logos")];
-const ADMIN: [(&str, &str); 4] = [("/admin/people", "People"), ("/admin/settings", "Settings"), ("/admin/branding", "Branding"), ("/admin/activity", "Activity")];
+const ADMIN: [(&str, &str); 5] =
+    [("/admin/people", "People"), ("/admin/settings", "Settings"), ("/admin/branding", "Branding"), ("/admin/webhooks", "Webhooks"), ("/admin/activity", "Activity")];
 const YOURS: [(&str, &str); 1] = [("/admin/keys", "API keys")];
 
 /// Where Browse can go from here, each as its address, its name and whether it is the present one.
@@ -117,6 +122,10 @@ pub fn page(user: &User, title: &str, here: &str, body: Markup) -> Html<String> 
 
 pub fn page_with(user: &User, title: &str, here: &str, ways: &Ways, body: Markup) -> Html<String> {
     let link = |to: &str, name: &str| html! { a href=(to) aria-current=[(here == to).then_some("page")] { (name) } };
+    let counted = |to: &str, name: &str, count: &AtomicUsize| {
+        let n = count.load(Relaxed);
+        html! { a href=(to) aria-current=[(here == to).then_some("page")] { (name) @if n > 0 { " " span .count { (n) } } } }
+    };
     let links = |list: &[(&str, &str)]| html! { @for (to, name) in list { (link(to, name)) } };
     let sign_out = || html! { form method="post" action="/logout" { (csrf(user)) button { "Sign out" } } };
     // The shared name makes the browser close one menu when another is opened.
@@ -137,7 +146,8 @@ pub fn page_with(user: &User, title: &str, here: &str, ways: &Ways, body: Markup
                 nav aria-label="Main" {
                     (link("/", "Browse"))
                     (link("/add", "Add a title"))
-                    a href="/updates" aria-current=[(here == "/updates").then_some("page")] { "Updates" @let n = crate::refresh::WAITING.load(std::sync::atomic::Ordering::Relaxed); @if n > 0 { " " span .count { (n) } } }
+                    (counted("/updates", "Updates", &refresh::WAITING))
+                    (counted("/requests", "Requests", &requests::WAITING))
                     span .wide-only {
                         (menu("Manage", &MANAGE, None))
                         @if user.admin { (menu("Admin", &ADMIN, None)) }
@@ -254,9 +264,29 @@ pub struct Find {
     past: String,
     #[serde(default)]
     tab: String,
+    /// The request this is for, if any. It goes along until the title is saved.
+    #[serde(default)]
+    request: String,
 }
 
-fn poster(path: Option<&String>) -> Markup {
+/// An address that takes the request along.
+fn with(to: &str, request: &str) -> String {
+    if request.is_empty() || !request.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return to.into();
+    }
+    format!("{to}{}request={request}", if to.contains('?') { '&' } else { '?' })
+}
+
+fn request_input(request: &str) -> Markup {
+    html! { @if !request.is_empty() { input type="hidden" name="request" value=(request); } }
+}
+
+/// The way out of adding something, back to where it began.
+fn back(request: &str) -> Markup {
+    html! { p .crumb { @if request.is_empty() { a href="/add" { "← Search" } } @else { a href="/requests" { "← Requests" } } } }
+}
+
+pub fn poster(path: Option<&String>) -> Markup {
     html! {
         @if let Some(p) = path { img .poster src=(tmdb::image(p, "w154")) alt="" width="44" height="66" loading="lazy"; }
         @else { span .poster.blank {} }
@@ -291,18 +321,22 @@ pub async fn home(State(app): AppState, Editor(user): Editor, Query(f): Query<Fi
     }
     let mut hits = app.search(&f.q).await?;
     app.mark_added(&mut hits).await?;
+    let wish = if f.request.is_empty() { None } else { app.request(&f.request).await? };
     let overview = if f.q.is_empty() { Some(overview(&app, &user, &f).await?) } else { None };
     Ok(page(
         &user,
         "Add a title",
         "/add",
         html! {
+            @if wish.is_some() { (back(&f.request)) }
             h1 { "Add a show or movie" }
+            @if let Some(w) = &wish { p .notice { "Choose the title that was asked for: " (w.told()) @if let Some(y) = w.year { " (" (y) ")" } "." } }
             form .search method="get" action="/add" role="search" {
+                (request_input(&f.request))
                 input type="search" name="q" value=(f.q) placeholder="Search by title" aria-label="Title" required maxlength="100" autofocus[f.q.is_empty()];
                 button .main { "Search" }
             }
-            p .soft { "Not on TMDB? " a href={ "/add/by-hand?title=" (url::form_urlencoded::byte_serialize(f.q.as_bytes()).collect::<String>()) "&ask=1" } { "Add it by hand" } }
+            p .soft { "Not on TMDB? " a href=(with(&format!("/add/by-hand?title={}&ask=1", url::form_urlencoded::byte_serialize(f.q.as_bytes()).collect::<String>()), &f.request)) { "Add it by hand" } }
             @if let Some(o) = overview { (o) }
             @else if hits.is_empty() {
                 p .empty { "Nothing on TMDB matches “" (f.q) "”. Check the spelling, or try the original title." }
@@ -311,7 +345,7 @@ pub async fn home(State(app): AppState, Editor(user): Editor, Query(f): Query<Fi
                     @for h in &hits {
                         @let done = h.kind == Kind::Movie && !h.added.is_empty();
                         li .done[done] {
-                            a href={ "/add/" (h.kind.path()) "/" (h.tmdb_id) } {
+                            a href=(with(&format!("/add/{}/{}", h.kind.path(), h.tmdb_id), &f.request)) {
                                 (poster(h.poster.as_ref()))
                                 span .what {
                                     strong { (h.title) }
@@ -469,7 +503,13 @@ fn kind_of(path: &str) -> Res<Kind> {
 pub async fn choose(State(app): AppState, Editor(user): Editor, Path((kind, id)): Path<(String, u64)>, Query(f): Query<Find>) -> Res<Response> {
     if kind_of(&kind)? == Kind::Movie {
         let d = app.draft(Some(&f.tracker), Kind::Movie, id, None).await?;
-        return Ok(editor(&user, &app.trackers().await?, &d, None, None));
+        return Ok(editor(&user, &app.trackers().await?, &d, None, None, &f.request));
+    }
+    // The season is known already when a request names it.
+    if !f.request.is_empty()
+        && let Some(n) = app.request(&f.request).await?.and_then(|w| w.season)
+    {
+        return Ok(Redirect::to(&with(&format!("/add/tv/{id}/{n}"), &f.request)).into_response());
     }
     let d = app.title(Kind::Tv, id).await?;
     let seasons = app.seasons(&d).await?;
@@ -480,14 +520,14 @@ pub async fn choose(State(app): AppState, Editor(user): Editor, Path((kind, id))
         title,
         "",
         html! {
-            p .crumb { a href="/add" { "← Search" } }
+            (back(&f.request))
             h1 { (title) }
             p .soft { "Which season are you adding?" }
             @if seasons.is_empty() { p .empty { "TMDB doesn't list any seasons for this show yet." } }
             ul .list.panel {
                 @for x in seasons.iter().rev() {
                     li .done[x.in_tracker.is_some()] {
-                        a href={ "/add/tv/" (id) "/" (x.number) } {
+                        a href=(with(&format!("/add/tv/{id}/{}", x.number), &f.request)) {
                             (poster(x.poster.as_ref()))
                             span .what {
                                 strong { (x.name) }
@@ -504,6 +544,7 @@ pub async fn choose(State(app): AppState, Editor(user): Editor, Path((kind, id))
                 p .soft { "The form opens with what's known about the show, and you fill in the rest." }
                 div .inline {
                     @if !f.tracker.is_empty() { input type="hidden" name="tracker" value=(f.tracker); }
+                    (request_input(&f.request))
                     label .field.short { span { "Season" } input type="number" name="season" value=(next) min="1" max="200" required; }
                     button { "Add this season" }
                 }
@@ -525,23 +566,26 @@ pub struct ByHand {
     /// Set when the name came from a search and the rest is still to be asked.
     #[serde(default)]
     ask: String,
+    #[serde(default)]
+    request: String,
 }
 
 /// Adding something TMDB doesn't have: first what it is, then the same form as for any other title.
 pub async fn by_hand(State(app): AppState, Editor(user): Editor, Query(q): Query<ByHand>) -> Res<Response> {
     if !q.title.trim().is_empty() && q.ask.is_empty() {
         let d = app.draft_by_hand(None, kind_of(&q.kind)?, &q.title, q.season.trim().parse().ok().filter(|n| *n <= 200)).await?;
-        return Ok(editor(&user, &app.trackers().await?, &d, None, None));
+        return Ok(editor(&user, &app.trackers().await?, &d, None, None, &q.request));
     }
     Ok(page(
         &user,
         "Add a title by hand",
         "/add",
         html! {
-            p .crumb { a href="/add" { "← Search" } }
+            (back(&q.request))
             h1 { "Add a title by hand" }
             p .soft { "For something TMDB doesn't have. Nothing gets filled in or kept up to date until TMDB has it too. That's checked every week once titles are kept in this app." }
             form .panel action="/add/by-hand" {
+                (request_input(&q.request))
                 label .field { span { "Title" } input name="title" value=(q.title) required maxlength="300" autofocus; }
                 div .inline {
                     label .field.short { span { "Kind" } select name="kind" { option value="tv" { "Show" } option value="movie" selected[q.kind == "movie"] { "Movie" } } }
@@ -560,6 +604,8 @@ pub struct Other {
     season: u32,
     #[serde(default)]
     tracker: String,
+    #[serde(default)]
+    request: String,
 }
 
 pub async fn other_season(_: Editor, Path((kind, id)): Path<(String, u64)>, Query(o): Query<Other>) -> Res<Redirect> {
@@ -568,20 +614,21 @@ pub async fn other_season(_: Editor, Path((kind, id)): Path<(String, u64)>, Quer
         return Err(Fail::bad("Please enter a season from 1 to 200."));
     }
     let q = if o.tracker.is_empty() { String::new() } else { format!("?{}", url::form_urlencoded::Serializer::new(String::new()).append_pair("tracker", &o.tracker).finish()) };
-    Ok(Redirect::to(&format!("/add/{kind}/{id}/{}{q}", o.season)))
+    Ok(Redirect::to(&with(&format!("/add/{kind}/{id}/{}{q}", o.season), &o.request)))
 }
 
 pub async fn choose_season(State(app): AppState, Editor(user): Editor, Path((kind, id, season)): Path<(String, u64, u32)>, Query(f): Query<Find>) -> Res<Response> {
     let kind = kind_of(&kind)?;
     let d = app.draft(Some(&f.tracker), kind, id, Some(season)).await?;
-    Ok(editor(&user, &app.trackers().await?, &d, None, None))
+    Ok(editor(&user, &app.trackers().await?, &d, None, None, &f.request))
 }
 
 // ---- Review form ----
 
-fn entry_inputs(user: &User, kind: Kind, id: Option<u64>, season: Option<u32>) -> Markup {
+fn entry_inputs(user: &User, kind: Kind, id: Option<u64>, season: Option<u32>, request: &str) -> Markup {
     html! {
         (csrf(user))
+        (request_input(request))
         input type="hidden" name="kind" value=(kind.path());
         // A title that isn't on TMDB has none.
         @if let Some(id) = id { input type="hidden" name="id" value=(id); }
@@ -696,7 +743,7 @@ pub fn art_picker(backdrops: &[String], cover: Option<&str>, keep: Option<&str>)
     }
 }
 
-fn editor(user: &User, trackers: &[Tracker], d: &Draft, edited: Option<&NewEntry>, problem: Option<&str>) -> Response {
+fn editor(user: &User, trackers: &[Tracker], d: &Draft, edited: Option<&NewEntry>, problem: Option<&str>, request: &str) -> Response {
     let values = edited.map_or(&d.values, |e| &e.values);
     let cover = edited.map_or(d.cover.as_deref(), |e| e.cover.as_deref());
     let season = d.season.map(|n| n.to_string()).unwrap_or_default();
@@ -709,7 +756,7 @@ fn editor(user: &User, trackers: &[Tracker], d: &Draft, edited: Option<&NewEntry
             format!("/add/by-hand?{}", url::form_urlencoded::Serializer::new(String::new()).extend_pairs(q).finish())
         }
     };
-    let here: String = url::form_urlencoded::byte_serialize(here.as_bytes()).collect();
+    let here: String = url::form_urlencoded::byte_serialize(with(&here, request).as_bytes()).collect();
     let asked = edited.and_then(|e| e.tracker.as_deref()).unwrap_or_default();
     let has_trailer = d.fields.iter().any(|f| f.name == "Trailer");
     let chosen = match (edited, values.get("Trailer")) {
@@ -719,7 +766,7 @@ fn editor(user: &User, trackers: &[Tracker], d: &Draft, edited: Option<&NewEntry
     };
     let small = |f: &&Field| !matches!(f.kind.as_str(), "rich_text" | "multi_select") && f.kind != "url";
     let body = html! {
-        p .crumb { a href="/add" { "← Search" } }
+        (back(request))
         h1 { (d.heading) }
         p .soft { "Everything here can be changed, and nothing is sent until you've seen a preview." }
         @if let Some(y) = d.missing_year {
@@ -736,7 +783,7 @@ fn editor(user: &User, trackers: &[Tracker], d: &Draft, edited: Option<&NewEntry
             p .notice { "This looks like it's already in the tracker: " a href={ "/title/" (r.page_id) } target="_blank" { (r.title) " " (r.season) } "." }
         }
         form method="post" action="/preview" {
-            (entry_inputs(user, d.kind, d.tmdb_id, d.season))
+            (entry_inputs(user, d.kind, d.tmdb_id, d.season, request))
             // Pressing Enter in a text box uses the first button, so that one must be the safe default.
             button .hidden tabindex="-1" aria-hidden="true" { "Preview" }
             section .panel {
@@ -779,7 +826,7 @@ fn editor(user: &User, trackers: &[Tracker], d: &Draft, edited: Option<&NewEntry
                     }
                 }
             }
-            div .actions { button .main { "Preview" } a .button href="/add" { "Cancel" } }
+            div .actions { button .main { "Preview" } a .button href=(if request.is_empty() { "/add" } else { "/requests" }) { "Cancel" } }
         }
     };
     allow_image(page(user, &d.heading, "", body).into_response(), cover)
@@ -897,12 +944,13 @@ fn entry(f: &Fields) -> Res<NewEntry> {
         values,
         new_options,
         allow_duplicate: f.get("allow_duplicate") == "yes",
+        request: Some(f.get("request").to_string()).filter(|r| !r.is_empty()),
     })
 }
 
 async fn edit_again(app: &App, user: &User, e: &NewEntry, problem: Option<&str>) -> Res<Response> {
     let d = app.draft_of(e).await?;
-    Ok(editor(user, &app.trackers().await?, &d, Some(e), problem))
+    Ok(editor(user, &app.trackers().await?, &d, Some(e), problem, e.request.as_deref().unwrap_or_default()))
 }
 
 /// Back to the form with the person's edits intact, optionally swapping in a different logline.
@@ -912,7 +960,7 @@ pub async fn review(State(app): AppState, s: Submitted) -> Res<Response> {
     if let Some(t) = d.texts.iter().find(|t| t.from == s.form.get("use")) {
         e.values.insert("Logline".into(), Content::One(t.text.clone()));
     }
-    Ok(editor(&s.user, &app.trackers().await?, &d, Some(&e), None))
+    Ok(editor(&s.user, &app.trackers().await?, &d, Some(&e), None, e.request.as_deref().unwrap_or_default()))
 }
 
 pub async fn preview(State(app): AppState, s: Submitted) -> Res<Response> {
@@ -977,7 +1025,7 @@ async fn preview_page(app: &App, user: &User, t: &Tracker, e: &NewEntry, fields:
             }
         }
         form method="post" action="/save" {
-            (entry_inputs(user, e.kind, e.tmdb_id, e.season))
+            (entry_inputs(user, e.kind, e.tmdb_id, e.season, e.request.as_deref().unwrap_or_default()))
             input type="hidden" name="tracker" value=(e.tracker.as_deref().unwrap_or_default());
             input type="hidden" name="cover_url" value=(e.cover.as_deref().unwrap_or_default());
             @for v in &e.videos { input type="hidden" name="video" value=(v); }

@@ -629,6 +629,15 @@ document.addEventListener("submit", async (e) => {
   e.target.requestSubmit(e.submitter);
 });
 
+// ---- Copying ----
+
+for (const b of document.querySelectorAll("button[data-copy]")) {
+  // Browsers only allow it on secure pages. The text can be selected by hand either way.
+  if (!navigator.clipboard) continue;
+  b.hidden = false;
+  b.addEventListener("click", () => navigator.clipboard.writeText(document.getElementById(b.dataset.copy).textContent).then(() => { b.textContent = "Copied"; }, () => { b.hidden = true; }));
+}
+
 // ---- Trying out branding ----
 
 const branding = document.getElementById("branding");

@@ -76,6 +76,12 @@ const TABLES: &[Table] = &[
         &[("id", Key), ("user_id", Key), ("name", Key), ("hash", Key), ("created", Int), ("expires", Int), ("used", Int), ("access", Key)],
         "PRIMARY KEY (id), UNIQUE (hash)",
     ),
+    (
+        "webhooks",
+        &[("id", Key), ("name", Key), ("hash", Key), ("made_by", Key), ("may", Text), ("paused", Int), ("created", Int), ("used", Int)],
+        "PRIMARY KEY (id), UNIQUE (hash)",
+    ),
+    ("requests", &[("id", Key), ("created", Int), ("dismissed", Int), ("looked", Int), ("data", Text)], "PRIMARY KEY (id)"),
     ("trackers", &[("id", Key), ("name", Key), ("data_source", Key), ("year", Int), ("main", Int)], "PRIMARY KEY (id), UNIQUE (data_source)"),
     ("entries", &[("id", Key), ("data_source", Key), ("item", Key), ("page_id", Key), ("user_id", Key), ("created", Int)], "PRIMARY KEY (id)"),
     ("logos", &[("platform", Key), ("kind", Key), ("png", Text)], "PRIMARY KEY (platform)"),

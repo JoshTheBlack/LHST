@@ -126,6 +126,10 @@ pub struct NewEntry {
     /// Add the row even though the tracker seems to have it already.
     #[serde(default)]
     pub allow_duplicate: bool,
+    /// ID of the request this answers. A request for the same title and season is found without it, so it's only needed
+    /// for one that has another name or no season.
+    #[serde(default)]
+    pub request: Option<String>,
 }
 
 impl NewEntry {
@@ -879,6 +883,7 @@ impl App {
             // The title itself is saved, and this is tried again on its own.
             let _ = tidy.await.map_err(|f: Fail| f.log());
         }
+        self.answered(user, e).await;
         Ok(made)
     }
 
@@ -1223,6 +1228,7 @@ mod tests {
             values: Values::new(),
             new_options: vec![],
             allow_duplicate: false,
+            request: None,
         };
         e.values.insert("Air Dates".into(), Content::Range { start: "2027-04-02".into(), end: None });
         for (k, v) in [("Quarter", "Q1"), ("Year", "2027"), ("Week Day", "Binge")] {

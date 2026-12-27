@@ -12,6 +12,7 @@ mod db;
 mod draw;
 mod edit;
 mod error;
+mod hooks;
 mod import;
 mod invite;
 mod layout;
@@ -21,6 +22,7 @@ mod notion;
 mod pages;
 mod pictures;
 mod refresh;
+mod requests;
 mod run;
 mod store;
 mod sync;
@@ -82,6 +84,10 @@ pub struct App {
     editing: Mutex<()>,
     /// The same for dropdown choices, which are also added while a title is being saved.
     choices: Mutex<()>,
+    /// The same for the queue of requests.
+    asking: Mutex<()>,
+    /// Rung when a request comes in, so that what it left out is looked up.
+    asked: Notify,
     emoji: Mutex<Option<(Instant, Vec<Emoji>)>>,
     usage: SyncMutex<HashMap<String, (i64, u32)>>,
     /// Reaches picture storage, which may be on the same private network and so not use https.
@@ -210,6 +216,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/tracker", get(board::show))
         .route("/picture/{id}", get(pictures::show))
         .route("/updates", get(refresh::updates).post(refresh::decide))
+        .route("/requests", get(requests::show).post(requests::change))
         .route("/title/{id}", get(board::title).post(board::remove))
         .route("/title/{id}/details", get(board::details))
         .route("/title/{id}/edit", post(edit::save))
@@ -228,6 +235,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/admin/logos", get(admin::logos).post(admin::change_logo))
         .route("/admin/logos/fetch", post(admin::fetch_logos))
         .route("/admin/keys", get(admin::keys).post(admin::change_keys))
+        .route("/admin/webhooks", get(hooks::show).post(hooks::change))
         .route("/admin/settings", get(admin::settings).post(admin::change_settings))
         .route("/admin/branding", get(brand::show).post(brand::change))
         .route("/admin/branding/theme.css", get(brand::preview))
@@ -295,6 +303,8 @@ async fn run() -> Result<(), String> {
         showing: Arc::new(Semaphore::new(pictures::ROOM as usize)),
         editing: Default::default(),
         choices: Default::default(),
+        asking: Default::default(),
+        asked: Default::default(),
         emoji: Default::default(),
         usage: Default::default(),
         storage_http: auth::client(false),
@@ -312,12 +322,13 @@ async fn run() -> Result<(), String> {
     app.gather_logos().await.unwrap_or_else(|f| f.log());
     tokio::spawn(refresh::keep_up(app.clone()));
     tokio::spawn(sync::keep_in_step(app.clone()));
+    tokio::spawn(requests::keep_up(app.clone()));
     if cfg!(feature = "dev-login") {
         tracing::warn!("DEVELOPMENT BUILD: anyone who can reach this app is signed in as an administrator");
     }
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await.map_err(|e| format!("port {port}: {e}"))?;
     tracing::info!(port, engine = app.db().engine, "ready");
-    axum::serve(listener, router(app))
+    axum::serve(listener, router(app).into_make_service_with_connect_info::<std::net::SocketAddr>())
         .with_graceful_shutdown(async {
             let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signals are available");
             tokio::select! { _ = term.recv() => {}, _ = tokio::signal::ctrl_c() => {} }
