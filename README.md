@@ -68,15 +68,15 @@ Administrators can invite people who have no account with the sign-in provider y
 
 Editors and administrators can create a key under **API keys**. The page also gives a message to paste to an AI assistant, which can then add titles from a plain request. To use a key yourself, send it as `Authorization: Bearer <key>`. The API is described at `/api/openapi.json`, which is generated from the code, and can do everything the pages can.
 
-- A standard key covers titles, requests, updates from TMDB, views, fields, years and logos.
-- A full key, which only administrators can create, also covers people, invitations, keys, webhooks, settings, branding, storage, copying from Notion, emptying the trash and activity. Anyone holding one can add administrators, so keep it short-lived.
+- A standard key covers titles, requests, webhooks, updates from TMDB, views, fields, years and logos.
+- A full key, which only administrators can create, also covers people, invitations, keys, settings, branding, storage, copying from Notion, emptying the trash and activity. Anyone holding one can add administrators, so keep it short-lived.
 - Either kind works as the person who made it, and stops working if they are removed.
 
 To replace a logo: `curl -X PUT -H "Authorization: Bearer $KEY" --data-binary @logo.png https://<your address>/api/v1/logos/Netflix`
 
 ## Webhooks
 
-Another app can ask for titles, such as a calendar in which someone marks a show as watching. An administrator makes a webhook under **Admin → Webhooks** and pastes its address into that app. What it sends waits under **Requests**, and only gets on a tracker when an editor adds it. The address can do nothing else.
+Another app can ask for titles, such as a calendar in which someone marks a show as watching. An editor or administrator makes a webhook under **Manage → Webhooks** and pastes its address into that app. What it sends waits under **Requests**, and only gets on a tracker when an editor adds it. The address can do nothing else.
 
 The other app posts one JSON object. `title` and `type` (`show` or `movie`) are enough, and `tmdb_id` and `season` make the match exact:
 

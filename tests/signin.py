@@ -169,10 +169,12 @@ check("names are escaped", evil not in a.get(APP + "/admin/people").text and "&l
 check("editor can't open admin pages", e.get(APP + "/admin/people").status_code == 403)
 check("editor can't post admin forms", post(e, "/admin/people", csrf=token(e, "/"), do="add", email="y@example.com", role="admin").status_code == 403)
 te = token(e, "/"); nav = e.get(APP + "/").text
-check("editors see only their pages", all("/admin/" + p in nav for p in ["trackers", "trash", "layout", "logos", "keys"]) and "/requests" in nav and not any("/admin/" + p in nav for p in ["people", "settings", "branding", "webhooks", "activity"]))
-for p in ["people", "settings", "activity", "titles", "webhooks"]: check("editor can't open " + p, e.get(APP + "/admin/" + p).status_code == 403)
-for p, d in [("keys", {"do": "add", "name": "x", "days": "30", "access": "full"}), ("settings", {"do": "tmdb_key", "value": "x"}), ("webhooks", {"do": "add", "name": "x", "may": "requests"})]: check("editor can't change " + p, post(e, "/admin/" + p, csrf=te, **d).status_code == 403)
-check("editor can open trackers and logos", all(e.get(APP + "/admin/" + p).status_code == 200 for p in ["trackers", "logos"]))
+check("editors see only their pages", all("/admin/" + p in nav for p in ["trackers", "trash", "layout", "logos", "webhooks", "keys"]) and "/requests" in nav and not any("/admin/" + p in nav for p in ["people", "settings", "branding", "activity"]))
+for p in ["people", "settings", "activity", "titles"]: check("editor can't open " + p, e.get(APP + "/admin/" + p).status_code == 403)
+for p, d in [("keys", {"do": "add", "name": "x", "days": "30", "access": "full"}), ("settings", {"do": "tmdb_key", "value": "x"})]: check("editor can't change " + p, post(e, "/admin/" + p, csrf=te, **d).status_code == 403)
+check("editor can open trackers, logos and webhooks", all(e.get(APP + "/admin/" + p).status_code == 200 for p in ["trackers", "logos", "webhooks"]))
+made = post(e, "/admin/webhooks", csrf=te, do="add", name="Editor's", may="requests").text; eid = re.search(r'name="id" value="(\w+)"', made).group(1)
+check("editor can make, pause, resume and remove a webhook", 'id="fresh"' in made and all(post(e, "/admin/webhooks", csrf=te, do=d, id=eid).status_code == 303 for d in ["pause", "resume", "remove"]) and eid not in e.get(APP + "/admin/webhooks").text)
 check("editor can change trackers", post(e, "/admin/trackers", csrf=te, do="remove", id="none").status_code == 303)
 check("removing a title needs a token", post(e, "/title/" + "a" * 32, v="x").status_code == 403 and post(e, "/title/" + "a" * 32, csrf="wrong").status_code == 403)
 check("only Notion IDs reach Notion", all(e.get(APP + "/title/" + p).status_code == 404 for p in ["x", "..%2Fusers", "a" * 31 + "%3F"]) and post(e, "/title/..%2Fusers", csrf=te).status_code == 404)
@@ -221,9 +223,10 @@ png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4
 guarded = [("GET", "people", None), ("POST", "people", {"email": "z@example.com", "admin": True}), ("PATCH", "people/x", {"admin": True}), ("DELETE", "people/x", None), ("POST", "people/x/invitation", {"email": False}),
            ("DELETE", "people/x/invitation", None), ("GET", "keys", None), ("POST", "keys", {"name": "x", "days": 30, "full_access": True}), ("DELETE", "keys/x", None), ("GET", "settings", None), ("PUT", "branding", {"name": "x", "background": "#000000", "accent": "#ffffff", "highlight": "#ffffff"}), ("PUT", "branding/logo", None), ("DELETE", "branding/icon", None),
            ("PUT", "settings/tmdb_key", {"value": "x"}), ("POST", "storage", {"url": "postgres://x"}), ("GET", "activity", None), ("GET", "import", None), ("POST", "import", None), ("PUT", "titles-in", {"in_app": False}), ("GET", "notion", None), ("POST", "notion", None), ("DELETE", "notion", None),
-           ("GET", "pictures/storage", None), ("PUT", "pictures/storage", {"endpoint": "http://x", "bucket": "x", "region": "x", "key": "x", "secret": "x"}), ("POST", "pictures/move", {"to_s3": True}), ("DELETE", "trash", None), ("DELETE", "trash/x", None),
-           ("GET", "webhooks", None), ("POST", "webhooks", {"name": "x", "may": ["requests"]}), ("PATCH", "webhooks/x", {"paused": True}), ("DELETE", "webhooks/x", None)]
+           ("GET", "pictures/storage", None), ("PUT", "pictures/storage", {"endpoint": "http://x", "bucket": "x", "region": "x", "key": "x", "secret": "x"}), ("POST", "pictures/move", {"to_s3": True}), ("DELETE", "trash", None), ("DELETE", "trash/x", None)]
 for m, p, b in guarded: check(f"standard key refused: {m} {p}", api(m, p, L, json=b).status_code == 403)
+hk = api("POST", "webhooks", L, json={"name": "Everyday", "may": ["requests"]}).json()
+check("a standard key can manage webhooks", hk["id"] in [h["id"] for h in api("GET", "webhooks", L).json()] and api("PATCH", "webhooks/" + hk["id"], L, json={"paused": True}).status_code == 204 and api("DELETE", "webhooks/" + hk["id"], L).status_code == 204 and api("GET", "webhooks", L).json() == [])
 spec = requests.get(APP + "/api/openapi.json").json()["paths"]
 check("the address other apps post to is described, and needs no key", spec["/hooks/{secret}"]["post"]["security"] in ([], [{}]))
 for path, methods in spec.items():

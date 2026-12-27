@@ -78,9 +78,9 @@ fn home_link() -> Markup {
 }
 
 /// Pages that are needed less often, grouped into menus.
-const MANAGE: [(&str, &str); 4] = [("/admin/trackers", "Trackers"), ("/admin/trash", "Trash"), ("/admin/layout", "Layout"), ("/admin/logos", "Logos")];
-const ADMIN: [(&str, &str); 5] =
-    [("/admin/people", "People"), ("/admin/settings", "Settings"), ("/admin/branding", "Branding"), ("/admin/webhooks", "Webhooks"), ("/admin/activity", "Activity")];
+const MANAGE: [(&str, &str); 5] =
+    [("/admin/trackers", "Trackers"), ("/admin/trash", "Trash"), ("/admin/layout", "Layout"), ("/admin/logos", "Logos"), ("/admin/webhooks", "Webhooks")];
+const ADMIN: [(&str, &str); 4] = [("/admin/people", "People"), ("/admin/settings", "Settings"), ("/admin/branding", "Branding"), ("/admin/activity", "Activity")];
 const YOURS: [(&str, &str); 1] = [("/admin/keys", "API keys")];
 
 /// Where Browse can go from here, each as its address, its name and whether it is the present one.

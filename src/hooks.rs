@@ -5,7 +5,7 @@
 
 use crate::{
     App,
-    auth::{Admin, Submitted, User, now},
+    auth::{Editor, Submitted, User, now},
     crypto,
     db::{int, json, parsed, text},
     error::{Fail, Res},
@@ -147,7 +147,7 @@ fn caller(req: &Request) -> String {
 
 // ---- Page ----
 
-pub async fn show(State(app): State<Arc<App>>, Admin(user): Admin) -> Res<Html<String>> {
+pub async fn show(State(app): State<Arc<App>>, Editor(user): Editor) -> Res<Html<String>> {
     hooks_page(&app, &user, None).await
 }
 
@@ -199,7 +199,6 @@ async fn hooks_page(app: &App, user: &User, fresh: Option<&str>) -> Res<Html<Str
 }
 
 pub async fn change(State(app): State<Arc<App>>, s: Submitted) -> Res<Response> {
-    let s = s.admin()?;
     let id = s.form.get("id");
     let there = match s.form.get("do") {
         "add" => {

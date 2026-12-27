@@ -759,7 +759,7 @@ async fn keys_page(app: &App, user: &User, fresh: Option<&str>) -> Res<Html<Stri
         "/admin/keys",
         html! {
             h1 { "API keys" }
-            p .soft { "For scripts and AI assistants. A key works as you, so what it does is recorded under your name. " @if !user.admin { "It can add, edit and remove titles, and manage trackers and logos. " } "The API describes itself at " a href="/api/openapi.json" { "/api/openapi.json" } "." @if user.admin { " An app that only sends titles in needs a " a href="/admin/webhooks" { "webhook" } " instead." } }
+            p .soft { "For scripts and AI assistants. A key works as you, so what it does is recorded under your name. " @if !user.admin { "It can add, edit and remove titles, and manage trackers and logos. " } "The API describes itself at " a href="/api/openapi.json" { "/api/openapi.json" } "." " An app that only sends titles in needs a " a href="/admin/webhooks" { "webhook" } " instead." }
             @if let Some(k) = fresh {
                 div .notice role="status" {
                     p { "Copy this key now. It won't be shown again." }

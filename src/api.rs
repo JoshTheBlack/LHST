@@ -1286,30 +1286,33 @@ pub struct Received {
     result: Outcome,
 }
 
-/// All webhooks, without their addresses. Full access.
+/// All webhooks, without their addresses.
 #[utoipa::path(get, path = "/api/v1/webhooks", responses((status = 200, body = Vec<WebhookInfo>), (status = 403, body = Problem)))]
-async fn webhooks(State(app): AppState, _u: FullKey) -> Reply<Vec<WebhookInfo>> {
+async fn webhooks(State(app): AppState, KeyUser(u): KeyUser) -> Reply<Vec<WebhookInfo>> {
+    if !u.editor {
+        return Err(Fail::new(403, "Only editors and administrators can see webhooks.").into());
+    }
     Ok(Json(app.webhooks().await?.into_iter().map(|h| WebhookInfo { created: when(h.created), last_used: when(h.used), hook: h }).collect()))
 }
 
-/// Create a webhook. Full access.
+/// Create a webhook.
 #[utoipa::path(post, path = "/api/v1/webhooks", request_body = NewWebhook, responses((status = 200, body = CreatedWebhook), (status = 400, body = Problem), (status = 403, body = Problem)))]
-async fn create_webhook(State(app): AppState, FullKey(u): FullKey, body: Body<NewWebhook>) -> Reply<CreatedWebhook> {
+async fn create_webhook(State(app): AppState, KeyUser(u): KeyUser, body: Body<NewWebhook>) -> Reply<CreatedWebhook> {
     let Json(b) = body?;
     let (id, address) = app.new_webhook(&u, &b.name, &b.may).await?;
     Ok(Json(CreatedWebhook { id, address }))
 }
 
-/// Pause a webhook, or let it work again. Full access.
+/// Pause a webhook, or let it work again.
 #[utoipa::path(patch, path = "/api/v1/webhooks/{id}", params(("id" = String, Path)), request_body = Pause, responses((status = 204), (status = 403, body = Problem), (status = 404, body = Problem)))]
-async fn pause_webhook(State(app): AppState, FullKey(u): FullKey, Path(id): Path<String>, body: Body<Pause>) -> Done {
+async fn pause_webhook(State(app): AppState, KeyUser(u): KeyUser, Path(id): Path<String>, body: Body<Pause>) -> Done {
     let Json(b) = body?;
     found(app.pause_webhook(&u, &id, b.paused).await?)
 }
 
-/// Remove a webhook. What it sent stays in the queue. Full access.
+/// Remove a webhook. What it sent stays in the queue.
 #[utoipa::path(delete, path = "/api/v1/webhooks/{id}", params(("id" = String, Path)), responses((status = 204), (status = 403, body = Problem), (status = 404, body = Problem)))]
-async fn remove_webhook(State(app): AppState, FullKey(u): FullKey, Path(id): Path<String>) -> Done {
+async fn remove_webhook(State(app): AppState, KeyUser(u): KeyUser, Path(id): Path<String>) -> Done {
     found(app.remove_webhook(&u, &id).await?)
 }
 
