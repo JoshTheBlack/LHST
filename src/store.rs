@@ -505,6 +505,11 @@ pub fn arranged(v: &View, options: &HashMap<String, Vec<String>>, entries: &[Ent
     crate::view::grouped(v, options, entries, &order)
 }
 
+/// Where titles live when nobody ever chose. A year started in this app only exists here, so one of those settles it: without that, a new installation would look for its titles in Notion after its first restart.
+fn starts_here(notion_key: bool, sources: &[&str]) -> bool {
+    sources.iter().any(|s| s.starts_with("own:")) || (!notion_key && sources.is_empty())
+}
+
 impl App {
     /// Whether titles live in this app rather than in Notion.
     pub fn own(&self) -> bool {
@@ -533,7 +538,7 @@ impl App {
     pub async fn find_titles(&self) -> Res<()> {
         let own = match self.setting("titles_in").await? {
             Some(v) => v == "app",
-            None => self.setting("notion_token").await?.is_none() && self.trackers().await?.is_empty(),
+            None => starts_here(self.setting("notion_token").await?.is_some(), &self.trackers().await?.iter().map(|t| t.source.as_str()).collect::<Vec<_>>()),
         };
         self.own.store(own, Ordering::Relaxed);
         if own { self.fill_in().await } else { Ok(()) }
@@ -768,6 +773,15 @@ mod tests {
             t.set("Air Dates", &Content::Range { start: start.into(), end: None });
         }
         t
+    }
+
+    #[test]
+    fn a_new_installation_keeps_its_titles_here_after_a_restart() {
+        assert!(starts_here(false, &[]));
+        assert!(starts_here(false, &["own:1"]));
+        assert!(starts_here(true, &["own:1", "0f5c"]));
+        assert!(!starts_here(true, &[]));
+        assert!(!starts_here(false, &["0f5c"]));
     }
 
     #[test]
