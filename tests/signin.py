@@ -374,8 +374,10 @@ hand = lambda title, **k: api("POST", "entries", L, json={"kind": "tv", "values"
 extra = [hand("Unlisted").json()["page_id"]]; check("added another way, its request goes too", qid("Unlisted") == "x")
 said({"title": "Nameless", "type": "tv"}); rid = qid("Nameless")
 x = e.get(APP + "/add/by-hand?kind=tv&title=Known+as+this&season=1&request=" + rid).text; check("opening the form changes nothing", f'name="request" value="{rid}"' in x and qid("Nameless") == rid)
+check("the form shows what a title without artwork looks like", 'class="cover stand"' in x)
 f = [("csrf", te), ("kind", "tv"), ("season", "1"), ("request", rid), ("f:Title", "Known as this"), ("f:Category", "Television"), ("f:Season", "S01"), ("s:Air Dates", "2026-03-01"), ("e:Air Dates", "2026-04-01")]
 x = e.post(APP + "/preview", data=f).text; check("nor does the preview, which takes it along", f'name="request" value="{rid}"' in x and qid("Nameless") == rid)
+check("and so does the preview", 'class="cover stand"' in x and "No artwork" not in x)
 r = e.post(APP + "/save", data=f, allow_redirects=False); extra.append(re.search(r"added=(\w+)", r.headers.get("Location", "added=x")).group(1)); check("saving takes it off the queue, whatever its name", r.status_code == 303 and qid("Nameless") == "x")
 log = [x["what"] for x in api("GET", "activity").json()]; check("adding, dismissing and webhooks are in the activity list", all(any(w.startswith(s) for w in log) for s in ["Answered the request for “Nameless”", "Dismissed the request for “Twice”", "Created the webhook “Home"]))
 unknown = tell(full, to=APP + "/hooks/" + "a" * 43); hid = api("GET", "webhooks").json()[0]

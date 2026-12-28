@@ -106,11 +106,16 @@ pub fn icon(e: &Entry, have: &HashSet<String>, hosts: &mut Hosts) -> Markup {
     }
 }
 
-/// What stands in for missing artwork: TMDB's poster over a blurred copy of itself, or else the platform's
-/// logo. It is only ever drawn, so the title still counts as having none.
+/// What a title without artwork is shown with.
 pub fn stand_in(e: &Entry, have: &HashSet<String>, hosts: &mut Hosts) -> Markup {
     let poster = e.poster.as_deref().and_then(|p| hosts.allow(p));
     let logo = if poster.is_none() { icon_link(e, have, hosts) } else { None };
+    stand(poster, logo)
+}
+
+/// Stands in for missing artwork: TMDB's poster over a blurred copy of itself, or else the platform's
+/// logo. It is only ever drawn, so the title still counts as having none.
+pub fn stand(poster: Option<String>, logo: Option<String>) -> Markup {
     html! {
         span .cover.stand {
             @if let Some(p) = poster {

@@ -626,7 +626,7 @@ pub async fn title_view(app: &App, user: Option<&User>, (mut e, t): (Entry, Trac
             "@artwork" => html! {
                 section .part #art {
                     (state("art"))
-                    @if let ("art", Some(u)) = (m.edit, editor) { (edit::art_form(u, &e, &suggested, cover.as_deref(), m.view, &back("art"))) }
+                    @if let ("art", Some(u)) = (m.edit, editor) { (edit::art_form(u, &e, &suggested, cover.as_deref(), &stand_in(&e, &have, &mut hosts), m.view, &back("art"))) }
                     @else if let Some(c) = &cover {
                         div .frame { img .banner src=(c) alt="" referrerpolicy="no-referrer"; @if editor.is_some() { (edit_link(&to("art"), "Change the artwork")) } }
                     } @else if editor.is_some() { p { a .button href=(to("art")) { "Add artwork" } } }

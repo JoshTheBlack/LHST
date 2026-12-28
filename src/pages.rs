@@ -6,6 +6,7 @@ use crate::{
     auth::{Editor, Fields, Submitted, User, Visitor},
     brand, crypto,
     dates::today,
+    draw::stand,
     error::{Fail, Res},
     logos::Logo,
     model::{Field, Row},
@@ -503,7 +504,7 @@ fn kind_of(path: &str) -> Res<Kind> {
 pub async fn choose(State(app): AppState, Editor(user): Editor, Path((kind, id)): Path<(String, u64)>, Query(f): Query<Find>) -> Res<Response> {
     if kind_of(&kind)? == Kind::Movie {
         let d = app.draft(Some(&f.tracker), Kind::Movie, id, None).await?;
-        return Ok(editor(&user, &app.trackers().await?, &d, None, None, &f.request));
+        return editor(&app, &user, &d, None, None, &f.request).await;
     }
     // The season is known already when a request names it.
     if !f.request.is_empty()
@@ -574,7 +575,7 @@ pub struct ByHand {
 pub async fn by_hand(State(app): AppState, Editor(user): Editor, Query(q): Query<ByHand>) -> Res<Response> {
     if !q.title.trim().is_empty() && q.ask.is_empty() {
         let d = app.draft_by_hand(None, kind_of(&q.kind)?, &q.title, q.season.trim().parse().ok().filter(|n| *n <= 200)).await?;
-        return Ok(editor(&user, &app.trackers().await?, &d, None, None, &q.request));
+        return editor(&app, &user, &d, None, None, &q.request).await;
     }
     Ok(page(
         &user,
@@ -620,7 +621,7 @@ pub async fn other_season(_: Editor, Path((kind, id)): Path<(String, u64)>, Quer
 pub async fn choose_season(State(app): AppState, Editor(user): Editor, Path((kind, id, season)): Path<(String, u64, u32)>, Query(f): Query<Find>) -> Res<Response> {
     let kind = kind_of(&kind)?;
     let d = app.draft(Some(&f.tracker), kind, id, Some(season)).await?;
-    Ok(editor(&user, &app.trackers().await?, &d, None, None, &f.request))
+    editor(&app, &user, &d, None, None, &f.request).await
 }
 
 // ---- Review form ----
@@ -704,8 +705,8 @@ fn video_picker(d: &Draft, chosen: &[String]) -> Markup {
     }
 }
 
-/// Choosing artwork. `keep` shows the present picture as a choice when it isn't one of TMDB's.
-pub fn art_picker(backdrops: &[String], cover: Option<&str>, keep: Option<&str>) -> Markup {
+/// Choosing artwork. `keep` shows the present picture as a choice when it isn't one of TMDB's. `without` is what a title with no artwork is shown with.
+pub fn art_picker(backdrops: &[String], cover: Option<&str>, keep: Option<&str>, without: &Markup) -> Markup {
     let chosen = cover.and_then(|c| c.strip_prefix("https://image.tmdb.org/t/p/original")).unwrap_or_default();
     let elsewhere = cover.filter(|_| !backdrops.iter().any(|b| b == chosen));
     let keep = keep.filter(|_| elsewhere.is_some());
@@ -728,7 +729,7 @@ pub fn art_picker(backdrops: &[String], cover: Option<&str>, keep: Option<&str>)
                 label .art { input type="radio" name="cover" value="keep" checked aria-label="Keep the present artwork"; img src=(k) alt="" width="300" height="169" referrerpolicy="no-referrer"; }
             }
             @for (i, b) in first.iter().enumerate() { (picture(b, i)) }
-            label .art.none { input type="radio" name="cover" value="" checked[elsewhere.is_some() == keep.is_none() || cover.is_none()]; span { "No artwork, or use the link below" } }
+            label .art.none { input type="radio" name="cover" value="" checked[elsewhere.is_some() == keep.is_none() || cover.is_none()]; (without) small { "No artwork" } }
         }
         @if !rest.is_empty() {
             details {
@@ -743,8 +744,24 @@ pub fn art_picker(backdrops: &[String], cover: Option<&str>, keep: Option<&str>)
     }
 }
 
-fn editor(user: &User, trackers: &[Tracker], d: &Draft, edited: Option<&NewEntry>, problem: Option<&str>, request: &str) -> Response {
+/// The poster a title that isn't saved yet will be shown with if it has no artwork. Titles in Notion have nowhere to keep one.
+fn poster_link(app: &App, path: Option<&str>) -> Option<String> {
+    path.filter(|_| app.own()).map(|p| tmdb::image(p, "w342"))
+}
+
+fn png_link(l: Logo) -> Option<String> {
+    match l {
+        Logo::Png { bytes, .. } => Some(format!("data:image/png;base64,{}", STANDARD.encode(bytes))),
+        _ => None,
+    }
+}
+
+async fn editor(app: &App, user: &User, d: &Draft, edited: Option<&NewEntry>, problem: Option<&str>, request: &str) -> Res<Response> {
+    let trackers = app.trackers().await?;
     let values = edited.map_or(&d.values, |e| &e.values);
+    let poster = poster_link(app, d.poster.as_deref());
+    let logo = if poster.is_none() { png_link(app.entry_logo(values, d.kind, d.tmdb_id).await) } else { None };
+    let without = stand(poster, logo);
     let cover = edited.map_or(d.cover.as_deref(), |e| e.cover.as_deref());
     let season = d.season.map(|n| n.to_string()).unwrap_or_default();
     let here = match d.tmdb_id {
@@ -788,7 +805,7 @@ fn editor(user: &User, trackers: &[Tracker], d: &Draft, edited: Option<&NewEntry
             button .hidden tabindex="-1" aria-hidden="true" { "Preview" }
             section .panel {
                 h2 { "Artwork" @if d.tmdb_id.is_some() { small { (d.backdrops.len()) " on TMDB" } } }
-                (art_picker(&d.backdrops, cover, None))
+                (art_picker(&d.backdrops, cover, None, &without))
             }
             section .panel {
                 h2 { "Details" }
@@ -797,7 +814,7 @@ fn editor(user: &User, trackers: &[Tracker], d: &Draft, edited: Option<&NewEntry
                         option value="" selected[asked.is_empty()] {
                             "By start date" @if d.missing_year.is_none() && asked.is_empty() { " (" (d.tracker.name) ")" }
                         }
-                        @for t in trackers { option value=(t.id) selected[t.id == asked] { (t.name) } }
+                        @for t in &trackers { option value=(t.id) selected[t.id == asked] { (t.name) } }
                     }
                 }
                 div .grid { @for f in d.fields.iter().filter(small) { (input(f, values, &d.notes)) } }
@@ -829,7 +846,7 @@ fn editor(user: &User, trackers: &[Tracker], d: &Draft, edited: Option<&NewEntry
             div .actions { button .main { "Preview" } a .button href=(if request.is_empty() { "/add" } else { "/requests" }) { "Cancel" } }
         }
     };
-    allow_image(page(user, &d.heading, "", body).into_response(), cover)
+    Ok(allow_image(page(user, &d.heading, "", body).into_response(), cover))
 }
 
 pub fn input(f: &Field, values: &Values, notes: &BTreeMap<String, String>) -> Markup {
@@ -950,7 +967,7 @@ fn entry(f: &Fields) -> Res<NewEntry> {
 
 async fn edit_again(app: &App, user: &User, e: &NewEntry, problem: Option<&str>) -> Res<Response> {
     let d = app.draft_of(e).await?;
-    Ok(editor(user, &app.trackers().await?, &d, Some(e), problem, e.request.as_deref().unwrap_or_default()))
+    editor(app, user, &d, Some(e), problem, e.request.as_deref().unwrap_or_default()).await
 }
 
 /// Back to the form with the person's edits intact, optionally swapping in a different logline.
@@ -960,7 +977,7 @@ pub async fn review(State(app): AppState, s: Submitted) -> Res<Response> {
     if let Some(t) = d.texts.iter().find(|t| t.from == s.form.get("use")) {
         e.values.insert("Logline".into(), Content::One(t.text.clone()));
     }
-    Ok(editor(&s.user, &app.trackers().await?, &d, Some(&e), None, e.request.as_deref().unwrap_or_default()))
+    editor(&app, &s.user, &d, Some(&e), None, e.request.as_deref().unwrap_or_default()).await
 }
 
 pub async fn preview(State(app): AppState, s: Submitted) -> Res<Response> {
@@ -980,8 +997,9 @@ pub async fn preview(State(app): AppState, s: Submitted) -> Res<Response> {
 async fn preview_page(app: &App, user: &User, t: &Tracker, e: &NewEntry, fields: &[Field], also: &[Tracker], duplicate: Option<&str>) -> Response {
     let one = |f: &str| text_in(&e.values, f);
     let television = one("Category") == "Television";
-    let logo = match app.entry_logo(e).await {
-        Logo::Png { bytes, .. } => Some(format!("data:image/png;base64,{}", STANDARD.encode(bytes))),
+    let logo = png_link(app.entry_logo(&e.values, e.kind, e.tmdb_id).await);
+    let poster = match (&e.cover, e.tmdb_id) {
+        (None, Some(id)) => poster_link(app, app.poster(e.kind, id, e.season).await.as_deref()),
         _ => None,
     };
     let show = |c: &Content| match c {
@@ -1000,7 +1018,7 @@ async fn preview_page(app: &App, user: &User, t: &Tracker, e: &NewEntry, fields:
         div .preview {
             article .card {
                 @if let Some(c) = &e.cover { img .cover src=(c.replace("/t/p/original/", "/t/p/w780/")) alt="Cover artwork" referrerpolicy="no-referrer"; }
-                @else { div .cover.blank { "No artwork" } }
+                @else { (stand(poster, logo.clone())) }
                 div .inside {
                     h2 {
                         @if let Some(l) = &logo { img .icon src=(l) alt=(one("Studio/Platform")); } @else if !television { span .icon { "🎬" } }

@@ -16,7 +16,7 @@ use crate::{
     pages::{allow_image, csrf, page, thumbnail},
     run::{FILED, whole},
     store::{Episode, Kept, Title, clock},
-    tmdb::{Item, Kind, is_image_path, list, s, season_number},
+    tmdb::{self, Item, Kind, list, s, season_number},
     tracker::{Content, Tracker, Values, web_link, youtube_key},
     vals,
 };
@@ -331,9 +331,7 @@ impl App {
         };
         t.facts = facts(kind, &d, &of_season);
         t.episodes = episodes(&of_season);
-        // The show's own poster may be last season's, so a later season only gets one of its own.
-        let first = season.is_none_or(|n| n == 1);
-        t.poster = s(&of_season["poster_path"]).or_else(|| s(&d["poster_path"]).filter(|_| first)).filter(|p| is_image_path(p)).unwrap_or_default();
+        t.poster = tmdb::poster(&d, &of_season, season).unwrap_or_default();
         let fresh = match (kind, of_season.is_null()) {
             (Kind::Tv, true) => Values::new(),
             _ => self.draft(Some(&home.id), kind, id, season).await?.values,

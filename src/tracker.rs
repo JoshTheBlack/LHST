@@ -64,6 +64,8 @@ pub struct Draft {
     /// Reasons to look twice at a field, keyed by field name.
     pub notes: BTreeMap<String, String>,
     pub cover: Option<String>,
+    /// Path of TMDB's poster, when it's sure to be for this season. The app draws it in place of missing artwork.
+    pub poster: Option<String>,
     /// TMDB image paths to choose a cover from.
     pub backdrops: Vec<String>,
     /// Trailers and teasers to choose from, the likeliest first.
@@ -718,7 +720,8 @@ impl App {
         values.retain(|k, _| fields.iter().any(|f| f.name == *k));
         let existing = self.tracker_rows(&t.source).await?.into_iter().find(|r| r.is(&title, &label, &imdb));
         let cover = s(&d["backdrop_path"]).filter(|p| is_image_path(p)).or(backdrops.first().cloned()).map(|p| tmdb::image(&p, "original"));
-        Ok(Draft { kind, tmdb_id: Some(id), season, heading, values, notes, cover, backdrops, videos, texts, fields, existing, tracker: t, missing_year, makes_years })
+        let poster = tmdb::poster(&d, &of_season, season);
+        Ok(Draft { kind, tmdb_id: Some(id), season, heading, values, notes, cover, poster, backdrops, videos, texts, fields, existing, tracker: t, missing_year, makes_years })
     }
 
     /// A form for something TMDB doesn't have, with nothing in it but what was asked for.
@@ -753,6 +756,7 @@ impl App {
             values,
             notes,
             cover: None,
+            poster: None,
             backdrops: vec![],
             videos: vec![],
             texts: vec![],
@@ -928,7 +932,7 @@ impl App {
                 x.videos.retain(|v| !v.is_empty());
                 self.save_title(&x).await?;
                 // Draws and keeps the platform's logo if this is its first title.
-                self.entry_logo(e).await;
+                self.entry_logo(&e.values, e.kind, e.tmdb_id).await;
                 // The cast, episodes and so on. Missing them now isn't worth losing the title over, and they are looked for again.
                 if let Err(f) = self.look(&mut x, Why::Added).await {
                     f.log();
@@ -966,8 +970,8 @@ impl App {
     }
 
     /// The logo an entry will get. A missing one is never worth losing the entry over.
-    pub async fn entry_logo(&self, e: &NewEntry) -> Logo {
-        let one = |f: &str| text_in(&e.values, f);
+    pub async fn entry_logo(&self, values: &Values, on_tmdb: Kind, id: Option<u64>) -> Logo {
+        let one = |f: &str| text_in(values, f);
         // The form's category decides, because a person may file a TMDB movie as television or the reverse.
         let (platform, kind) = (one("Studio/Platform"), if one("Category") == "Television" { Kind::Tv } else { Kind::Movie });
         let find = async {
@@ -976,8 +980,8 @@ impl App {
             if platform.is_empty() || !matches!(found, Logo::None) {
                 return Ok(found);
             }
-            let d = match e.tmdb_id {
-                Some(id) if kind == e.kind => self.title(kind, id).await?,
+            let d = match id {
+                Some(id) if kind == on_tmdb => self.title(kind, id).await?,
                 _ => Value::Null,
             };
             let mut maker = maker_logo(kind, &d, platform);
@@ -1021,7 +1025,7 @@ impl App {
     }
 
     async fn icon(&self, e: &NewEntry, category: &str) -> Res<Value> {
-        self.icon_from(self.entry_logo(e).await, category).await
+        self.icon_from(self.entry_logo(&e.values, e.kind, e.tmdb_id).await, category).await
     }
 
     /// The icon in Notion's format. Pictures are uploaded to Notion first.

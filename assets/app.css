@@ -222,7 +222,13 @@ section .inline + .inline { margin-top: 1rem; }
 .art:has(:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
 .art.none { border-color: var(--line); }
 .art.none:has(:checked) { border-color: var(--accent); }
-.art.none span { display: grid; place-content: center; text-align: center; height: 100%; padding: .5rem; font-size: .8rem; color: var(--soft); }
+.art.none .stand { height: 100%; opacity: .72; transition: opacity .12s; }
+.art.none:hover .stand, .art.none:has(:checked) .stand { opacity: 1; }
+.art.none img { opacity: 1; }
+.art.none .stand .logo { width: 44px; height: 44px; border-radius: 9px; }
+.art.none .stand .mark { width: 30px; right: 6px; top: 6px; bottom: auto; }
+.art.none .stand .alone .mark { width: 76px; }
+.art.none small { position: absolute; inset: auto 0 0; padding: .15rem .5rem; text-align: center; font-size: .75rem; color: var(--ink); background: rgb(0 0 0 / .65); }
 details { margin-bottom: 1rem; }
 summary { cursor: pointer; color: var(--soft); margin-bottom: .75rem; }
 summary:hover { color: var(--ink); }
@@ -231,7 +237,6 @@ summary:hover { color: var(--ink); }
 .card { background: var(--deep); border: 1px solid var(--line-strong); border-radius: var(--radius); overflow: hidden; }
 .card .cover:not(.stand) { display: block; }
 .card .cover { width: 100%; aspect-ratio: 16 / 9; object-fit: cover; }
-.card .cover.blank { display: grid; place-content: center; color: var(--soft); background: var(--field); }
 .stand { display: grid; place-items: center; position: relative; overflow: hidden; background: radial-gradient(120% 140% at 50% 0, var(--shade-4), var(--base) 60%, var(--deep)); }
 /* As tall as the pictures beside it. */
 a.card .cover.stand { height: 180px; aspect-ratio: auto; }

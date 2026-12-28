@@ -103,6 +103,12 @@ pub fn image(path: &str, size: &str) -> String {
     format!("https://image.tmdb.org/t/p/{size}{path}")
 }
 
+/// The poster that is sure to be for this title. The show's own may be last season's, so a later season only gets one of its own.
+pub fn poster(d: &Value, of_season: &Value, season: Option<u32>) -> Option<String> {
+    let first = season.is_none_or(|n| n == 1);
+    s(&of_season["poster_path"]).or_else(|| s(&d["poster_path"]).filter(|_| first)).filter(|p| is_image_path(p))
+}
+
 /// Guards every place an image path enters a URL or page.
 pub fn is_image_path(p: &str) -> bool {
     p.len() < 80
@@ -167,6 +173,18 @@ impl App {
         self.tmdb(&format!("tv/{id}/season/{season}"), &[("append_to_response", "videos")]).await
     }
 
+    /// Only for drawing a page, so a failure just means there's none.
+    pub async fn poster(&self, kind: Kind, id: u64, season: Option<u32>) -> Option<String> {
+        let of_season = async {
+            match season {
+                Some(n) if kind == Kind::Tv => self.season(id, n).await.unwrap_or_default(),
+                _ => Value::Null,
+            }
+        };
+        let (d, of_season) = tokio::join!(self.title(kind, id), of_season);
+        poster(&d.unwrap_or_default(), &of_season, season)
+    }
+
     /// Wide images, best-rated first as TMDB orders them.
     pub async fn backdrops(&self, kind: Kind, id: u64) -> Res<Vec<String>> {
         let r = self.tmdb(&format!("{}/{id}/images", kind.path()), &[("include_image_language", "en,null")]).await?;
@@ -211,6 +229,15 @@ mod tests {
         assert_eq!(Item::labelled(Kind::Tv, 1, "S11").to_string(), "tv:1:11");
         assert_eq!(Item::labelled(Kind::Tv, 1, "Limited").to_string(), "tv:1:1");
         assert_eq!(Item::labelled(Kind::Movie, 1, "").to_string(), "movie:1");
+    }
+
+    #[test]
+    fn a_later_season_never_gets_the_shows_poster() {
+        let (show, own, none) = (serde_json::json!({"poster_path": "/show.jpg"}), serde_json::json!({"poster_path": "/own.jpg"}), serde_json::Value::Null);
+        assert_eq!(super::poster(&show, &own, Some(2)).as_deref(), Some("/own.jpg"));
+        assert_eq!(super::poster(&show, &none, Some(2)), None);
+        assert_eq!(super::poster(&show, &none, Some(1)).as_deref(), Some("/show.jpg"));
+        assert_eq!(super::poster(&show, &none, None).as_deref(), Some("/show.jpg"));
     }
 
     #[test]

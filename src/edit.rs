@@ -318,13 +318,13 @@ fn source(s: &Suggestions, what: &str) -> Markup {
 }
 
 /// `shown` is the present artwork's address if the page may show it.
-pub fn art_form(user: &User, e: &Entry, s: &Suggestions, shown: Option<&str>, view: &str, back: &str) -> Markup {
+pub fn art_form(user: &User, e: &Entry, s: &Suggestions, shown: Option<&str>, without: &Markup, view: &str, back: &str) -> Markup {
     html! {
         form .panel method="post" action={ "/title/" (e.row.page_id) "/edit" } {
             (opening(user, "art", view))
             h2 { "Artwork" small { (s.backdrops.len()) " on TMDB" } }
             (source(s, "artwork"))
-            (art_picker(&s.backdrops, e.cover.as_deref(), shown))
+            (art_picker(&s.backdrops, e.cover.as_deref(), shown, without))
             (closing(back))
         }
     }
