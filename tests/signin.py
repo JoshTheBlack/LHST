@@ -6,9 +6,10 @@ OIDC_CLIENT_SECRET=s3cret and ADMIN_EMAILS=admin@example.com with an empty datab
 To test invitations too, set INVITES=authentik or INVITES=pocket-id here, and give the app the same
 INVITE_PROVIDER with INVITE_URL=http://host.docker.internal:47913, INVITE_TOKEN=inv1te, INVITE_FLOW=join,
 INVITE_FLOW_ID=f10w and INVITE_GROUP_IDS=gr0up.
+Give the app PRIVATE_WEBHOOKS=true as well, because the stand-in for Discord is on this computer.
 The SQL command receives one statement as its last argument; it is used to age sessions.
 """
-import base64, hashlib, json, os, re, subprocess, sys, threading, time, uuid
+import base64, email, hashlib, json, os, re, struct, subprocess, sys, threading, time, uuid, zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -23,6 +24,7 @@ KEY, ROGUE = (rsa.generate_private_key(65537, 2048) for _ in range(2))
 codes, people, tokens, refreshes = {}, {}, {}, {}
 INVITES = os.environ.get("INVITES")
 invites, mailed, broken = {}, [], set()
+posted, answers = [], {}
 # The app allows each person 240 requests in a clock minute, and most of these are made as the same administrator.
 spent, paced, plain_send = [0, 0], True, requests.Session.send
 def pace(self, *a, **k):
@@ -74,6 +76,16 @@ class Provider(BaseHTTPRequestHandler):
     def do_DELETE(self): self.invite()
 
     def do_POST(self):
+        if self.path.startswith(("/api/webhooks/", "/sink")):
+            """Stands in for Discord, and for an app that takes JSON."""
+            body, kind = self.rfile.read(int(self.headers["Content-Length"])), self.headers["Content-Type"]
+            code = answers.get(self.path, 204)
+            files = {}
+            if kind.startswith("multipart/"):
+                for p in email.message_from_bytes(b"Content-Type: " + kind.encode() + b"\r\n\r\n" + body).get_payload(): files[p.get_param("name", header="content-disposition")] = p.get_payload(decode=True)
+                body = files.pop("payload_json")
+            if code == 204: posted.append((self.path, json.loads(body), files))
+            return self.reply(code, {})
         if self.path.startswith("/api/"): return self.invite(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
         f = {k: v[0] for k, v in parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode()).items()}
         if self.headers.get("Authorization") != "Basic " + base64.b64encode(b"app:s3cret").decode(): return self.reply(401, {})
@@ -399,6 +411,56 @@ sql("DELETE FROM requests WHERE id LIKE 'zz%'")
 check("a removed webhook looks unknown, and its requests stay", post(a, "/admin/webhooks", csrf=t, do="remove", id=hid["id"]).status_code == 303 and same(tell(full)) and len(queue()) == waiting)
 check("removing again finds nothing", api("DELETE", "webhooks/" + hid["id"]).status_code == 404 and api("DELETE", "webhooks/" + two["id"]).status_code == 204)
 role("unknown"); check("an unknown role can't open requests", e.get(APP + "/requests").status_code == 403); role("editor")
+
+# Artwork from someone's own computer
+def picture(w, h, color):
+    raw = zlib.compress(b"".join(b"\0" + bytes(color) * w for _ in range(h)))
+    part = lambda t, d: struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d))
+    return b"\x89PNG\r\n\x1a\n" + part(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + part(b"IDAT", raw) + part(b"IEND", b"")
+f = [("csrf", te), ("kind", "tv"), ("season", "1"), ("f:Title", "Own art"), ("f:Category", "Television"), ("f:Season", "S01"), ("s:Air Dates", "2026-03-01"), ("e:Air Dates", "2026-04-01"), ("cover", "")]
+sent = lambda path, data, file: e.post(APP + path, data=data, files={"file": ("a.png", file)}, allow_redirects=False)
+x = sent("/preview", f, picture(1800, 900, (200, 90, 30))).text; art = re.search(r'name="cover_url" value="(/picture/[0-9a-f]{40})"', x).group(1)
+kept = requests.get(APP + art); check("uploaded artwork shows in the preview, made smaller", f'src="{art}"' in x and kept.headers["Content-Type"] == "image/jpeg" and kept.content[:2] == b"\xff\xd8")
+x = post(e, "/review", **{k: v for k, v in f if k != "cover"}, cover_url=art).text; check("it is still chosen after going back", re.search(r'value="%s" checked' % art, x) is not None and f'name="cover_url" value="{art}"' not in x)
+check("only pictures are taken", sent("/preview", f, b"<svg onload=alert(1)>").status_code == 400 and sent("/preview", [("csrf", "x")] + f[1:], picture(9, 9, (1, 2, 3))).status_code == 403)
+check("uploads need an editor", requests.post(APP + "/api/v1/pictures", data=picture(9, 9, (1, 2, 3))).status_code == 401)
+up = api("POST", "pictures", L, data=picture(60, 30, (9, 9, 9))).json()["address"]
+check("made-up pictures are refused", hand("Fake", cover="/picture/" + "a" * 40).status_code == 400 and hand("Fake", cover="/picture/../x").status_code == 400)
+
+# Telling other apps
+hooked = lambda **k: api("POST", "webhooks/outgoing", L, json=k)
+disc, sink = ISS + "/api/webhooks/123456/tok3n", ISS + "/sink"
+check("an outgoing webhook needs a name, an address and events", [hooked(**k).status_code for k in [{"name": "x", "address": sink, "events": []}, {"name": " ", "address": sink, "events": ["added"]}, {"name": "x", "events": ["added"]}, {"name": "x", "address": "ftp://x", "events": ["added"]}, {"name": "x", "address": "https://discord.com/channels/1/2", "events": ["added"]}]] == [400] * 5)
+d1 = hooked(name="Public " + evil, address=disc, events=["added", "edited", "updated"], messages={"added": "<@&777> New: {title}"}).json()["id"]
+j1 = hooked(name="Team", address=sink, events=["added", "edited", "updated", "update_pending", "request"]).json()["id"]
+gone_hook = hooked(name="Gone", address=ISS + "/sink/gone", events=["added"]).json()["id"]; answers["/sink/gone"] = 404
+down = hooked(name="Down", address=ISS + "/sink/down", events=["added"]).json()["id"]; answers["/sink/down"] = 503
+x = e.get(APP + "/admin/webhooks").text; listed = api("GET", "webhooks/outgoing", L).text
+check("its address is never shown again", "tok3n" not in x + listed and evil not in x and "Public" in x and '"discord":true' in listed)
+kept = subprocess.run([*SQL, "SELECT * FROM outgoing"], check=True, capture_output=True).stdout.decode(); check("and is encrypted", "Public" in kept and "tok3n" not in kept and "webhooks" not in kept)
+told = [hand("Told *bold* @everyone", cover=art).json()["page_id"]]; undone = hand("Undone").json()["page_id"]; api("DELETE", "entries/" + undone, L)
+api("PATCH", "entries/" + told[0], L, json={"values": {"Logline": "Changed at once"}})
+early = len(posted); asks = api("POST", "webhooks", json={"name": "Asks", "may": ["requests"]}).json(); check("a request to be told about", said({"title": "Asked", "type": "tv", "season": 1, "person": "Sam"}, to=asks["address"]) == "queued"); api("DELETE", "webhooks/" + asks["id"])
+r = api("POST", f"webhooks/outgoing/{d1}/test", L); tested = [p for p in posted if "test" in p[1]["content"]]
+check("a test arrives right away, and nothing else does", r.status_code == 204 and early == 0 and len(tested) == 1 and len(posted) == 1)
+check("a test says what is wrong", api("POST", f"webhooks/outgoing/{gone_hook}/test", L).status_code == 500 and "404" in api("POST", f"webhooks/outgoing/{gone_hook}/test", L).json()["error"])
+for _ in range(60):
+    if len(posted) >= 4 and '"paused":true' in api("GET", "webhooks/outgoing", L).text: break
+    time.sleep(1)
+time.sleep(2); say = lambda path: [p for p in posted if p[0] == path and p not in tested]
+d, j = say("/api/webhooks/123456/tok3n"), {p[1]["event"]: p[1] for p in say("/sink")}
+check("each thing is told once, and undone titles aren't", len(d) == 1 and sorted(j) == ["added", "request"] and len(say("/sink")) == 2)
+m, files = d[0][1:]; card = m["embeds"][0]
+check("the card links to the title and has its artwork", card["url"] == APP + "/title/" + told[0] and card["image"]["url"] == "attachment://artwork.jpg" and files["files[0]"][:2] == b"\xff\xd8" and card["description"] == "Changed at once")
+check("only its author can alert people", m["allowed_mentions"] == {"parse": [], "roles": ["777"], "users": []} and m["content"].startswith("<@&777> New: Told \\*bold\\*") and "@everyone" not in m["content"] + card["title"])
+check("other apps get plain facts", j["added"]["title"] == "Told *bold* @everyone" and j["added"]["season"] == 1 and j["added"]["image"] == APP + art and j["added"]["fields"]["Logline"] == "Changed at once" and j["request"]["person"] == "Sam" and j["request"]["link"] == APP + "/requests")
+hooks = {h["id"]: h for h in api("GET", "webhooks/outgoing", L).json()}
+check("an address that is gone pauses it, and one that is down is tried again", hooks[gone_hook]["paused"] and "404" in hooks[gone_hook]["problem"] and not hooks[down]["paused"] and "503" in hooks[down]["problem"] and "Paused the outgoing webhook “Gone”" in api("GET", "activity").text)
+check("editors can change, pause and remove one", post(e, "/admin/webhooks", csrf=te, do="out-change", id=j1, name="Team 2", address="", event="added").status_code == 200 and {h["id"]: h["events"] for h in api("GET", "webhooks/outgoing", L).json()}[j1] == ["added"] and all(post(e, "/admin/webhooks", csrf=te, do=w, id=j1).status_code == 200 for w in ["out-test", "out-pause", "out-resume", "out-remove"]) and post(e, "/admin/webhooks", do="out-remove", id=d1).status_code == 403)
+for h in [d1, gone_hook, down]: api("DELETE", "webhooks/outgoing/" + h, L)
+left = subprocess.run([*SQL, "SELECT COUNT(*) AS n FROM outbox"], check=True, capture_output=True).stdout.decode(); check("nothing waits for removed webhooks", re.search(r"\b0\b", left) is not None and api("GET", "webhooks/outgoing", L).json() == [])
+api("PUT", "page", L, json=[{"what": "@artwork"}, {"what": "@title"}]); check("artwork can be changed to an uploaded picture", api("PATCH", "entries/" + told[0], L, json={"cover": up}).status_code == 204 and up in e.get(APP + "/title/" + told[0]).text)
+extra += told + [undone]
 for p in extra: api("DELETE", "entries/" + p, L); api("DELETE", "trash/" + p)
 for x in queue(): api("DELETE", "requests/" + x["id"], L)
 

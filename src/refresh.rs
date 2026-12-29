@@ -13,6 +13,7 @@ use crate::{
     edit::flat,
     error::{Fail, Res},
     model::{Cell, Run},
+    outgoing::Event,
     pages::{allow_image, csrf, page, thumbnail},
     run::{FILED, whole},
     store::{Episode, Kept, Title, clock},
@@ -379,7 +380,14 @@ impl App {
         let _only = self.editing.lock().await;
         // Deleted for good in the meantime, and saving it would bring it back.
         let Some(live) = self.find_title(&t.id).await? else { return Ok(()) };
-        if t.take_in(live) { self.save_title(t).await } else { Ok(()) }
+        let had = live.updates.clone();
+        if t.take_in(live) {
+            self.save_title(t).await?;
+            if t.updates.iter().any(|(n, v)| flat(had.get(n)) != flat(Some(v))) {
+                self.tell(Event::UpdatePending, &t.id).await;
+            }
+        }
+        Ok(())
     }
 
     /// When a season's first episode starts, in Eastern time. TMDB only has dates, so this asks TVmaze,
@@ -459,6 +467,9 @@ impl App {
         self.waiting().await?;
         if !accept.is_empty() {
             self.record_changes(&by.name, &format!("Accepted TMDB's {} for “{}”", accept.join(", "), t.one("Title")), &changes).await;
+            if !done.is_empty() {
+                self.tell(Event::Updated, id).await;
+            }
         }
         if !turned_down.is_empty() {
             self.record_changes(&by.name, &format!("Dismissed TMDB's {} for “{}”", dismiss.join(", "), t.one("Title")), &turned_down).await;
@@ -641,6 +652,12 @@ pub async fn keep_up(app: Arc<App>) {
     let mut tidied = 0;
     loop {
         tokio::time::sleep(Duration::from_secs(60)).await;
+        if now() - tidied > DAY {
+            tidied = now();
+            if let Err(f) = app.tidy_pictures().await {
+                f.log();
+            }
+        }
         if !app.own() {
             continue;
         }
@@ -652,12 +669,6 @@ pub async fn keep_up(app: Arc<App>) {
         }
         // Also asks about new trailers, so the page seldom has to wait for the answers.
         let _ = app.waiting_with_clips().await;
-        if now() - tidied > DAY {
-            tidied = now();
-            if let Err(f) = app.tidy_pictures().await {
-                f.log();
-            }
-        }
     }
 }
 

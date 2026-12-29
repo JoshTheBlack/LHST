@@ -139,8 +139,14 @@ input[type=file] { padding: .4rem; font-size: .8rem; }
 .field { display: block; margin: 0 0 1rem; }
 .field > span, .field > label > span, legend { display: block; font-size: .82rem; color: var(--soft); margin-bottom: .3rem; padding: 0; }
 .field em, fieldset > em { display: block; font-style: normal; font-size: .8rem; color: var(--highlight); margin-top: .3rem; }
-.field em.hint { color: var(--soft); }
+em.hint { color: var(--soft); }
 fieldset { border: 0; padding: 0; margin: 0 0 1rem; min-width: 0; }
+.events > div { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: .3rem 1rem; align-items: center; margin-bottom: .5rem; }
+.outgoing details { margin: 0; padding: 0 .75rem .75rem; }
+.outgoing summary { font-size: .85rem; margin: 0; }
+.outgoing form { margin-top: .9rem; }
+.outgoing .what em { display: block; font-style: normal; font-size: .85rem; color: var(--highlight); }
+#outgoing { margin-bottom: 2.5rem; }
 .tick { display: flex; gap: .5rem; align-items: center; }
 .search { display: flex; gap: .6rem; margin: 1.25rem 0 1.75rem; }
 .search input { font-size: 1.05rem; padding: .75rem 1rem; }
@@ -229,6 +235,12 @@ section .inline + .inline { margin-top: 1rem; }
 .art.none .stand .mark { width: 30px; right: 6px; top: 6px; bottom: auto; }
 .art.none .stand .alone .mark { width: 76px; }
 .art.none small { position: absolute; inset: auto 0 0; padding: .15rem .5rem; text-align: center; font-size: .75rem; color: var(--ink); background: rgb(0 0 0 / .65); }
+.art.upload { display: grid; place-content: center; justify-items: center; gap: .3rem; border: 2px dashed var(--line-strong); color: var(--soft); }
+.art.upload:hover { color: var(--ink); border-color: var(--accent); }
+.art.upload svg { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+.art.upload input { inset: 0; width: 100%; height: 100%; cursor: pointer; }
+.art.upload:has(img) { border: 2px solid var(--accent); }
+.art.upload img { position: absolute; inset: 0; opacity: 1; pointer-events: none; }
 details { margin-bottom: 1rem; }
 summary { cursor: pointer; color: var(--soft); margin-bottom: .75rem; }
 summary:hover { color: var(--ink); }

@@ -8,7 +8,8 @@ use crate::{
     error::{Fail, Res},
     logos::{self, Logo},
     model::{Cell, Entry, Field},
-    pages::{art_picker, cover_of, csrf, input, thumbnail, values, video_list},
+    outgoing::Event,
+    pages::{art_picker, chosen_cover, csrf, input, thumbnail, values, video_list},
     run::whole,
     store::Kept,
     tmdb::{Item, Kind, list, s},
@@ -41,7 +42,7 @@ pub struct Change {
     /// New values for the fields to change. An empty one clears its field.
     pub values: Values,
     pub new_options: Vec<String>,
-    /// An https image address, or an empty text to have no artwork.
+    /// An https image address, the address of a picture kept here, or an empty text to have no artwork.
     pub cover: Option<String>,
     pub add_videos: Vec<String>,
     /// IDs of the video blocks to take off the page.
@@ -201,9 +202,11 @@ impl App {
                 changed.push("videos".into());
             }
         }
-        let mut body = json!({});
-        if let Some(cover) = c.cover.filter(|c| *c != e.cover.as_deref().unwrap_or_default()) {
-            body["cover"] = if cover.is_empty() { Value::Null } else { web_link(&cover, true).map(|_| json!({"type": "external", "external": {"url": cover}}))? };
+        let cover = c.cover.filter(|c| *c != e.cover.as_deref().unwrap_or_default());
+        if let Some(cover) = &cover {
+            if !cover.is_empty() {
+                self.check_cover(cover).await?;
+            }
             changed.push("artwork".into());
         }
         if changed.is_empty() {
@@ -221,8 +224,8 @@ impl App {
             k.videos.retain(|v| !gone.iter().any(|(_, g)| g == v));
             added.retain(|a| !k.videos.iter().any(|v| same_video(v, a)));
             k.videos.extend(added);
-            if let Some(c) = body.get("cover") {
-                k.cover = s(&c["external"]["url"]).unwrap_or_default();
+            if let Some(c) = cover {
+                k.cover = c;
             }
             self.learn_options(&new_values).await?;
             if new_values.contains_key("Air Dates") {
@@ -238,11 +241,16 @@ impl App {
                 self.spread(user, &k.id).await?;
             }
             drop(only);
+            self.tell(Event::Edited, &k.id).await;
             if platform_changed {
                 // Makes sure the new platform has a logo to show. That can take a while, so nobody else has to wait for it.
                 let _ = self.platform_logo(&k.one("Category"), &k.one("Studio/Platform")).await;
             }
             return Ok(());
+        }
+        let mut body = json!({});
+        if let Some(c) = &cover {
+            body["cover"] = self.cover_for_notion(c).await?;
         }
         if ["Studio/Platform", "Category"].iter().any(|f| props.contains_key(*f)) {
             let after = |f: &str| flat(c.values.get(f).or(now.get(f)));
@@ -274,10 +282,11 @@ impl App {
         if made.is_ok() {
             let value = |v: Option<&Content>| whole(v.cloned().map(Kept::Plain).as_ref());
             let mut changes: Vec<activity::Change> = new_values.iter().map(|(n, v)| activity::Change::made(n, value(now.get(n)), value(Some(v)))).collect();
-            if let Some(c) = body.get("cover") {
-                changes.push(activity::Change::made("Artwork", e.cover.clone().unwrap_or_default(), s(&c["external"]["url"]).unwrap_or_default()));
+            if let Some(c) = cover {
+                changes.push(activity::Change::made("Artwork", e.cover.clone().unwrap_or_default(), c));
             }
             self.record_changes(&user.name, &format!("Edited “{}” in {}: {}", e.row.title, t.name, changed.join(", ")), &changes).await;
+            self.tell(Event::Edited, &e.row.page_id).await;
         }
         made
     }
@@ -320,7 +329,7 @@ fn source(s: &Suggestions, what: &str) -> Markup {
 /// `shown` is the present artwork's address if the page may show it.
 pub fn art_form(user: &User, e: &Entry, s: &Suggestions, shown: Option<&str>, without: &Markup, view: &str, back: &str) -> Markup {
     html! {
-        form .panel method="post" action={ "/title/" (e.row.page_id) "/edit" } {
+        form .panel method="post" enctype="multipart/form-data" action={ "/title/" (e.row.page_id) "/edit" } {
             (opening(user, "art", view))
             h2 { "Artwork" small { (s.backdrops.len()) " on TMDB" } }
             (source(s, "artwork"))
@@ -415,7 +424,7 @@ pub async fn save(State(app): State<Arc<App>>, Path(id): Path<String>, s: Submit
     let mut clash = None;
     let mut boxes = now.clone();
     let made = match part {
-        "art" => cover_of(&s.form).map(|cover| c.cover = cover),
+        "art" => chosen_cover(&app, &s).await.map(|cover| c.cover = cover),
         "videos" => {
             let all = |name: &str| -> Vec<String> { s.form.0.iter().filter(|(k, v)| k == name && !v.trim().is_empty()).map(|(_, v)| v.trim().to_string()).collect() };
             let keep = all("keep");

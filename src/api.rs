@@ -17,6 +17,7 @@ use crate::{
     layout::Piece,
     logos::Logo,
     model::{Entry, Row},
+    outgoing::{self, Outgoing},
     pictures::Bucket,
     refresh::{Waiting, Why},
     requests::{Asked, Incoming, Outcome, Wish},
@@ -209,10 +210,14 @@ pub fn router() -> (axum::Router<Arc<App>>, utoipa::openapi::OpenApi) {
         .routes(routes!(notion_state, notion_now, notion_off))
         .routes(routes!(picture_storage, set_picture_storage))
         .routes(routes!(move_pictures))
+        .routes(routes!(upload_picture))
         .routes(routes!(requests))
         .routes(routes!(put_request_back, dismiss_request))
         .routes(routes!(webhooks, create_webhook))
         .routes(routes!(pause_webhook, remove_webhook))
+        .routes(routes!(outgoing, create_outgoing))
+        .routes(routes!(change_outgoing, remove_outgoing))
+        .routes(routes!(test_outgoing))
         .routes(routes!(receive))
         .split_for_parts()
 }
@@ -389,7 +394,7 @@ pub struct Edits {
     /// Fields allowed to gain a dropdown option the tracker does not have yet.
     #[serde(default)]
     new_options: Vec<String>,
-    /// An https image address, or an empty text to have no artwork. Leave out to keep what's there.
+    /// An https image address, the address of an uploaded picture, or an empty text to have no artwork. Leave out to keep what's there.
     #[serde(default)]
     cover: Option<String>,
     /// The videos the page should have, replacing any others. Leave out to keep what's there.
@@ -1185,6 +1190,21 @@ pub struct MovePictures {
     to_s3: bool,
 }
 
+#[derive(Serialize, ToSchema)]
+pub struct Kept {
+    /// Send this as `cover` when adding or changing a title.
+    address: String,
+}
+
+/// Upload artwork TMDB doesn't have. Send the image itself as the body: PNG, JPEG or WebP, up to 3 MB. One that no title uses is removed after a day.
+#[utoipa::path(
+    post, path = "/api/v1/pictures", request_body(content = Vec<u8>, content_type = "application/octet-stream"),
+    responses((status = 200, body = Kept), (status = 400, body = Problem), (status = 413, body = Problem))
+)]
+async fn upload_picture(State(app): AppState, KeyUser(_u): KeyUser, body: Result<Bytes, BytesRejection>) -> Reply<Kept> {
+    Ok(Json(Kept { address: app.keep_artwork(&body?).await? }))
+}
+
 /// Where pictures are kept. Full access.
 #[utoipa::path(get, path = "/api/v1/pictures/storage", responses((status = 200, body = PictureStorage), (status = 403, body = Problem)))]
 async fn picture_storage(State(app): AppState, _u: FullKey) -> Reply<PictureStorage> {
@@ -1286,7 +1306,7 @@ pub struct Received {
     result: Outcome,
 }
 
-/// All webhooks, without their addresses.
+/// All incoming webhooks, without their addresses.
 #[utoipa::path(get, path = "/api/v1/webhooks", responses((status = 200, body = Vec<WebhookInfo>), (status = 403, body = Problem)))]
 async fn webhooks(State(app): AppState, KeyUser(u): KeyUser) -> Reply<Vec<WebhookInfo>> {
     if !u.editor {
@@ -1295,7 +1315,7 @@ async fn webhooks(State(app): AppState, KeyUser(u): KeyUser) -> Reply<Vec<Webhoo
     Ok(Json(app.webhooks().await?.into_iter().map(|h| WebhookInfo { created: when(h.created), last_used: when(h.used), hook: h }).collect()))
 }
 
-/// Create a webhook.
+/// Create an incoming webhook, for another app to send to.
 #[utoipa::path(post, path = "/api/v1/webhooks", request_body = NewWebhook, responses((status = 200, body = CreatedWebhook), (status = 400, body = Problem), (status = 403, body = Problem)))]
 async fn create_webhook(State(app): AppState, KeyUser(u): KeyUser, body: Body<NewWebhook>) -> Reply<CreatedWebhook> {
     let Json(b) = body?;
@@ -1314,6 +1334,60 @@ async fn pause_webhook(State(app): AppState, KeyUser(u): KeyUser, Path(id): Path
 #[utoipa::path(delete, path = "/api/v1/webhooks/{id}", params(("id" = String, Path)), responses((status = 204), (status = 403, body = Problem), (status = 404, body = Problem)))]
 async fn remove_webhook(State(app): AppState, KeyUser(u): KeyUser, Path(id): Path<String>) -> Done {
     found(app.remove_webhook(&u, &id).await?)
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct OutgoingInfo {
+    #[serde(flatten)]
+    hook: Outgoing,
+    created: Option<String>,
+    last_sent: Option<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct Created {
+    id: String,
+}
+
+/// Webhooks that tell other apps what happens here, without their addresses.
+///
+/// Discord gets the title's card as an embed. Any other address gets one JSON object with `event`, `text`, `title`, `type`, `season`, `tmdb_id`, `starts`, `ends`, `network`,
+/// `overview`, `tracker`, `person`, `link`, `image`, `poster`, `fields` (what the card shows, by name), `updates` (each with `field`, `now` and `new`) and `at`.
+#[utoipa::path(get, path = "/api/v1/webhooks/outgoing", responses((status = 200, body = Vec<OutgoingInfo>), (status = 403, body = Problem)))]
+async fn outgoing(State(app): AppState, KeyUser(u): KeyUser) -> Reply<Vec<OutgoingInfo>> {
+    if !u.editor {
+        return Err(Fail::new(403, "Only editors and administrators can see webhooks.").into());
+    }
+    Ok(Json(app.outgoing().await?.into_iter().map(|h| OutgoingInfo { created: when(h.created), last_sent: when(h.used), hook: h }).collect()))
+}
+
+/// Create an outgoing webhook. It needs a `name`, an `address` and `events`.
+#[utoipa::path(post, path = "/api/v1/webhooks/outgoing", request_body = outgoing::Settings, responses((status = 200, body = Created), (status = 400, body = Problem)))]
+async fn create_outgoing(State(app): AppState, KeyUser(u): KeyUser, body: Body<outgoing::Settings>) -> Reply<Created> {
+    let Json(b) = body?;
+    Ok(Json(Created { id: app.set_outgoing(&u, None, b).await? }))
+}
+
+/// Change, pause or resume an outgoing webhook. Whatever is left out stays as it is.
+#[utoipa::path(patch, path = "/api/v1/webhooks/outgoing/{id}", params(("id" = String, Path)), request_body = outgoing::Settings, responses((status = 204), (status = 400, body = Problem), (status = 404, body = Problem)))]
+async fn change_outgoing(State(app): AppState, KeyUser(u): KeyUser, Path(id): Path<String>, body: Body<outgoing::Settings>) -> Done {
+    let Json(b) = body?;
+    app.set_outgoing(&u, Some(&id), b).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Remove an outgoing webhook, with anything it still had to send.
+#[utoipa::path(delete, path = "/api/v1/webhooks/outgoing/{id}", params(("id" = String, Path)), responses((status = 204), (status = 404, body = Problem)))]
+async fn remove_outgoing(State(app): AppState, KeyUser(u): KeyUser, Path(id): Path<String>) -> Done {
+    app.remove_outgoing(&u, &id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Send a test message with the newest title, right away.
+#[utoipa::path(post, path = "/api/v1/webhooks/outgoing/{id}/test", params(("id" = String, Path)), responses((status = 204), (status = 404, body = Problem), (status = 500, body = Problem)))]
+async fn test_outgoing(State(app): AppState, _u: KeyUser, Path(id): Path<String>) -> Done {
+    app.try_outgoing(&id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Ask for a title. This is for other apps, and the secret in the address takes the place of a key.

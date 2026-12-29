@@ -10,6 +10,7 @@ use crate::{
     error::{Fail, Res},
     logos::Logo,
     model::{Field, Row},
+    pictures::id_in,
     refresh, requests,
     tmdb::{self, Kind, is_image_path},
     tracker::{Content, Draft, MAX_VIDEOS, NewEntry, Tracker, Values, Video, origin, text_in, youtube_key},
@@ -710,6 +711,9 @@ pub fn art_picker(backdrops: &[String], cover: Option<&str>, keep: Option<&str>,
     let chosen = cover.and_then(|c| c.strip_prefix("https://image.tmdb.org/t/p/original")).unwrap_or_default();
     let elsewhere = cover.filter(|_| !backdrops.iter().any(|b| b == chosen));
     let keep = keep.filter(|_| elsewhere.is_some());
+    // Uploaded a moment ago, for a title that isn't saved yet.
+    let uploaded = elsewhere.filter(|c| keep.is_none() && id_in(c).is_some());
+    let linked = elsewhere.filter(|_| keep.is_none() && uploaded.is_none());
     // The chosen image is always in view, even when it comes from further down TMDB's list.
     let (mut first, mut rest): (Vec<&String>, Vec<&String>) = (backdrops.iter().take(FIRST_IMAGES).collect(), backdrops.iter().skip(FIRST_IMAGES).collect());
     if let Some(i) = rest.iter().position(|b| *b == chosen) {
@@ -728,8 +732,17 @@ pub fn art_picker(backdrops: &[String], cover: Option<&str>, keep: Option<&str>,
             @if let Some(k) = keep {
                 label .art { input type="radio" name="cover" value="keep" checked aria-label="Keep the present artwork"; img src=(k) alt="" width="300" height="169" referrerpolicy="no-referrer"; }
             }
+            @if let Some(u) = uploaded {
+                label .art { input type="radio" name="cover" value=(u) checked aria-label="The uploaded artwork"; img src=(u) alt="" width="300" height="169"; }
+            }
             @for (i, b) in first.iter().enumerate() { (picture(b, i)) }
-            label .art.none { input type="radio" name="cover" value="" checked[elsewhere.is_some() == keep.is_none() || cover.is_none()]; (without) small { "No artwork" } }
+            label .art.none { input type="radio" name="cover" value="" checked[linked.is_some() || cover.is_none()]; (without) small { "No artwork" } }
+            // It counts as chosen for as long as there is a file in it.
+            label .art.upload {
+                input type="file" name="file" accept="image/png,image/jpeg,image/webp" data-across="1600" aria-label="Upload artwork";
+                svg viewBox="0 0 24 24" width="30" height="30" aria-hidden="true" { path d="M12 16V4M7 9l5-5 5 5M4 15v5h16v-5" {} }
+                small { "Upload" }
+            }
         }
         @if !rest.is_empty() {
             details {
@@ -738,7 +751,7 @@ pub fn art_picker(backdrops: &[String], cover: Option<&str>, keep: Option<&str>,
             }
         }
         label .field { span { "Or link to another image" }
-            input type="url" name="cover_url" value=(elsewhere.filter(|_| keep.is_none()).unwrap_or_default()) placeholder="https://" pattern="https://.*";
+            input type="url" name="cover_url" value=(linked.unwrap_or_default()) placeholder="https://" pattern="https://.*";
             em .hint { "This replaces the choice above." }
         }
     }
@@ -799,7 +812,7 @@ async fn editor(app: &App, user: &User, d: &Draft, edited: Option<&NewEntry>, pr
         @if let Some(r) = &d.existing {
             p .notice { "This looks like it's already in the tracker: " a href={ "/title/" (r.page_id) } target="_blank" { (r.title) " " (r.season) } "." }
         }
-        form method="post" action="/preview" {
+        form method="post" action="/preview" enctype="multipart/form-data" {
             (entry_inputs(user, d.kind, d.tmdb_id, d.season, request))
             // Pressing Enter in a text box uses the first button, so that one must be the safe default.
             button .hidden tabindex="-1" aria-hidden="true" { "Preview" }
@@ -936,9 +949,22 @@ pub fn cover_of(f: &Fields) -> Res<Option<String>> {
         ("", "keep") => None,
         ("", "") => Some(String::new()),
         ("", p) if is_image_path(p) => Some(tmdb::image(p, "original")),
+        ("", p) if id_in(p).is_some() => Some(p.into()),
         ("", _) => return Err(Fail::bad("That artwork could not be used.")),
         (u, _) => Some(u.into()),
     })
+}
+
+/// The same, keeping the picture if one was uploaded.
+pub async fn chosen_cover(app: &App, s: &Submitted) -> Res<Option<String>> {
+    if s.file.is_empty() || !s.form.get("cover_url").is_empty() { cover_of(&s.form) } else { app.keep_artwork(&s.file).await.map(Some) }
+}
+
+/// The title in a form, with any uploaded artwork.
+async fn sent(app: &App, s: &Submitted) -> Res<NewEntry> {
+    let mut e = entry(&s.form)?;
+    e.cover = chosen_cover(app, s).await?.filter(|c| !c.is_empty());
+    Ok(e)
 }
 
 fn entry(f: &Fields) -> Res<NewEntry> {
@@ -972,7 +998,7 @@ async fn edit_again(app: &App, user: &User, e: &NewEntry, problem: Option<&str>)
 
 /// Back to the form with the person's edits intact, optionally swapping in a different logline.
 pub async fn review(State(app): AppState, s: Submitted) -> Res<Response> {
-    let mut e = entry(&s.form)?;
+    let mut e = sent(&app, &s).await?;
     let d = app.draft_of(&e).await?;
     if let Some(t) = d.texts.iter().find(|t| t.from == s.form.get("use")) {
         e.values.insert("Logline".into(), Content::One(t.text.clone()));
@@ -981,7 +1007,7 @@ pub async fn review(State(app): AppState, s: Submitted) -> Res<Response> {
 }
 
 pub async fn preview(State(app): AppState, s: Submitted) -> Res<Response> {
-    let mut e = entry(&s.form)?;
+    let mut e = sent(&app, &s).await?;
     let t = match app.target(&e).await {
         Ok(t) => t,
         Err(f) => return edit_again(&app, &s.user, &e, Some(&f.message)).await,

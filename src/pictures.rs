@@ -8,6 +8,7 @@ use crate::{
     crypto::{hash, hash_bytes, hmac},
     db::text,
     error::{Fail, Res},
+    tracker::web_link,
     vals,
 };
 use axum::{
@@ -58,6 +59,16 @@ fn public(ip: IpAddr) -> bool {
             let s = a.segments();
             s[0] & 0xe000 == 0x2000 && !matches!((s[0], s[1]), (0x2001, 0 | 0xdb8) | (0x2002, _))
         }
+    }
+}
+
+/// Whether an address written as numbers isn't on the open internet. A name is checked when it is looked up, but those never are.
+pub fn leads_inside(url: &str) -> bool {
+    match Url::parse(url).ok().as_ref().and_then(Url::host) {
+        Some(Host::Ipv4(a)) => !public(a.into()),
+        Some(Host::Ipv6(a)) => !public(a.into()),
+        Some(Host::Domain(_)) => false,
+        None => true,
     }
 }
 
@@ -201,14 +212,7 @@ pub fn mime_of(b: &[u8]) -> Option<&'static str> {
 impl App {
     /// Downloads a picture from an address someone else chose.
     pub async fn fetch_picture(&self, url: &str) -> Res<Vec<u8>> {
-        // A name is checked when it is looked up, but an address written as numbers never is.
-        let inside = match Url::parse(url).ok().as_ref().and_then(Url::host) {
-            Some(Host::Ipv4(a)) => !public(a.into()),
-            Some(Host::Ipv6(a)) => !public(a.into()),
-            Some(Host::Domain(_)) => false,
-            None => true,
-        };
-        if inside {
+        if leads_inside(url) {
             return Err(Fail::bad("A picture's address doesn't lead to a website."));
         }
         self.download(&self.outside_http, url, "The site a picture is on", "A picture could not be downloaded.").await
@@ -249,6 +253,22 @@ impl App {
         };
         db.claim("INSERT INTO pictures (id, mime, place, data, size, created) VALUES (?, ?, ?, ?, ?, ?)", vals![&id, mime, place, data, size, now()]).await?;
         Ok(address(&id))
+    }
+
+    /// Keeps artwork someone uploaded and returns its address on this site.
+    pub async fn keep_artwork(&self, bytes: &[u8]) -> Res<String> {
+        self.save_picture(crate::logos::artwork(bytes)?).await
+    }
+
+    /// Checks artwork that is about to be used: a link to the web, or a picture this app keeps.
+    pub async fn check_cover(&self, cover: &str) -> Res<()> {
+        let Some(id) = id_in(cover) else { return web_link(cover, true) };
+        if self.db().row("SELECT id FROM pictures WHERE id = ?", vals![id]).await?.is_none() {
+            return Err(Fail::bad("The uploaded artwork is no longer here. Please upload it again."));
+        }
+        // Counts as new again, so the clean-up can't take it before the title is saved.
+        self.db().run("UPDATE pictures SET created = ? WHERE id = ?", vals![now(), id]).await?;
+        Ok(())
     }
 
     pub async fn picture_bytes(&self, id: &str) -> Res<(String, Vec<u8>)> {

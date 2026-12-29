@@ -1,4 +1,4 @@
-//! Webhooks: secret addresses other apps send things to.
+//! Incoming webhooks: secret addresses other apps send things to.
 //!
 //! Whoever has an address can do what it was made for and nothing else. It signs nobody in, and only
 //! its hash is kept.
@@ -9,6 +9,7 @@ use crate::{
     crypto,
     db::{int, json, parsed, text},
     error::{Fail, Res},
+    outgoing,
     pages::{csrf, page},
     requests::{self, Outcome},
     vals,
@@ -148,11 +149,11 @@ fn caller(req: &Request) -> String {
 // ---- Page ----
 
 pub async fn show(State(app): State<Arc<App>>, Editor(user): Editor) -> Res<Html<String>> {
-    hooks_page(&app, &user, None).await
+    hooks_page(&app, &user, None, None).await
 }
 
-async fn hooks_page(app: &App, user: &User, fresh: Option<&str>) -> Res<Html<String>> {
-    let all = app.webhooks().await?;
+async fn hooks_page(app: &App, user: &User, fresh: Option<&str>, note: Option<&str>) -> Res<Html<String>> {
+    let (all, out) = (app.webhooks().await?, outgoing::section(app, user).await?);
     let button = |id: &str, action: &str, label: &str| crate::admin::row_button(user, "/admin/webhooks", action, id, label);
     Ok(page(
         user,
@@ -160,7 +161,10 @@ async fn hooks_page(app: &App, user: &User, fresh: Option<&str>) -> Res<Html<Str
         "/admin/webhooks",
         html! {
             h1 { "Webhooks" }
-            p .soft { "A webhook is a secret address that another app sends things to. What it sends waits under " a href="/requests" { "Requests" } " until an editor adds it. The fields it can send are described at " a href="/api/openapi.json" { "/api/openapi.json" } "." }
+            @if let Some(n) = note { p .notice role="status" { (n) } }
+            (out)
+            h2 #incoming { "Incoming" }
+            p .soft { "An incoming webhook is a secret address that another app sends things to. What it sends waits under " a href="/requests" { "Requests" } " until an editor adds it. The fields it can send are described at " a href="/api/openapi.json" { "/api/openapi.json" } "." }
             @if let Some(address) = fresh {
                 div .notice role="status" {
                     p { "Copy this address now and paste it into the other app. It won't be shown again." }
@@ -201,10 +205,14 @@ async fn hooks_page(app: &App, user: &User, fresh: Option<&str>) -> Res<Html<Str
 pub async fn change(State(app): State<Arc<App>>, s: Submitted) -> Res<Response> {
     let id = s.form.get("id");
     let there = match s.form.get("do") {
+        way if way.starts_with("out-") => {
+            let note = outgoing::change(&app, &s.user, &s.form).await?;
+            return Ok(hooks_page(&app, &s.user, None, Some(note)).await?.into_response());
+        }
         "add" => {
             let may: Vec<May> = CHOICES.iter().filter(|c| s.form.0.iter().any(|(k, v)| k == "may" && v == c.1)).map(|c| c.0).collect();
             let (_, address) = app.new_webhook(&s.user, s.form.get("name"), &may).await?;
-            return Ok(hooks_page(&app, &s.user, Some(&address)).await?.into_response());
+            return Ok(hooks_page(&app, &s.user, Some(&address), None).await?.into_response());
         }
         way @ ("pause" | "resume") => app.pause_webhook(&s.user, id, way == "pause").await?,
         "remove" => app.remove_webhook(&s.user, id).await?,

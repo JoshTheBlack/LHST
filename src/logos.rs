@@ -223,10 +223,12 @@ fn read(bytes: &[u8]) -> Res<RgbaImage> {
     Ok(r.decode().map_err(bad)?.into_rgba8())
 }
 
+/// How wide artwork is kept, in pixels.
+const WIDE: u32 = 1600;
+
 /// Makes very large artwork small enough to load quickly. Anything already reasonable is kept exactly as it was.
 pub fn lighter(bytes: Vec<u8>) -> Vec<u8> {
     const FINE: usize = 1 << 20;
-    const WIDE: u32 = 1600;
     if bytes.len() <= FINE {
         return bytes;
     }
@@ -234,10 +236,45 @@ pub fn lighter(bytes: Vec<u8>) -> Vec<u8> {
     let Some((w, h)) = dimensions(&bytes).filter(|d| openable(*d)) else { return bytes };
     let Ok(img) = read(&bytes) else { return bytes };
     let img = if w > WIDE { imageops::resize(&img, WIDE, (h * WIDE / w).max(1), imageops::FilterType::Triangle) } else { img };
+    jpeg(img).ok().filter(|made| made.len() < bytes.len()).unwrap_or(bytes)
+}
+
+/// Artwork someone uploaded: no wider than it is ever shown, and made anew, which leaves out what cameras add, such as where a photo was taken.
+pub fn artwork(bytes: &[u8]) -> Res<Vec<u8>> {
+    let img = read(bytes)?;
+    let (w, h) = img.dimensions();
+    let img = if w > WIDE { imageops::resize(&img, WIDE, (h * WIDE / w).max(1), imageops::FilterType::Triangle) } else { img };
+    // JPEG has no clear areas, and turns them black.
+    if img.pixels().any(|p| p[3] < 255) { encode(img) } else { jpeg(img) }
+}
+
+fn jpeg(img: RgbaImage) -> Res<Vec<u8>> {
     let mut out = Cursor::new(vec![]);
-    let made = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 86).encode_image(&DynamicImage::ImageRgba8(img).into_rgb8());
-    let out = out.into_inner();
-    if made.is_ok() && out.len() < bytes.len() { out } else { bytes }
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 86)
+        .encode_image(&DynamicImage::ImageRgba8(img).into_rgb8())
+        .map_err(|e| Fail::new(500, "The picture could not be saved.").detail(e))?;
+    Ok(out.into_inner())
+}
+
+/// Draws what stands in for missing artwork, for places that can't lay out a page: a poster over a blurred copy of itself, or a logo on a plain color.
+pub fn stand_in(picture: &[u8], poster: bool, back: [u8; 3]) -> Res<Vec<u8>> {
+    const SIZE: (u32, u32) = (780, 439);
+    let img = read(picture)?;
+    let (w, h) = img.dimensions();
+    let mut out = if poster {
+        let band = (w * SIZE.1 / SIZE.0).clamp(1, h);
+        // Shrinking it to a few pixels and back is a blur that costs next to nothing.
+        let mut tiny = imageops::resize(&*imageops::crop_imm(&img, 0, (h - band) / 2, w, band), 24, 14, imageops::FilterType::Triangle);
+        tiny.pixels_mut().for_each(|p| *p = Rgba([0, 1, 2, 3].map(|i| if i == 3 { 255 } else { (p[i] as f32 * 0.55) as u8 })));
+        imageops::resize(&tiny, SIZE.0, SIZE.1, imageops::FilterType::CatmullRom)
+    } else {
+        RgbaImage::from_pixel(SIZE.0, SIZE.1, Rgba([back[0], back[1], back[2], 255]))
+    };
+    let scale = (if poster { SIZE.1 as f32 } else { 200.0 } / h as f32).min(SIZE.0 as f32 / w as f32);
+    let to = |n: u32| ((n as f32 * scale) as u32).max(1);
+    let front = imageops::resize(&img, to(w), to(h), imageops::FilterType::Lanczos3);
+    imageops::overlay(&mut out, &front, (SIZE.0 as i64 - front.width() as i64) / 2, (SIZE.1 as i64 - front.height() as i64) / 2);
+    jpeg(out)
 }
 
 /// How much of a pixel lies inside a centred rounded square. Fading over one pixel keeps the curve smooth.
@@ -345,6 +382,23 @@ mod tests {
         let size = |w, h| dimensions(&wordmark(&png(w, h, [9; 4])).unwrap()).unwrap();
         assert_eq!((size(635, 285), size(1680, 200), size(100, 800), size(3000, 1)), ((635, 285), (840, 100), (50, 400), (840, 1)));
         assert!(wordmark(b"<svg xmlns='http://www.w3.org/2000/svg'/>").is_err());
+    }
+
+    #[test]
+    fn stand_ins_are_as_wide_as_artwork() {
+        for (w, h, poster) in [(342, 513, true), (256, 256, false), (2000, 10, true), (10, 2000, true)] {
+            let made = stand_in(&png(w, h, [200, 90, 30, 255]), poster, [1, 2, 3]).unwrap();
+            assert_eq!(dimensions(&made), Some((780, 439)), "{w} by {h}");
+        }
+    }
+
+    #[test]
+    fn uploaded_artwork_is_made_anew() {
+        let made = artwork(&png(2000, 1000, [9, 9, 9, 255])).unwrap();
+        assert_eq!((dimensions(&made), crate::pictures::mime_of(&made)), (Some((1600, 800)), Some("image/jpeg")));
+        let clear = artwork(&png(300, 200, [9, 9, 9, 0])).unwrap();
+        assert_eq!((dimensions(&clear), crate::pictures::mime_of(&clear)), (Some((300, 200)), Some("image/png")));
+        assert!(artwork(b"<svg xmlns='http://www.w3.org/2000/svg'/>").is_err());
     }
 
     #[test]

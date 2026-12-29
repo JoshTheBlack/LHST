@@ -378,7 +378,7 @@ fn without_hidden(v: &mut View, groups: &mut Vec<Group>, columns: &[crate::store
 }
 
 /// Takes out what only people who are signed in may see.
-async fn for_visitor(app: &App, user: Option<&User>, entries: impl Iterator<Item = &mut Entry>) -> Res<()> {
+pub async fn for_visitor(app: &App, user: Option<&User>, entries: impl Iterator<Item = &mut Entry>) -> Res<()> {
     if user.is_none() {
         let hidden: Vec<String> = app.columns().await?.into_iter().filter(|c| !c.public).map(|c| c.name).collect();
         for e in entries {

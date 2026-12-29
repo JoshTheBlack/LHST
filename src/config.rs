@@ -20,6 +20,8 @@ pub struct Config {
     pub tmdb_key: Option<String>,
     pub invites: Option<invite::Settings>,
     pub bucket: Option<Bucket>,
+    /// Lets outgoing webhooks reach the network around the server. Set only here, because editors make webhooks and mustn't be able to look around in there.
+    pub private_webhooks: bool,
 }
 
 pub struct Oidc {
@@ -118,6 +120,7 @@ impl Config {
             notion_token: var("NOTION_TOKEN")?,
             tmdb_key: var("TMDB_API_KEY")?,
             bucket: bucket()?,
+            private_webhooks: var("PRIVATE_WEBHOOKS")?.as_deref() == Some("true"),
             invites: invites(app_url.scheme() == "https")?,
             app_url,
             app_key,

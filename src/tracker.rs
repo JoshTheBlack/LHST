@@ -8,6 +8,7 @@ use crate::{
     error::{Fail, Res},
     logos::{self, Logo},
     model::{Field, Row},
+    outgoing::Event,
     refresh::Why,
     store::Title,
     tmdb::{self, Kind, day, is_image_path, list, s},
@@ -790,9 +791,6 @@ impl App {
         if !props.contains_key(title_field) {
             return Err(Fail::bad("Please enter a title."));
         }
-        if let Some(c) = &e.cover {
-            web_link(c, true)?;
-        }
         if e.videos.len() > MAX_VIDEOS {
             return Err(Fail::bad(format!("Choose at most {MAX_VIDEOS} videos.")));
         }
@@ -835,6 +833,9 @@ impl App {
         filled.fill_in(t.year, &fields);
         let e = &filled;
         self.check(e, &fields)?;
+        if let Some(c) = &e.cover {
+            self.check_cover(c).await?;
+        }
         let mut new_years: Vec<i64> = t.id.is_empty().then_some(t.year).into_iter().collect();
         let t = self.settled(user, t).await?;
         // Rows added together share this moment, which is how undoing one finds the others.
@@ -888,6 +889,7 @@ impl App {
             let _ = tidy.await.map_err(|f: Fail| f.log());
         }
         self.answered(user, e).await;
+        self.tell(Event::Added, &made.page_id).await;
         Ok(made)
     }
 
@@ -942,7 +944,7 @@ impl App {
             let icon = self.icon(e, one("Category")).await?;
             let mut body = json!({"parent": {"type": "data_source_id", "data_source_id": t.source}, "properties": props, "icon": icon});
             if let Some(c) = &e.cover {
-                body["cover"] = json!({"type": "external", "external": {"url": c}});
+                body["cover"] = self.cover_for_notion(c).await?;
             }
             // The Trailer field is only a link, so the page gets a player as well.
             let trailer = one("Trailer");

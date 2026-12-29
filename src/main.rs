@@ -19,6 +19,7 @@ mod layout;
 mod logos;
 mod model;
 mod notion;
+mod outgoing;
 mod pages;
 mod pictures;
 mod refresh;
@@ -88,11 +89,13 @@ pub struct App {
     asking: Mutex<()>,
     /// Rung when a request comes in, so that what it left out is looked up.
     asked: Notify,
+    /// Rung when there is something for outgoing webhooks to send.
+    told: Notify,
     emoji: Mutex<Option<(Instant, Vec<Emoji>)>>,
     usage: SyncMutex<HashMap<String, (i64, u32)>>,
     /// Reaches picture storage, which may be on the same private network and so not use https.
     pub storage_http: reqwest::Client,
-    /// Fetches pictures from addresses people wrote in Notion, and so reaches nothing but the open internet.
+    /// For addresses that people entered, such as those of pictures and webhooks, and so reaches nothing but the open internet.
     pub outside_http: reqwest::Client,
     /// Whether titles live in this app rather than in Notion.
     own: AtomicBool,
@@ -305,6 +308,7 @@ async fn run() -> Result<(), String> {
         choices: Default::default(),
         asking: Default::default(),
         asked: Default::default(),
+        told: Default::default(),
         emoji: Default::default(),
         usage: Default::default(),
         storage_http: auth::client(false),
@@ -323,6 +327,7 @@ async fn run() -> Result<(), String> {
     tokio::spawn(refresh::keep_up(app.clone()));
     tokio::spawn(sync::keep_in_step(app.clone()));
     tokio::spawn(requests::keep_up(app.clone()));
+    tokio::spawn(outgoing::keep_up(app.clone()));
     if cfg!(feature = "dev-login") {
         tracing::warn!("DEVELOPMENT BUILD: anyone who can reach this app is signed in as an administrator");
     }

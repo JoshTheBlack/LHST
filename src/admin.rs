@@ -408,7 +408,7 @@ fn invitation(app: &App, email: &str, i: &Invited) -> Markup {
 }
 
 pub async fn change_people(State(app): AppState, s: Submitted) -> Res<Response> {
-    let Submitted { user, form } = s.admin()?;
+    let Submitted { user, form, .. } = s.admin()?;
     let (a, id) = (Admin(user), form.get("id"));
     let mut said = None;
     match form.get("do") {

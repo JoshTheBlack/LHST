@@ -13,7 +13,7 @@ use crate::{
 use axum::{
     Form,
     body::Bytes,
-    extract::{FromRequest, FromRequestParts, Query, Request, State},
+    extract::{FromRequest, FromRequestParts, Multipart, Query, Request, State, multipart::MultipartError},
     http::{HeaderMap, StatusCode, header, request::Parts},
     response::{IntoResponse, Redirect, Response},
 };
@@ -472,6 +472,25 @@ pub fn only_editors() -> Fail {
 pub struct Posted {
     pub user: User,
     pub form: Fields,
+    /// The picture sent along, or nothing.
+    pub file: Bytes,
+}
+
+/// Reads a form with a picture in it, which browsers send in another way.
+async fn with_file(req: Request, app: &Arc<App>) -> Result<(Vec<(String, String)>, Bytes), Response> {
+    let broken = |e: MultipartError| Fail::bad("The upload was too large or incomplete. The limit is 3 MB.").detail(e).into_response();
+    let mut form = Multipart::from_request(req, app).await.map_err(IntoResponse::into_response)?;
+    let (mut list, mut file) = (vec![], Bytes::new());
+    while let Some(part) = form.next_field().await.map_err(broken)? {
+        let name = part.name().unwrap_or_default().to_string();
+        let bytes = part.bytes().await.map_err(broken)?;
+        if name == "file" {
+            file = bytes;
+        } else {
+            list.push((name, String::from_utf8_lossy(&bytes).into_owned()));
+        }
+    }
+    Ok((list, file))
 }
 
 impl FromRequest<Arc<App>> for Posted {
@@ -480,10 +499,16 @@ impl FromRequest<Arc<App>> for Posted {
         let (mut parts, body) = req.into_parts();
         let user = User::from_request_parts(&mut parts, app).await?;
         let headers = parts.headers.clone();
-        let Form(list): Form<Vec<(String, String)>> = Form::from_request(Request::from_parts(parts, body), app).await.map_err(IntoResponse::into_response)?;
+        let req = Request::from_parts(parts, body);
+        let (list, file) = if headers.get(header::CONTENT_TYPE).is_some_and(|t| t.as_bytes().starts_with(b"multipart/form-data")) {
+            with_file(req, app).await?
+        } else {
+            let Form(list) = Form::from_request(req, app).await.map_err(IntoResponse::into_response)?;
+            (list, Bytes::new())
+        };
         let form = Fields(list);
         check_csrf(app, &headers, &user, form.get("csrf")).map_err(IntoResponse::into_response)?;
-        Ok(Posted { user, form })
+        Ok(Posted { user, form, file })
     }
 }
 
@@ -491,13 +516,14 @@ impl FromRequest<Arc<App>> for Posted {
 pub struct Submitted {
     pub user: User,
     pub form: Fields,
+    pub file: Bytes,
 }
 
 impl FromRequest<Arc<App>> for Submitted {
     type Rejection = Response;
     async fn from_request(req: Request, app: &Arc<App>) -> Result<Self, Response> {
-        let Posted { user, form } = Posted::from_request(req, app).await?;
-        if user.editor { Ok(Submitted { user, form }) } else { Err(only_editors().into_response()) }
+        let Posted { user, form, file } = Posted::from_request(req, app).await?;
+        if user.editor { Ok(Submitted { user, form, file }) } else { Err(only_editors().into_response()) }
     }
 }
 

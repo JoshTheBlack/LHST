@@ -29,7 +29,7 @@ A calendar of shows and movies for a podcast or a group of friends, first made f
 
 ## Picture storage
 
-Uploaded artwork and logos are kept in the database until S3 storage is set up, under **Settings → Pictures** or with the `S3_` settings in `.env.example`. The bucket can stay private, because the app passes the pictures on. Pictures already in the database can be moved with one button. Artwork picked from TMDB is linked, not copied.
+Uploaded artwork, which can be added next to TMDB's when adding or editing a title, and logos are kept in the database until S3 storage is set up, under **Settings → Pictures** or with the `S3_` settings in `.env.example`. The bucket can stay private, because the app passes the pictures on. Pictures already in the database can be moved with one button. Artwork picked from TMDB is linked, not copied.
 
 **Garage**, on the same Docker network as the app:
 
@@ -76,7 +76,11 @@ To replace a logo: `curl -X PUT -H "Authorization: Bearer $KEY" --data-binary @l
 
 ## Webhooks
 
-Another app can ask for titles, such as a calendar in which someone marks a show as watching. An editor or administrator makes a webhook under **Manage → Webhooks** and pastes its address into that app. What it sends waits under **Requests**, and only gets on a tracker when an editor adds it. The address can do nothing else.
+An editor or administrator makes them under **Manage → Webhooks**.
+
+**Outgoing** ones tell a Discord channel, or any app that takes JSON, when a title is added, edited or updated from TMDB, and when an update or a request is waiting for an editor. Each has its own choice of these and its own texts, so new titles can go to a public channel and what needs a decision to a private one. In Discord, make a webhook under the channel's settings → Integrations → Webhooks and paste its address. Messages contain only what visitors may see, go out after half a minute, and are tried for a day if the other side can't be reached. Addresses are encrypted.
+
+**Incoming** ones let another app ask for titles, such as a calendar in which someone marks a show as watching. Paste the webhook's address into that app. What it sends waits under **Requests**, and only gets on a tracker when an editor adds it. The address can do nothing else.
 
 The other app posts one JSON object. `title` and `type` (`show` or `movie`) are enough, and `tmdb_id` and `season` make the match exact:
 

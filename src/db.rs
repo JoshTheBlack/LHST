@@ -118,6 +118,12 @@ const TABLES: &[Table] = &[
         &[("title", Key), ("page", Key), ("source", Key), ("ours", Text), ("theirs", Text), ("gone", Int), ("edited", Key), ("looked", Int), ("problem", Text), ("tried", Int)],
         "PRIMARY KEY (title)",
     ),
+    (
+        "outgoing",
+        &[("id", Key), ("name", Key), ("url", Text), ("events", Text), ("messages", Text), ("paused", Int), ("made_by", Key), ("created", Int), ("used", Int), ("problem", Text)],
+        "PRIMARY KEY (id)",
+    ),
+    ("outbox", &[("id", Key), ("hook", Key), ("event", Key), ("about", Key), ("due", Int), ("tries", Int), ("created", Int)], "PRIMARY KEY (id)"),
     ("pictures", &[("id", Key), ("mime", Key), ("place", Key), ("data", Text), ("size", Int), ("created", Int)], "PRIMARY KEY (id)"),
     ("video_names", &[("id", Key), ("name", Text), ("channel", Text), ("gone", Int), ("asked", Int)], "PRIMARY KEY (id)"),
     ("activity", &[("id", Key), ("happened", Int), ("who", Key), ("what", Text)], "PRIMARY KEY (id)"),

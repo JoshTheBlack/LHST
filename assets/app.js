@@ -595,13 +595,16 @@ if (editor) {
 
 // Opening a large picture takes far more memory than the server has, and none is kept at more than
 // this many pixels across, so the browser makes it smaller first. The server still checks what arrives.
+// Artwork is shown larger than logos, and says so with data-across. A JPEG keeps photos within the server's limit.
 const ACROSS = 1000;
+const HEAVY = 2.5e6;
 const shrinking = new Set();
 async function shrink(input) {
   const file = input.files[0];
   const picture = await createImageBitmap(file);
-  const scale = ACROSS / Math.max(picture.width, picture.height);
-  if (scale >= 1) return;
+  const artwork = input.dataset.across;
+  const scale = Math.min(1, (artwork || ACROSS) / Math.max(picture.width, picture.height));
+  if (scale === 1 && !(artwork && file.size > HEAVY)) return;
   const canvas = document.createElement("canvas");
   canvas.width = Math.max(1, Math.round(picture.width * scale));
   canvas.height = Math.max(1, Math.round(picture.height * scale));
@@ -609,11 +612,11 @@ async function shrink(input) {
   pen.imageSmoothingQuality = "high";
   pen.drawImage(picture, 0, 0, canvas.width, canvas.height);
   picture.close();
-  const made = await new Promise((done) => canvas.toBlob(done, "image/png"));
+  const made = await new Promise((done) => canvas.toBlob(done, artwork ? "image/jpeg" : "image/png", 0.9));
   // Another may have been chosen in the meantime.
   if (!made || input.files[0] !== file) return;
   const list = new DataTransfer();
-  list.items.add(new File([made], "picture.png", { type: "image/png" }));
+  list.items.add(new File([made], "picture", { type: made.type }));
   input.files = list.files;
 }
 document.addEventListener("change", (e) => {
@@ -628,6 +631,45 @@ document.addEventListener("submit", async (e) => {
   await Promise.all(shrinking);
   e.target.requestSubmit(e.submitter);
 });
+
+// ---- Uploading artwork ----
+
+// The chosen file is shown in its own tile, and is let go again when another tile is picked.
+for (const tile of document.querySelectorAll(".art.upload")) {
+  const input = tile.querySelector("input");
+  const form = input.form;
+  const link = form.elements.cover_url;
+  const clear = () => { tile.querySelector("img")?.remove(); };
+  let before = null;
+  input.addEventListener("change", () => {
+    clear();
+    const file = input.files[0];
+    if (!file) {
+      if (before) before.checked = true;
+      return;
+    }
+    before = form.querySelector("[name=cover]:checked") || before;
+    if (before) before.checked = false;
+    link.value = "";
+    const reader = new FileReader();
+    reader.addEventListener("load", () => {
+      if (!input.files[0]) return;
+      clear();
+      const img = new Image();
+      img.alt = "";
+      img.src = reader.result;
+      tile.prepend(img);
+    });
+    reader.readAsDataURL(file);
+  });
+  const drop = () => { input.value = ""; clear(); };
+  form.addEventListener("change", (e) => e.target.name === "cover" && drop());
+  link.addEventListener("input", () => {
+    if (!input.files[0] || !link.value) return;
+    drop();
+    if (before) before.checked = true;
+  });
+}
 
 // ---- Copying ----
 

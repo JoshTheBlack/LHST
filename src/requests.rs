@@ -11,6 +11,7 @@ use crate::{
     db::{int, json, parsed, text},
     error::{Fail, Res, Why},
     model::Row,
+    outgoing::Event,
     pages::{page, poster},
     store::Title,
     tmdb::{self, Item, Kind, is_image_path, s, season_number},
@@ -360,9 +361,11 @@ impl App {
         if waiting.len() >= ROOM {
             return Err(Fail::busy(3600, "Too many requests are waiting for an editor. Try again later."));
         }
-        self.db().run("INSERT INTO requests (id, created, dismissed, looked, data) VALUES (?, ?, 0, 0, ?)", vals![crypto::id(), now(), json(&wish)]).await?;
+        let id = crypto::id();
+        self.db().run("INSERT INTO requests (id, created, dismissed, looked, data) VALUES (?, ?, 0, 0, ?)", vals![&id, now(), json(&wish)]).await?;
         WAITING.fetch_add(1, Relaxed);
         self.asked.notify_one();
+        self.tell(Event::Request, &id).await;
         Ok(Outcome::Queued)
     }
 

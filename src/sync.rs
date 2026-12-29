@@ -19,6 +19,7 @@ use crate::{
     logos::Logo,
     model::{Field, Run},
     notion::{MISSING, plain},
+    outgoing::Event,
     pictures::id_in,
     run::whole,
     store::{Column, Kept, Title, at},
@@ -442,7 +443,7 @@ impl App {
         Ok(())
     }
 
-    async fn cover_for_notion(&self, cover: &str) -> Res<Value> {
+    pub async fn cover_for_notion(&self, cover: &str) -> Res<Value> {
         if cover.is_empty() { Ok(Value::Null) } else { self.picture_for_notion(cover).await }
     }
 
@@ -458,6 +459,8 @@ impl App {
 
     async fn look_through(&self, t: &Tracker, trackers: &[Tracker], fields: &[Field], links: &mut HashMap<String, Link>) -> Res<()> {
         let mut seen = HashSet::new();
+        // The first look at a year finds all of it, which is no news to anyone.
+        let known_year = links.values().any(|l| l.source == t.source && !l.page.is_empty());
         let mut parts = App::rows_of(&t.source);
         while let Some(part) = parts.next(self).await? {
             for row in &part {
@@ -466,7 +469,7 @@ impl App {
                 seen.insert(page);
                 let taken = match known {
                     Some(l) => self.take_changes(t, row, fields, l).await.map(Some),
-                    None => self.take_new(t, row, links).await,
+                    None => self.take_new(t, row, links, known_year).await,
                 };
                 match taken {
                     Ok(Some(l)) => {
@@ -625,6 +628,7 @@ impl App {
         drop(only);
         if !taken.is_empty() {
             self.record_changes(NOTION, &format!("Edited “{}” in {}: {}", x.one("Title"), t.name, taken.join(", ")), &differences(&before, &x)).await;
+            self.tell(Event::Edited, &x.id).await;
         }
         if !kept.is_empty() {
             let changes: Vec<Change> = kept
@@ -640,7 +644,7 @@ impl App {
     }
 
     /// A page the app doesn't know: made in Notion, or by this app just before it lost the connection.
-    async fn take_new(&self, t: &Tracker, row: &Value, links: &HashMap<String, Link>) -> Res<Option<Link>> {
+    async fn take_new(&self, t: &Tracker, row: &Value, links: &HashMap<String, Link>, news: bool) -> Res<Option<Link>> {
         let page = s(&row["id"]).unwrap_or_default();
         let free = |x: &Title| links.get(&x.id).is_none_or(|l| l.page.is_empty());
         let (name, season) = (plain(&row["properties"]["Title"]), plain(&row["properties"]["Season"]));
@@ -682,6 +686,9 @@ impl App {
         self.learn_options(&x.values()).await?;
         self.save_title(&x).await?;
         self.record(NOTION, &format!("Added “{}” to {}", x.one("Title"), t.name)).await;
+        if news {
+            self.tell(Event::Added, &x.id).await;
+        }
         Ok(Some(l))
     }
 
