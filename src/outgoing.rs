@@ -951,9 +951,10 @@ impl App {
             Some(p) if cover.is_none() => self.tmdb_image(p).await.map_err(|f| f.log()).ok(),
             _ => None,
         };
-        let art = match (cover.or_else(|| logos::stand_in(&poster?, true, [0; 3], paint::COVER_SIZE).ok()), &icon) {
-            (Some(b), _) => paint::Art::Picture(b),
-            (None, Some(l)) => paint::Art::Logo(l.clone()),
+        let art = match (cover, poster, &icon) {
+            (Some(b), ..) => paint::Art::Picture(b),
+            (_, Some(p), _) => paint::Art::Poster(p),
+            (_, _, Some(l)) => paint::Art::Logo(l.clone()),
             _ => paint::Art::None,
         };
         let later = day(&card.starts).is_some_and(|d| d > today());

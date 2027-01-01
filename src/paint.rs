@@ -1,5 +1,5 @@
-//! Draws a title's card as a picture, for places that can't lay out a page, such as a chat. The sizes are those of the
-//! cards on Browse in `app.css`, so a change there belongs here too.
+//! Draws a title's card as a picture, for places that can't lay out a page, such as a chat. The letters, colors and
+//! spaces are those of the cards on Browse in `app.css`, so a change there belongs here too.
 
 use crate::{
     brand::{self, Shades},
@@ -18,16 +18,21 @@ use ttf_parser::{
 
 /// Pixels in the picture for each one on the page, so that it stays sharp when it's enlarged.
 const SHARP: f32 = 2.0;
-const WIDTH: f32 = 340.0;
-const COVER: f32 = 180.0;
-/// The size of the artwork in the picture.
-pub const COVER_SIZE: (u32, u32) = ((WIDTH * SHARP) as u32, ((COVER + 1.0) * SHARP) as u32);
+/// Every card has the same shape. Discord shows no picture higher than 350 pixels and shrinks those that are, so
+/// cards of different heights would come out with different widths and sizes of letters.
+const WIDTH: f32 = 425.0;
+const HEIGHT: f32 = 396.0;
+/// The artwork gets what the words leave, between these: enough to recognize it, and all of a 16:9 picture.
+const COVER: (f32, f32) = (120.0, 239.0);
+/// Above and below the words.
+const ABOVE: f32 = 12.8;
+const BELOW: f32 = 16.0;
 /// Left and right of the words, and between two lines of them.
 const SIDE: f32 = 14.4;
 const GAP: f32 = 5.6;
 const RADIUS: f32 = 6.0;
 const ICON: f32 = 24.0;
-/// The most lines one field gets. A picture that is much higher than it is wide is hard to read in a chat.
+/// The most lines one field gets, which is fewer when they don't all fit.
 const LINES: usize = 12;
 
 /// Inter, with only the letters of European languages.
@@ -38,6 +43,8 @@ static FONTS: LazyLock<Option<[Face<'static>; 2]>> = LazyLock::new(|| {
 
 pub enum Art {
     Picture(Vec<u8>),
+    /// A poster, which is shown whole in front of a blur of itself.
+    Poster(Vec<u8>),
     /// A logo on the site's own colors.
     Logo(Vec<u8>),
     None,
@@ -106,6 +113,8 @@ struct Page<'a> {
     fonts: &'a [Face<'static>; 2],
     marks: Vec<Mark>,
     y: f32,
+    /// The most lines one field gets.
+    lines: usize,
 }
 
 impl Page<'_> {
@@ -153,7 +162,7 @@ impl Page<'_> {
                 Piece::Pill(t, ..) => self.width(&t.chars().map(|c| (c, false)).collect::<Vec<_>>(), small) + 2.0 * PAD,
             };
             if x > left && x + wide > right {
-                if line == LINES {
+                if line >= self.lines {
                     self.letters(&[('…', false)], x - space, self.y + base, s, &mut marks);
                     break;
                 }
@@ -163,9 +172,10 @@ impl Page<'_> {
             match p {
                 // A word wider than the card is broken where it has to be.
                 Piece::Word(mut w) if left + wide > right && w.len() > 1 => {
-                    let mut fits = w.len() - 1;
-                    while fits > 1 && left + self.width(&w[..fits], s) > right {
-                        fits -= 1;
+                    // Counted from the start, because what's left of the word can be very long.
+                    let mut fits = 1;
+                    while fits + 1 < w.len() && left + self.width(&w[..=fits], s) <= right {
+                        fits += 1;
                     }
                     let rest = w.split_off(fits);
                     queue.push_front(Piece::Word(rest));
@@ -261,8 +271,8 @@ fn filling(img: &RgbaImage, w: f32, h: f32) -> RgbaImage {
 }
 
 /// What stands in for artwork when there's only a logo, or not even that.
-fn plain_cover(out: &mut RgbaImage, logo: Option<RgbaImage>, look: &Shades) {
-    let (w, h) = (WIDTH * SHARP, COVER * SHARP);
+fn plain_cover(out: &mut RgbaImage, cover: f32, logo: Option<RgbaImage>, look: &Shades) {
+    let (w, h) = (WIDTH * SHARP, cover * SHARP);
     for y in 0..h as u32 {
         for x in 0..out.width() {
             let far = ((x as f32 - w / 2.0) / (w * 1.2)).hypot(y as f32 / (h * 1.4));
@@ -357,6 +367,45 @@ fn draw(out: &mut RgbaImage, f: &Face, glyph: GlyphId, x: f32, y: f32, size: f32
     });
 }
 
+/// The words of a card from the top down, and how far down the icon is.
+fn written<'a>(c: &Card, fonts: &'a [Face<'static>; 2], look: &Shades, icon: bool, lines: usize) -> (Page<'a>, f32) {
+    let mut page = Page { fonts, marks: vec![], y: 0.0, lines };
+    let text = Style { size: 13.76, line: 21.33, color: look.gentle };
+    let bold = Style { size: 15.68, line: 21.95, color: look.ink };
+    let left = 1.0 + SIDE;
+    let mut icon_at = 0.0;
+    // Tags share a row with those of the next field, which leaves more room for words.
+    let mut tags = vec![];
+    for i in 0..=c.lines.len() {
+        let title = i == c.title_at.min(c.lines.len());
+        let next = c.lines.get(i).map(|(_, v)| v);
+        if !tags.is_empty() && (title || !matches!(next, Some(Cell::Tags(_)))) {
+            page.write(std::mem::take(&mut tags), left, text);
+            page.y += GAP;
+        }
+        if title {
+            icon_at = page.y;
+            let name: Vec<_> = if c.title.is_empty() { "Unnamed" } else { c.title }.chars().map(|c| (c, true)).collect();
+            page.write(split(&name), if icon { left + ICON + 8.0 } else { left }, bold);
+            page.y = page.y.max(icon_at + if icon { ICON } else { 0.0 }) + GAP;
+        }
+        let Some(v) = next else { continue };
+        let all = pieces(v, look);
+        if matches!(v, Cell::Tags(_)) {
+            tags.extend(all);
+        } else if !all.is_empty() {
+            page.write(all, left, text);
+            page.y += GAP;
+        }
+    }
+    if !tags.is_empty() {
+        page.write(tags, left, text);
+        page.y += GAP;
+    }
+    page.y -= GAP;
+    (page, icon_at)
+}
+
 /// The card as a PNG. Nothing if it has letters the font doesn't, which a chat app can show better itself.
 pub fn card(c: &Card) -> Option<Vec<u8>> {
     let fonts = FONTS.as_ref()?;
@@ -365,40 +414,36 @@ pub fn card(c: &Card) -> Option<Vec<u8>> {
     if !known(c.title) || !c.lines.iter().all(|(_, v)| known(&words(v))) {
         return None;
     }
-    let mut page = Page { fonts, marks: vec![], y: 1.0 + COVER + 12.8 };
-    let text = Style { size: 13.76, line: 21.33, color: look.gentle };
-    let bold = Style { size: 15.68, line: 21.95, color: look.ink };
-    let left = 1.0 + SIDE;
     let icon = c.icon.and_then(|b| logos::read(b).ok());
-    let mut icon_at = None;
-    for i in 0..=c.lines.len() {
-        if i == c.title_at.min(c.lines.len()) {
-            icon_at = Some(page.y);
-            let top = page.y;
-            let name: Vec<_> = if c.title.is_empty() { "Unnamed" } else { c.title }.chars().map(|c| (c, true)).collect();
-            page.write(split(&name), if icon.is_some() { left + ICON + 8.0 } else { left }, bold);
-            page.y = page.y.max(top + if icon.is_some() { ICON } else { 0.0 }) + GAP;
+    let room = HEIGHT - 2.0 - ABOVE - BELOW - COVER.0;
+    let mut most = LINES;
+    let (page, icon_at) = loop {
+        let done = written(c, fonts, &look, icon.is_some(), most);
+        if done.0.y <= room || most == 2 {
+            break done;
         }
-        if let Some((_, v)) = c.lines.get(i) {
-            let all = pieces(v, &look);
-            if !all.is_empty() {
-                page.write(all, left, text);
-                page.y += GAP;
-            }
-        }
-    }
-    let (w, h) = (WIDTH * SHARP, ((page.y - GAP + 16.0 + 1.0) * SHARP).ceil());
+        most -= 1;
+    };
+    let cover = (COVER.0 + room - page.y).clamp(COVER.0, COVER.1);
+    // Where the words begin.
+    let down = 1.0 + cover + ABOVE;
+    let (w, h) = (WIDTH * SHARP, ((down + page.y + BELOW + 1.0).max(HEIGHT) * SHARP).round());
     let back = if c.later { look.later } else { look.deep };
     let mut out = RgbaImage::from_pixel(w as u32, h as u32, Rgba([back[0], back[1], back[2], 255]));
     match &c.art {
         Art::Picture(b) => match logos::read(b) {
-            Ok(img) => place(&mut out, &filling(&img, w, (COVER + 1.0) * SHARP), 0.0, 0.0, 0.0, 1.0),
-            Err(_) => plain_cover(&mut out, icon.clone(), &look),
+            Ok(img) => place(&mut out, &filling(&img, w, (cover + 1.0) * SHARP), 0.0, 0.0, 0.0, 1.0),
+            Err(_) => plain_cover(&mut out, cover, icon.clone(), &look),
         },
-        Art::Logo(b) => plain_cover(&mut out, logos::read(b).ok(), &look),
-        Art::None => plain_cover(&mut out, None, &look),
+        Art::Poster(b) => match logos::stand_in(b, true, [0; 3], (w as u32, ((cover + 1.0) * SHARP) as u32)).and_then(|b| logos::read(&b)) {
+            Ok(img) => place(&mut out, &img, 0.0, 0.0, 0.0, 1.0),
+            Err(_) => plain_cover(&mut out, cover, icon.clone(), &look),
+        },
+        Art::Logo(b) => plain_cover(&mut out, cover, logos::read(b).ok(), &look),
+        Art::None => plain_cover(&mut out, cover, None, &look),
     }
-    if let (Some(i), Some(y)) = (icon, icon_at) {
+    if let Some(i) = icon {
+        let (left, y) = (1.0 + SIDE, down + icon_at);
         let side = ICON * SHARP;
         let i = whole(&i, side, side);
         place(&mut out, &i, left * SHARP + (side - i.width() as f32) / 2.0, y * SHARP + (side - i.height() as f32) / 2.0, 4.0 * SHARP, 1.0);
@@ -406,7 +451,7 @@ pub fn card(c: &Card) -> Option<Vec<u8>> {
     for m in &page.marks {
         match *m {
             Mark::Pill { x, y, w, h, color } => {
-                let (x, y, w, h) = (x * SHARP, y * SHARP, w * SHARP, h * SHARP);
+                let (x, y, w, h) = (x * SHARP, (down + y) * SHARP, w * SHARP, h * SHARP);
                 for py in y as u32..=(y + h) as u32 {
                     for px in x as u32..=(x + w) as u32 {
                         if let Some(p) = out.get_pixel_mut_checked(px, py) {
@@ -415,7 +460,7 @@ pub fn card(c: &Card) -> Option<Vec<u8>> {
                     }
                 }
             }
-            Mark::Letter { glyph, bold, x, y, size, color } => draw(&mut out, &fonts[usize::from(bold)], glyph, x, y, size, color),
+            Mark::Letter { glyph, bold, x, y, size, color } => draw(&mut out, &fonts[usize::from(bold)], glyph, x, down + y, size, color),
         }
     }
     // The border, and nothing at all outside the rounded corners.
@@ -442,14 +487,22 @@ mod tests {
     }
 
     #[test]
-    fn cards_grow_with_their_text() {
+    fn cards_have_one_shape() {
         let size = |t: &str| logos::dimensions(&plain("Shōgun", t).unwrap()).unwrap();
-        let (short, long) = (size("Short."), size(&"Quite a lot of words. ".repeat(12)));
-        assert_eq!((short.0, long.0), (680, 680));
-        assert!(long.1 > short.1 + 100);
-        // Neither endless text nor one endless word makes an endless card.
-        assert_eq!(size(&"word ".repeat(5000)), size(&"word ".repeat(9000)));
-        assert!(size(&"w".repeat(60)).1 > short.1);
+        for text in ["", "Short.", &"Quite a lot of words. ".repeat(25), &"word ".repeat(5000), &"w".repeat(900)] {
+            assert_eq!(size(text), (850, 792));
+        }
+    }
+
+    #[test]
+    fn tags_share_a_row_and_long_text_is_cut() {
+        let fonts = FONTS.as_ref().unwrap();
+        let look = brand::current().shades();
+        let tag = |n: &str| (String::new(), Cell::Tags(vec![Tag { name: n.into(), color: "blue".into() }]));
+        let high = |lines: &[(String, Cell)], most| written(&Card { title: "x", title_at: 0, icon: None, art: Art::None, lines, later: false }, fonts, &look, false, most).0.y;
+        assert_eq!(high(&[tag("S03"), tag("Thu")], 12), high(&[tag("S03")], 12));
+        let text = [(String::new(), Cell::Plain("word ".repeat(500)))];
+        assert!(high(&text, 4) < high(&text, 5));
     }
 
     #[test]

@@ -478,7 +478,7 @@ for _ in range(20):
     time.sleep(1)
 time.sleep(2); wk, wl = say("/api/webhooks/777777/week"), say("/sink/week")
 check("the week's titles come as one list and then a card each", len(wk) == 3 and len(wl) == 1 and wk[0][1]["content"].startswith("Starting this week\n- ") and 0 < wk[0][1]["content"].find("First soon") < wk[0][1]["content"].find("Second \\*soon\\*") and "Too " not in wk[0][1]["content"] and not wk[0][2] and "First soon" in wk[1][1]["content"] and "Second" in wk[2][1]["content"])
-png = wk[1][2].get("files[0]", b""); check("a card is a picture that links to the title", png[:4] == b"\x89PNG" and struct.unpack(">I", png[16:20])[0] == 680 and wk[1][1]["content"] == f"[**First soon**](<{APP}/title/{soon[1]}>)" and wk[1][1]["flags"] == 4096 and "embeds" not in wk[1][1] and wk[1][1]["attachments"][0]["description"].startswith("First soon"))
+png = wk[1][2].get("files[0]", b""); check("a card is a picture that links to the title", png[:4] == b"\x89PNG" and struct.unpack(">II", png[16:24]) == (850, 792) and wk[1][1]["content"] == f"[**First soon**](<{APP}/title/{soon[1]}>)" and wk[1][1]["flags"] == 4096 and "embeds" not in wk[1][1] and wk[1][1]["attachments"][0]["description"].startswith("First soon"))
 check("other apps get the week in one message", [t["title"] for t in wl[0][1]["titles"]] == ["First soon", "Second *soon*"] and wl[0][1]["event"] == "this_week" and wl[0][1]["from"] == str(start))
 check("the week can be sent at once", api("POST", f"webhooks/outgoing/{wj}/this-week", L).status_code == 204 and len(say("/sink/week")) == 2)
 for h in api("GET", "webhooks/outgoing", L).json(): api("DELETE", "webhooks/outgoing/" + h["id"], L)
