@@ -726,12 +726,17 @@ pub async fn backchannel_logout(State(app): State<Arc<App>>, Form(f): Form<Logou
 impl App {
     /// Protects the shared Notion and TMDB allowances from a runaway script or a stolen session.
     pub fn allow(&self, who: &str) -> Res<()> {
+        self.allow_up_to(who, 240)
+    }
+
+    /// The same with another limit for a minute.
+    pub fn allow_up_to(&self, who: &str, most: u32) -> Res<()> {
         let mut map = self.usage.lock().unwrap_or_else(|e| e.into_inner());
         let minute = now() / 60;
         map.retain(|_, (m, _)| *m == minute);
         let n = &mut map.entry(who.to_string()).or_insert((minute, 0)).1;
         *n += 1;
-        if *n > 240 { Err(Fail::busy(60 - now().rem_euclid(60) as u64, "Too many requests. Wait a minute and try again.")) } else { Ok(()) }
+        if *n > most { Err(Fail::busy(60 - now().rem_euclid(60) as u64, "Too many requests. Wait a minute and try again.")) } else { Ok(()) }
     }
 }
 

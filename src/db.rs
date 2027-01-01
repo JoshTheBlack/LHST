@@ -120,7 +120,21 @@ const TABLES: &[Table] = &[
     ),
     (
         "outgoing",
-        &[("id", Key), ("name", Key), ("url", Text), ("events", Text), ("messages", Text), ("paused", Int), ("made_by", Key), ("created", Int), ("used", Int), ("problem", Text)],
+        &[
+            ("id", Key),
+            ("name", Key),
+            ("url", Text),
+            ("events", Text),
+            ("messages", Text),
+            ("paused", Int),
+            ("made_by", Key),
+            ("created", Int),
+            ("used", Int),
+            ("problem", Text),
+            ("weekly", Key),
+            ("due", Key),
+            ("look", Key),
+        ],
         "PRIMARY KEY (id)",
     ),
     ("outbox", &[("id", Key), ("hook", Key), ("event", Key), ("about", Key), ("due", Int), ("tries", Int), ("created", Int)], "PRIMARY KEY (id)"),
@@ -133,7 +147,8 @@ const TABLES: &[Table] = &[
 
 /// Columns that databases made by earlier versions don't have yet, with the value for existing rows.
 /// Keys made before access levels existed get the lesser one.
-const ADDED: &[(&str, &str, &str)] = &[("api_keys", "access", "standard"), ("titles", "poster", ""), ("titles", "run", "")];
+const ADDED: &[(&str, &str, &str)] =
+    &[("api_keys", "access", "standard"), ("titles", "poster", ""), ("titles", "run", ""), ("outgoing", "weekly", ""), ("outgoing", "due", "0"), ("outgoing", "look", "card")];
 
 fn bind<'q>(mut q: sqlx::query::Query<'q, Any, sqlx::any::AnyArguments>, args: &[Val]) -> sqlx::query::Query<'q, Any, sqlx::any::AnyArguments> {
     for a in args {

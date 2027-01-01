@@ -21,11 +21,13 @@ mod model;
 mod notion;
 mod outgoing;
 mod pages;
+mod paint;
 mod pictures;
 mod refresh;
 mod requests;
 mod run;
 mod store;
+mod suggest;
 mod sync;
 mod tmdb;
 mod tracker;
@@ -220,6 +222,8 @@ fn router(app: Arc<App>) -> Router {
         .route("/picture/{id}", get(pictures::show))
         .route("/updates", get(refresh::updates).post(refresh::decide))
         .route("/requests", get(requests::show).post(requests::change))
+        .route("/suggest", get(suggest::search).post(suggest::send))
+        .route("/suggest/{kind}/{id}", get(suggest::choose))
         .route("/title/{id}", get(board::title).post(board::remove))
         .route("/title/{id}/details", get(board::details))
         .route("/title/{id}/edit", post(edit::save))
@@ -323,6 +327,7 @@ async fn run() -> Result<(), String> {
     let say = |e: Fail| format!("{} ({})", e.message, e.detail);
     app.find_titles().await.map_err(say)?;
     app.load_brand().await.map_err(say)?;
+    app.load_suggesting().await.map_err(say)?;
     app.gather_logos().await.unwrap_or_else(|f| f.log());
     tokio::spawn(refresh::keep_up(app.clone()));
     tokio::spawn(sync::keep_in_step(app.clone()));

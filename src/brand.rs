@@ -72,6 +72,17 @@ pub struct Brand {
     version: String,
 }
 
+/// The colors of a card, as red, green and blue.
+pub struct Shades {
+    pub base: [u8; 3],
+    pub ink: [u8; 3],
+    pub gentle: [u8; 3],
+    pub deep: [u8; 3],
+    /// Behind a title that has yet to start.
+    pub later: [u8; 3],
+    pub tag: [u8; 3],
+}
+
 /// Shared by the whole program, because pages are also made where there is no access to the app, such as for errors.
 static CURRENT: LazyLock<RwLock<Arc<Brand>>> = LazyLock::new(|| RwLock::new(Arc::new(Brand::new(Look::default(), None, None))));
 
@@ -100,6 +111,23 @@ impl Brand {
         match image {
             Image::Logo => self.logo.is_some(),
             Image::Icon => self.icon.is_some(),
+        }
+    }
+
+    /// The shades `app.css` works out from the theme, for what is drawn outside a browser.
+    pub fn shades(&self) -> Shades {
+        let (base, ink) = (self.theme.background.lab(), self.theme.text.lab());
+        let rise = if self.theme.dark() { 1.0 } else { -0.5 };
+        let shade = |up: f32, tint: f32| Color::from_lab([base[0] + up * rise, base[1] * tint, base[2] * tint]);
+        let gentle = Color::from_lab([0, 1, 2].map(|i| ink[i] * 0.86 + base[i] * 0.14));
+        let bytes = |c: Color| [c.0, c.1, c.2];
+        Shades {
+            base: bytes(self.theme.background),
+            ink: bytes(self.theme.text),
+            gentle: bytes(gentle),
+            deep: bytes(shade(-0.018, 1.0)),
+            later: bytes(shade(0.077, 1.1)),
+            tag: bytes(shade(0.13, 1.2)),
         }
     }
 
@@ -145,6 +173,14 @@ const CSS: &str = "text/css; charset=utf-8";
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Color(u8, u8, u8);
 
+/// How much light a part of a color stands for, from 0 to 1.
+fn linear(v: u8) -> f32 {
+    match f32::from(v) / 255.0 {
+        v if v <= 0.04045 => v / 12.92,
+        v => ((v + 0.055) / 1.055).powf(2.4),
+    }
+}
+
 const LIGHT_TEXT: Color = Color(0xe9, 0xef, 0xef);
 const DARK_TEXT: Color = Color(0x1a, 0x1d, 0x1e);
 
@@ -156,13 +192,33 @@ impl Color {
         Some(Self(r, g, b))
     }
 
+    /// The color in Oklab, where equal steps look equal. The constants are those of the CSS standard.
+    fn lab(self) -> [f32; 3] {
+        let [r, g, b] = [self.0, self.1, self.2].map(linear);
+        let l = (0.412_221_46 * r + 0.536_332_55 * g + 0.051_445_995 * b).cbrt();
+        let m = (0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b).cbrt();
+        let s = (0.088_302_46 * r + 0.281_718_85 * g + 0.629_978_7 * b).cbrt();
+        [0.210_454_26 * l + 0.793_617_8 * m - 0.004_072_047 * s, 1.977_998_5 * l - 2.428_592_2 * m + 0.450_593_7 * s, 0.025_904_037 * l + 0.782_771_77 * m - 0.808_675_77 * s]
+    }
+
+    fn from_lab([l, a, b]: [f32; 3]) -> Self {
+        let long = (l + 0.396_337_78 * a + 0.215_803_76 * b).powi(3);
+        let mid = (l - 0.105_561_346 * a - 0.063_854_17 * b).powi(3);
+        let short = (l - 0.089_484_18 * a - 1.291_485_5 * b).powi(3);
+        let byte = |v: f32| {
+            let v = if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
+            (v.clamp(0.0, 1.0) * 255.0).round() as u8
+        };
+        Self(
+            byte(4.076_741_7 * long - 3.307_711_6 * mid + 0.230_969_94 * short),
+            byte(-1.268_438 * long + 2.609_757_4 * mid - 0.341_319_4 * short),
+            byte(-0.004_196_086_3 * long - 0.703_418_6 * mid + 1.707_614_7 * short),
+        )
+    }
+
     /// Relative luminance, as the web accessibility guidelines define it.
     fn brightness(self) -> f32 {
-        let part = |v: u8| match f32::from(v) / 255.0 {
-            v if v <= 0.04045 => v / 12.92,
-            v => ((v + 0.055) / 1.055).powf(2.4),
-        };
-        0.2126 * part(self.0) + 0.7152 * part(self.1) + 0.0722 * part(self.2)
+        0.2126 * linear(self.0) + 0.7152 * linear(self.1) + 0.0722 * linear(self.2)
     }
 
     /// From 1 for the same color to 21 for black on white.

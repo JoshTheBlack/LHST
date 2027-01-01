@@ -209,7 +209,7 @@ fn openable(size: (u32, u32)) -> bool {
 
 /// Decodes an untrusted image. Size limits stop small files that expand to fill memory, and
 /// SVG is not accepted because it can carry scripts.
-fn read(bytes: &[u8]) -> Res<RgbaImage> {
+pub fn read(bytes: &[u8]) -> Res<RgbaImage> {
     let bad = |_| Fail::bad("That image could not be read. Use a PNG, JPEG or WebP file up to 4096 pixels wide.");
     if dimensions(bytes).is_some_and(|d| !openable(d)) {
         return Err(Fail::bad("That image is too large. Use one of at most 5 megapixels, such as 2200 by 2200."));
@@ -257,23 +257,22 @@ fn jpeg(img: RgbaImage) -> Res<Vec<u8>> {
 }
 
 /// Draws what stands in for missing artwork, for places that can't lay out a page: a poster over a blurred copy of itself, or a logo on a plain color.
-pub fn stand_in(picture: &[u8], poster: bool, back: [u8; 3]) -> Res<Vec<u8>> {
-    const SIZE: (u32, u32) = (780, 439);
+pub fn stand_in(picture: &[u8], poster: bool, back: [u8; 3], size: (u32, u32)) -> Res<Vec<u8>> {
     let img = read(picture)?;
     let (w, h) = img.dimensions();
     let mut out = if poster {
-        let band = (w * SIZE.1 / SIZE.0).clamp(1, h);
+        let band = (w * size.1 / size.0).clamp(1, h);
         // Shrinking it to a few pixels and back is a blur that costs next to nothing.
         let mut tiny = imageops::resize(&*imageops::crop_imm(&img, 0, (h - band) / 2, w, band), 24, 14, imageops::FilterType::Triangle);
         tiny.pixels_mut().for_each(|p| *p = Rgba([0, 1, 2, 3].map(|i| if i == 3 { 255 } else { (p[i] as f32 * 0.55) as u8 })));
-        imageops::resize(&tiny, SIZE.0, SIZE.1, imageops::FilterType::CatmullRom)
+        imageops::resize(&tiny, size.0, size.1, imageops::FilterType::CatmullRom)
     } else {
-        RgbaImage::from_pixel(SIZE.0, SIZE.1, Rgba([back[0], back[1], back[2], 255]))
+        RgbaImage::from_pixel(size.0, size.1, Rgba([back[0], back[1], back[2], 255]))
     };
-    let scale = (if poster { SIZE.1 as f32 } else { 200.0 } / h as f32).min(SIZE.0 as f32 / w as f32);
+    let scale = (if poster { size.1 as f32 } else { 200.0 } / h as f32).min(size.0 as f32 / w as f32);
     let to = |n: u32| ((n as f32 * scale) as u32).max(1);
     let front = imageops::resize(&img, to(w), to(h), imageops::FilterType::Lanczos3);
-    imageops::overlay(&mut out, &front, (SIZE.0 as i64 - front.width() as i64) / 2, (SIZE.1 as i64 - front.height() as i64) / 2);
+    imageops::overlay(&mut out, &front, (size.0 as i64 - front.width() as i64) / 2, (size.1 as i64 - front.height() as i64) / 2);
     jpeg(out)
 }
 
@@ -297,7 +296,7 @@ fn frame(img: &RgbaImage) -> RgbaImage {
     })
 }
 
-fn encode(img: RgbaImage) -> Res<Vec<u8>> {
+pub fn encode(img: RgbaImage) -> Res<Vec<u8>> {
     let mut out = Cursor::new(vec![]);
     DynamicImage::ImageRgba8(img).write_to(&mut out, ImageFormat::Png).map_err(|e| Fail::new(500, "The logo could not be saved.").detail(e))?;
     Ok(out.into_inner())
@@ -387,7 +386,7 @@ mod tests {
     #[test]
     fn stand_ins_are_as_wide_as_artwork() {
         for (w, h, poster) in [(342, 513, true), (256, 256, false), (2000, 10, true), (10, 2000, true)] {
-            let made = stand_in(&png(w, h, [200, 90, 30, 255]), poster, [1, 2, 3]).unwrap();
+            let made = stand_in(&png(w, h, [200, 90, 30, 255]), poster, [1, 2, 3], (780, 439)).unwrap();
             assert_eq!(dimensions(&made), Some((780, 439)), "{w} by {h}");
         }
     }

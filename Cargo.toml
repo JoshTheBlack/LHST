@@ -9,6 +9,7 @@ publish = false
 dev-login = []
 
 [dependencies]
+ab_glyph_rasterizer = "0.1"
 aws-lc-rs = "1.20.0"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "form", "json", "query", "multipart"] }
 base64 = "0.23.1"
@@ -23,6 +24,7 @@ sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio
 tokio = { version = "1.54.2", default-features = false, features = ["rt", "net", "signal", "sync", "time", "macros"] }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt", "env-filter"] }
+ttf-parser = { version = "0.25", default-features = false, features = ["std", "opentype-layout"] }
 url = "2.5.9"
 utoipa = "6.0.0"
 utoipa-axum = "0.3.0"

@@ -1,4 +1,4 @@
-//! Titles other apps have asked for, waiting for an editor to add or dismiss them.
+//! Titles that visitors and other apps have asked for, waiting for an editor to add or dismiss them.
 //!
 //! A request never changes a tracker. Everything in one was written by a stranger, so it is cut to a
 //! sensible length and only ever shown as text.
@@ -14,7 +14,7 @@ use crate::{
     outgoing::Event,
     pages::{page, poster},
     store::Title,
-    tmdb::{self, Item, Kind, is_image_path, s, season_number},
+    tmdb::{self, Hit, Item, Kind, is_image_path, s, season_number},
     tracker::{Content, NewEntry, text_in, web_link},
     vals,
 };
@@ -104,7 +104,7 @@ pub struct Wish {
     pub link: Option<String>,
     /// Who asked for it.
     pub people: Vec<String>,
-    /// The names of the webhooks it came through.
+    /// The names of the webhooks it came through, or the page it was suggested on.
     pub through: Vec<String>,
 }
 
@@ -159,7 +159,7 @@ impl Key {
 }
 
 /// A value as one line of plain text, or nothing.
-fn line(v: &Value, most: usize) -> Option<String> {
+pub fn line(v: &Value, most: usize) -> Option<String> {
     let v = match v {
         Value::String(v) => v.clone(),
         // Some titles are numbers.
@@ -215,6 +215,12 @@ pub fn read(body: &[u8]) -> Res<Option<Wish>> {
 }
 
 impl Wish {
+    /// One that TMDB will say the rest about.
+    pub fn of(kind: Kind, id: u64, season: Option<u32>, person: Option<String>) -> Self {
+        let people = person.into_iter().collect();
+        Self { title: String::new(), kind, tmdb_id: Some(id), season, year: None, starts: None, network: None, overview: None, poster: None, link: None, people, through: vec![] }
+    }
+
     fn key(&self) -> Key {
         Key::new(self.kind, self.tmdb_id, &self.title, self.season, self.year)
     }
@@ -298,6 +304,28 @@ impl App {
 
     async fn sorted_requests(&self) -> Res<(Vec<Asked>, Vec<Asked>)> {
         Ok(self.all_requests().await?.into_iter().partition(|r| r.dismissed == 0))
+    }
+
+    /// Notes which of these are on a tracker, by name too, as titles that came from Notion may not have TMDB's number.
+    pub async fn mark_listed(&self, hits: &mut [Hit]) -> Res<()> {
+        if !self.own() {
+            // Reading Notion for every visitor's search would use up the requests that editors need.
+            return self.mark_added(hits).await;
+        }
+        let listed = self.listed().await?;
+        for h in hits {
+            let key = Key::new(h.kind, Some(h.tmdb_id), &h.title, None, h.year.parse().ok());
+            let mut seasons: Vec<u32> = listed.iter().filter(|t| key.same_title(t)).map(|t| t.season.unwrap_or(0)).collect();
+            seasons.sort();
+            seasons.dedup();
+            h.added = seasons.into_iter().map(|n| if n == 0 { "Movie".into() } else { format!("S{n:02}") }).collect();
+        }
+        Ok(())
+    }
+
+    /// How many of those waiting came this way.
+    pub async fn waiting_through(&self, way: &str) -> Res<usize> {
+        Ok(self.sorted_requests().await?.0.iter().filter(|r| r.wish.through.iter().any(|t| t == way)).count())
     }
 
     pub async fn request(&self, id: &str) -> Res<Option<Wish>> {
@@ -468,7 +496,7 @@ impl App {
 }
 
 impl Wish {
-    fn fill_in(&mut self, d: &Value, season: &Value) {
+    pub fn fill_in(&mut self, d: &Value, season: &Value) {
         let (name, date) = if self.kind == Kind::Tv { ("name", "first_air_date") } else { ("title", "release_date") };
         // What the number stands for is what gets added, whatever the sender called it.
         if let Some(t) = line(&d[name], 190) {
@@ -540,7 +568,7 @@ pub async fn show(State(app): State<Arc<App>>, Editor(user): Editor) -> Res<Html
         "/requests",
         html! {
             h1 { "Requests" }
-            p .soft { "Titles other apps have asked for. Nothing is on the tracker until you add it, and a title leaves this list once it's saved." }
+            p .soft { "Titles that visitors suggested and other apps asked for. Nothing is on the tracker until you add it, and a title leaves this list once it's saved." }
             @if waiting.is_empty() {
                 p .empty { "Nothing is waiting." @if user.admin { " Another app can send titles here through a " a href="/admin/webhooks" { "webhook" } "." } }
             } @else {

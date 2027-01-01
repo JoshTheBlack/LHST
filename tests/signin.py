@@ -9,7 +9,7 @@ INVITE_FLOW_ID=f10w and INVITE_GROUP_IDS=gr0up.
 Give the app PRIVATE_WEBHOOKS=true as well, because the stand-in for Discord is on this computer.
 The SQL command receives one statement as its last argument; it is used to age sessions.
 """
-import base64, email, hashlib, json, os, re, struct, subprocess, sys, threading, time, uuid, zlib
+import base64, datetime, email, hashlib, json, os, re, struct, subprocess, sys, threading, time, uuid, zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -431,7 +431,7 @@ check("made-up pictures are refused", hand("Fake", cover="/picture/" + "a" * 40)
 hooked = lambda **k: api("POST", "webhooks/outgoing", L, json=k)
 disc, sink = ISS + "/api/webhooks/123456/tok3n", ISS + "/sink"
 check("an outgoing webhook needs a name, an address and events", [hooked(**k).status_code for k in [{"name": "x", "address": sink, "events": []}, {"name": " ", "address": sink, "events": ["added"]}, {"name": "x", "events": ["added"]}, {"name": "x", "address": "ftp://x", "events": ["added"]}, {"name": "x", "address": "https://discord.com/channels/1/2", "events": ["added"]}]] == [400] * 5)
-d1 = hooked(name="Public " + evil, address=disc, events=["added", "edited", "updated"], messages={"added": "<@&777> New: {title}"}).json()["id"]
+d1 = hooked(name="Public " + evil, address=disc, events=["added", "edited", "updated"], messages={"added": "<@&777> New: {title}"}, look="discord").json()["id"]
 j1 = hooked(name="Team", address=sink, events=["added", "edited", "updated", "update_pending", "request"]).json()["id"]
 gone_hook = hooked(name="Gone", address=ISS + "/sink/gone", events=["added"]).json()["id"]; answers["/sink/gone"] = 404
 down = hooked(name="Down", address=ISS + "/sink/down", events=["added"]).json()["id"]; answers["/sink/down"] = 503
@@ -463,6 +463,38 @@ api("PUT", "page", L, json=[{"what": "@artwork"}, {"what": "@title"}]); check("a
 extra += told + [undone]
 for p in extra: api("DELETE", "entries/" + p, L); api("DELETE", "trash/" + p)
 for x in queue(): api("DELETE", "requests/" + x["id"], L)
+
+# Once a week, and the card as a picture
+had = {x["id"] for x in api("GET", "trackers", L).json()}; zone = datetime.timezone(datetime.timedelta(hours=-5)); start = datetime.datetime.now(zone).date()
+def begins(title, days): return api("POST", "entries", L, json={"kind": "tv", "tracker": api("GET", "trackers", L).json()[0]["id"], "values": {"Title": title, "Category": "Television", "Season": "S02", "Air Dates": {"start": str(start + datetime.timedelta(days)), "end": str(start + datetime.timedelta(days + 20))}}}).json()["page_id"]
+soon = [begins("Second *soon*", 3), begins("First soon", 1), begins("Too late", 9), begins("Too early", -3)]; seen = len(posted)
+wd, wj = [hooked(name=n, address=ISS + a, events=["this_week"], weekly={"day": "thursday", "time": "18:30"}).json()["id"] for n, a in [("Week", "/api/webhooks/777777/week"), ("Week too", "/sink/week")]]
+check("a weekly message needs a real time", [hooked(name="x", address=sink, events=["this_week"], weekly=w).status_code for w in [{"day": "monday", "time": "25:00"}, {"day": "someday", "time": "09:00"}]] == [400, 422] and next(h for h in api("GET", "webhooks/outgoing", L).json() if h["id"] == wd)["weekly"] == {"day": "thursday", "time": "18:30"})
+check("its day and time can be set on the page", post(e, "/admin/webhooks", csrf=te, do="out-change", id=wd, name="Week", address="", event="this_week", day="friday", time="07:15", look="card").status_code == 200 and 'value="friday" selected' in e.get(APP + "/admin/webhooks").text)
+time.sleep(2); check("it waits for its time", len(posted) == seen)
+sql(f"UPDATE outgoing SET due = '{int(time.time()) - 5}' WHERE events LIKE '%this_week%'"); hooked(name="Ring", address=sink, events=["added"])
+for _ in range(20):
+    if len(posted) >= seen + 4: break
+    time.sleep(1)
+time.sleep(2); wk, wl = say("/api/webhooks/777777/week"), say("/sink/week")
+check("the week's titles come as one list and then a card each", len(wk) == 3 and len(wl) == 1 and wk[0][1]["content"].startswith("Starting this week\n- ") and 0 < wk[0][1]["content"].find("First soon") < wk[0][1]["content"].find("Second \\*soon\\*") and "Too " not in wk[0][1]["content"] and not wk[0][2] and "First soon" in wk[1][1]["content"] and "Second" in wk[2][1]["content"])
+png = wk[1][2].get("files[0]", b""); check("a card is a picture that links to the title", png[:4] == b"\x89PNG" and struct.unpack(">I", png[16:20])[0] == 680 and wk[1][1]["content"] == f"[**First soon**](<{APP}/title/{soon[1]}>)" and wk[1][1]["flags"] == 4096 and "embeds" not in wk[1][1] and wk[1][1]["attachments"][0]["description"].startswith("First soon"))
+check("other apps get the week in one message", [t["title"] for t in wl[0][1]["titles"]] == ["First soon", "Second *soon*"] and wl[0][1]["event"] == "this_week" and wl[0][1]["from"] == str(start))
+check("the week can be sent at once", api("POST", f"webhooks/outgoing/{wj}/this-week", L).status_code == 204 and len(say("/sink/week")) == 2)
+for h in api("GET", "webhooks/outgoing", L).json(): api("DELETE", "webhooks/outgoing/" + h["id"], L)
+for p in soon: api("DELETE", "entries/" + p, L); api("DELETE", "trash/" + p)
+# A title that runs into the next year makes that year's tracker.
+for x in api("GET", "trackers", L).json(): x["id"] in had or api("DELETE", "trackers/" + x["id"], L)
+
+# Suggestions from visitors
+def suggest(ip, **k): return requests.post(APP + "/suggest", data={"kind": "tv", "id": "5", "season": "1", "name": "Sam", **k.pop("data", {})}, headers={"X-Forwarded-For": ip, **k}, allow_redirects=False)
+check("visitors can suggest titles", "Suggest a title" in requests.get(APP + "/").text and requests.get(APP + "/suggest").status_code == 200 and "Suggest a title" in e.get(APP + "/suggest").text)
+check("but not from another site", suggest("203.0.112.1", **{"Sec-Fetch-Site": "cross-site"}).status_code == 403 and suggest("203.0.112.1", data={"kind": "person"}).status_code == 404 and suggest("203.0.112.1", data={"season": "x"}).status_code == 400)
+r = [suggest("203.0.112.2") for _ in range(11)]; check("nor without end", all(x.status_code != 429 for x in r[:10]) and r[10].status_code == 429 and int(r[10].headers["Retry-After"]) > 60 and suggest("203.0.112.3").status_code != 429)
+check("only administrators can turn suggestions off", post(e, "/admin/settings", csrf=te, do="suggestions", value="no").status_code == 403 and post(a, "/admin/settings", csrf=t, do="suggestions", value="no").status_code == 303 and api("GET", "settings").json()["suggestions"] is False)
+check("then there's nothing to see or send", "Suggest a title" not in requests.get(APP + "/").text and requests.get(APP + "/suggest").status_code == 404 and requests.get(APP + "/suggest/tv/5").status_code == 404 and suggest("203.0.112.4").status_code == 404)
+check("and they can be turned on again", api("PUT", "settings/suggestions", json={"value": "yes"}).status_code == 204 and requests.get(APP + "/suggest").status_code == 200 and api("PUT", "settings/suggestions", json={"value": "maybe"}).status_code == 404)
+check("suggesting over the API needs a key", requests.post(APP + "/api/v1/requests", json={"kind": "tv", "tmdb_id": 5}).status_code == 401)
 
 # Notion stays available as the way back
 check("no way back without a key", api("PUT", "titles-in", json={"in_app": False}).status_code == 400)

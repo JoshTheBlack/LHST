@@ -17,6 +17,7 @@ use crate::{
 use axum::{
     body::to_bytes,
     extract::{ConnectInfo, Request, State},
+    http::{Extensions, HeaderMap},
     response::{Html, IntoResponse, Redirect, Response},
 };
 use maud::html;
@@ -114,7 +115,7 @@ impl App {
 
     /// Takes in what another app posted to `/hooks/{secret}`.
     pub async fn received(&self, secret: Option<&str>, req: Request) -> Res<Outcome> {
-        self.allow(&format!("from {}", caller(&req)))?;
+        self.allow(&format!("from {}", caller(req.headers(), req.extensions())))?;
         // Before the body is looked at, so that an address that doesn't work gets the same answer whatever is sent to it.
         let found = match secret {
             Some(s) => self.db().row("SELECT id, name, may FROM webhooks WHERE hash = ? AND paused = 0", vals![crypto::hash(s)]).await?,
@@ -135,9 +136,9 @@ impl App {
 
 /// Who a request came from, for the limit. Only the last address in the header was written by the proxy in front of
 /// the app. The ones before it are whatever the sender claimed.
-fn caller(req: &Request) -> String {
-    let told = req.headers().get_all("x-forwarded-for").iter().next_back().and_then(|v| v.to_str().ok()?.rsplit(',').next()?.trim().parse::<IpAddr>().ok());
-    let ip = told.or_else(|| req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip()));
+pub fn caller(headers: &HeaderMap, more: &Extensions) -> String {
+    let told = headers.get_all("x-forwarded-for").iter().next_back().and_then(|v| v.to_str().ok()?.rsplit(',').next()?.trim().parse::<IpAddr>().ok());
+    let ip = told.or_else(|| more.get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip()));
     match ip.map(|ip| ip.to_canonical()) {
         // One household or server usually has all the addresses that begin the same.
         Some(IpAddr::V6(ip)) => format!("{:x?}", &ip.segments()[..4]),
@@ -235,7 +236,7 @@ mod tests {
             }
             let mut r = r.body(Body::empty()).unwrap();
             r.extensions_mut().insert(ConnectInfo(SocketAddr::from(([10, 0, 0, 9], 5))));
-            caller(&r)
+            caller(r.headers(), r.extensions())
         };
         assert_eq!(from(&[]), "10.0.0.9");
         assert_eq!(from(&["1.2.3.4, 5.6.7.8"]), "5.6.7.8");

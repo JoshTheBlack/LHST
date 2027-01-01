@@ -238,6 +238,7 @@ impl App {
         let (name, label) = match name {
             "notion_token" => ("notion_token", "Notion"),
             "browse_public" if matches!(value, "yes" | "no") => ("browse_public", "public Browse"),
+            "suggestions" if matches!(value, "yes" | "no") => ("suggestions", "suggestions"),
             "tmdb_key" => ("tmdb_key", "TMDB"),
             _ => return Err(Fail::new(404, "There is no such setting.")),
         };
@@ -245,7 +246,10 @@ impl App {
             return Err(Fail::bad("That key can't be saved."));
         }
         self.save_setting(name, value).await?;
-        self.record(&by.name, &format!("Changed the {label} {}", if name == "browse_public" { "setting" } else { "key" })).await;
+        self.record(&by.name, &format!("Changed the {label} {}", if matches!(name, "browse_public" | "suggestions") { "setting" } else { "key" })).await;
+        if name == "suggestions" {
+            self.load_suggesting().await?;
+        }
         Ok(())
     }
 
@@ -858,6 +862,14 @@ pub async fn settings(State(app): AppState, a: Admin) -> Res<Html<String>> {
                         label .field { span { "Who can open Browse" } select name="value" { option value="yes" { "Everyone" } option value="no" selected[!public] { "Only people who sign in" } } }
                         button name="do" value="browse_public" { "Save" }
                     }
+                    form .inline method="post" {
+                        (csrf(&a.0))
+                        label .field { span { "Suggest a title" }
+                            select name="value" { option value="yes" { "On" } option value="no" selected[!crate::suggest::is_open()] { "Off" } }
+                            em .hint { "Lets everyone who can open Browse suggest titles. They wait under " a href="/requests" { "Requests" } " until an editor decides." }
+                        }
+                        button name="do" value="suggestions" { "Save" }
+                    }
                 @if app.own() {
                     p .soft { "Single fields can be hidden from visitors under " a href="/admin/layout/fields" { "Layout" } "." }
                 } @else { p { "Visitors see every field, up to a few minutes behind Notion. Hiding fields, Layout and TMDB updates start working once titles are kept in this app. Notion can stay in use: changes go both ways until you turn it off." } }
@@ -929,7 +941,7 @@ pub async fn change_settings(State(app): AppState, s: Submitted) -> Res<Response
             app.record(&s.user.name, &format!("Moved {n} pictures {}", if way == "pictures-out" { "to S3 storage" } else { "into the database" })).await;
             return Ok(Redirect::to("/admin/settings").into_response());
         }
-        name @ ("notion_token" | "tmdb_key" | "browse_public") => {
+        name @ ("notion_token" | "tmdb_key" | "browse_public" | "suggestions") => {
             app.change_setting(&s.user, name, s.form.get("value")).await?;
             return Ok(Redirect::to("/admin/settings").into_response());
         }

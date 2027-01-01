@@ -186,7 +186,7 @@ pub fn public_page(title: &str, ways: &Ways, body: Markup) -> Html<String> {
             header .top {
                 (home_link())
                 nav aria-label="Years" { @if ways.years.len() > 1 { @for (to, name, here) in &ways.years { a href=(to) aria-current=[here.then_some("true")] { (name) } } } }
-                a .button href="/login" { "Sign in" }
+                span .ask { @if crate::suggest::is_open() { a href="/suggest" { "Suggest a title" } } a .button href="/login" { "Sign in" } }
             }
             (ways.strip(true))
             main #main { (body) }

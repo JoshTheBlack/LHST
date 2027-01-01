@@ -9,12 +9,13 @@ use crate::{
     board::for_visitor,
     brand,
     crypto::{hash, id as new_id},
-    dates::long,
+    dates::{day, eastern, long, today},
     db::{int, json, parsed, text},
     error::{Fail, Res, Why},
     logos::{self, Logo},
-    model::{Cell, Icon},
+    model::{Cell, Icon, Tag},
     pages::csrf,
+    paint,
     pictures::{id_in, leads_inside, mime_of},
     refresh::MATCH,
     requests::moment,
@@ -24,6 +25,7 @@ use crate::{
     vals,
     view::words,
 };
+use jiff::civil::{Date, Time};
 use maud::{Html as Markup, html};
 use reqwest::multipart::{Form, Part};
 use serde::{Deserialize, Serialize};
@@ -45,6 +47,10 @@ const PATIENCE: i64 = 86400;
 const ROOM: usize = 500;
 /// The largest picture sent along. Discord refuses more than 10 MB.
 const LARGEST: usize = 8 << 20;
+/// The most cards that follow a week's list.
+const CARDS: usize = 15;
+/// Discord's mark for a message that makes no sound.
+const QUIET: u32 = 1 << 12;
 
 /// Something other apps can be told about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, ToSchema)]
@@ -52,6 +58,8 @@ const LARGEST: usize = 8 << 20;
 pub enum Event {
     /// A title was added to a tracker.
     Added,
+    /// Once a week, with the titles that start in the seven days from then on.
+    ThisWeek,
     /// TMDB has an update for a title, which waits for an editor.
     UpdatePending,
     /// An editor accepted an update from TMDB.
@@ -69,8 +77,9 @@ struct Kinds {
     message: &'static str,
 }
 
-const EVENTS: [Kinds; 5] = [
+const EVENTS: [Kinds; 6] = [
     Kinds { event: Event::Added, name: "added", label: "A title is added to the tracker", message: "New on {tracker}" },
+    Kinds { event: Event::ThisWeek, name: "this_week", label: "Once a week: what starts in the next seven days", message: "Starting this week" },
     Kinds { event: Event::Updated, name: "updated", label: "An update from TMDB is accepted", message: "Updated on {tracker}" },
     Kinds { event: Event::Edited, name: "edited", label: "Someone edits a title", message: "Edited on {tracker}" },
     Kinds { event: Event::UpdatePending, name: "update_pending", label: "An update is waiting for an editor", message: "An update is waiting for {title}" },
@@ -81,6 +90,73 @@ impl Event {
     fn about(self) -> &'static Kinds {
         EVENTS.iter().find(|k| k.event == self).unwrap_or(&EVENTS[0])
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Day {
+    #[default]
+    Monday,
+    Tuesday,
+    Wednesday,
+    Thursday,
+    Friday,
+    Saturday,
+    Sunday,
+}
+
+const DAYS: [(Day, &str); 7] = [
+    (Day::Monday, "Monday"),
+    (Day::Tuesday, "Tuesday"),
+    (Day::Wednesday, "Wednesday"),
+    (Day::Thursday, "Thursday"),
+    (Day::Friday, "Friday"),
+    (Day::Saturday, "Saturday"),
+    (Day::Sunday, "Sunday"),
+];
+
+/// When the weekly message goes out, in US Eastern time.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct Weekly {
+    pub day: Day,
+    /// Hours and minutes, as in `09:00`.
+    #[schema(example = "09:00")]
+    pub time: String,
+}
+
+impl Default for Weekly {
+    fn default() -> Self {
+        Self { day: Day::Monday, time: "09:00".into() }
+    }
+}
+
+impl Weekly {
+    fn at(&self) -> Option<Time> {
+        self.time.parse().ok()
+    }
+
+    /// The first time after this moment. Worked out from the date, so that it stays at the same hour when the clocks change.
+    fn next(&self, after: i64) -> Option<i64> {
+        let zone = eastern();
+        let first = zone.to_datetime(jiff::Timestamp::from_second(after).ok()?).date();
+        (0..8).find_map(|n| {
+            let date = first.saturating_add(jiff::Span::new().days(n));
+            let right = DAYS[date.weekday().to_monday_zero_offset() as usize].0 == self.day;
+            let then = zone.to_timestamp(date.to_datetime(self.at()?)).ok()?.as_second();
+            (right && then > after).then_some(then)
+        })
+    }
+}
+
+/// How a title is shown in Discord.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Look {
+    /// As a picture of its card on the tracker.
+    #[default]
+    Card,
+    /// In Discord's own layout, as text that can be selected and searched.
+    Discord,
 }
 
 /// An app that gets told. Its address is a secret, so only where it leads is ever shown.
@@ -96,7 +172,13 @@ pub struct Outgoing {
     pub events: Vec<Event>,
     /// Texts to use instead of the usual ones.
     pub messages: BTreeMap<Event, String>,
+    pub look: Look,
+    /// When the weekly message goes out, for webhooks that send it.
+    pub weekly: Weekly,
     pub paused: bool,
+    /// When the next weekly message goes out, or 0.
+    #[serde(skip)]
+    pub due: i64,
     /// Why the last message didn't arrive, if it didn't.
     pub problem: Option<String>,
     #[serde(skip)]
@@ -115,6 +197,10 @@ pub struct Settings {
     pub events: Option<Vec<Event>>,
     /// Texts to use instead of the usual ones, by event. They can contain {title}, {season}, {tracker}, {person}, {app} and {link}.
     pub messages: Option<BTreeMap<Event, String>>,
+    /// How titles are shown, which matters to Discord only.
+    pub look: Option<Look>,
+    /// When `this_week` goes out.
+    pub weekly: Option<Weekly>,
     pub paused: Option<bool>,
 }
 
@@ -124,6 +210,12 @@ enum Picture {
     /// On the open web, where Discord can get it.
     Link(String),
     File(Vec<u8>),
+}
+
+/// What goes out: plain JSON, or a form with pictures for Discord.
+enum Body {
+    Json(Value),
+    Form(Form),
 }
 
 /// Everything a message can have in it, in the order of the card on Browse.
@@ -141,6 +233,8 @@ struct Card {
     network: String,
     overview: String,
     lines: Vec<(String, Cell)>,
+    /// How many of those come before the title.
+    title_at: usize,
     /// A field, what it is now and what TMDB says.
     updates: Vec<(String, String, String)>,
     /// A picture's address on this site or the web.
@@ -228,6 +322,18 @@ fn mentions(template: &str) -> Value {
     json!({"parse": if everyone { vec!["everyone"] } else { vec![] }, "roles": ids("<@&"), "users": ids("<@")})
 }
 
+/// A message for Discord. Each file has its name and what to read out to those who can't see it.
+fn form(mut body: Value, files: Vec<(String, String, Vec<u8>)>) -> Form {
+    body["attachments"] = files.iter().enumerate().map(|(i, (name, about, _))| json!({"id": i, "filename": name, "description": cut(about, 1000)})).collect();
+    let start = Form::new().text("payload_json", body.to_string());
+    files.into_iter().enumerate().fold(start, |f, (i, (name, _, bytes))| f.part(format!("files[{i}]"), Part::bytes(bytes).file_name(name)))
+}
+
+/// A row's key in the queue, which is the same for the same thing.
+fn row_key(hook: &str, event: Event, about: &str) -> String {
+    hash(&format!("{hook}\0{}\0{about}", event.about().name))
+}
+
 fn color(hex: &str) -> u32 {
     u32::from_str_radix(hex.trim_start_matches('#'), 16).unwrap_or(0)
 }
@@ -259,6 +365,28 @@ impl Card {
             "link" => self.link.clone(),
             _ => return None,
         })
+    }
+
+    /// The title, leading to its page. The link is in brackets so that Discord doesn't add a preview of the page.
+    fn linked(&self) -> String {
+        format!("[**{}**](<{}>)", if self.title.is_empty() { "Unnamed".into() } else { plain(&cut(&self.title, 200)) }, self.link)
+    }
+
+    /// What goes under the message's text when the card itself is a picture.
+    fn below(&self, app: &App) -> String {
+        let blank = |v: &str| if v.is_empty() { "Blank".to_string() } else { plain(&cut(v, 90)) };
+        let changes = self
+            .updates
+            .iter()
+            .take(6)
+            .map(|(n, now, new)| format!("\n- {}: {}", plain(n), if n == MATCH { plain(&cut(new, 180)) } else { format!("{} → **{}**", blank(now), blank(new)) }));
+        let decide = if self.updates.is_empty() { String::new() } else { format!("\n[Decide under Updates](<{}>)", app.cfg.link("/updates")) };
+        self.linked() + &changes.collect::<String>() + &decide
+    }
+
+    /// The card in words, for those who can't see it.
+    fn spoken(&self) -> String {
+        std::iter::once(self.title.clone()).chain(self.lines.iter().map(|(_, c)| words(c))).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n")
     }
 
     /// The card as a Discord embed. An embed always has its picture at the bottom.
@@ -305,9 +433,19 @@ impl Card {
     }
 }
 
+impl Outgoing {
+    /// The text for an event.
+    fn template(&self, event: Event) -> &str {
+        self.messages.get(&event).map_or(event.about().message, |m| m)
+    }
+}
+
 impl App {
     pub async fn outgoing(&self) -> Res<Vec<Outgoing>> {
-        let rows = self.db().rows("SELECT id, name, url, events, messages, paused, made_by, created, used, problem FROM outgoing ORDER BY created DESC, id", &[]).await?;
+        let rows = self
+            .db()
+            .rows("SELECT id, name, url, events, messages, paused, made_by, created, used, problem, weekly, due, look FROM outgoing ORDER BY created DESC, id", &[])
+            .await?;
         let read = |r| {
             // Missing if APP_KEY was changed, and then it can only be entered again.
             let u = self.vault.open("outgoing", &text(r, "url")).and_then(|u| Url::parse(&u).ok());
@@ -319,6 +457,9 @@ impl App {
                 discord: u.as_ref().is_some_and(is_discord),
                 events: parsed(&text(r, "events")),
                 messages: parsed(&text(r, "messages")),
+                look: if text(r, "look") == "discord" { Look::Discord } else { Look::Card },
+                weekly: parsed(&text(r, "weekly")),
+                due: text(r, "due").parse().unwrap_or(0),
                 paused: int(r, "paused") != 0,
                 problem: Some(text(r, "problem")).filter(|p| !p.is_empty()),
                 created: int(r, "created"),
@@ -371,20 +512,32 @@ impl App {
         if let Some(a) = address {
             self.check_address(a)?;
         }
+        let look = s.look.or(old.as_ref().map(|o| o.look)).unwrap_or_default();
+        let mut weekly = s.weekly.or(old.as_ref().map(|o| o.weekly.clone())).unwrap_or_default();
+        let due = weekly.at().and_then(|_| weekly.next(now())).ok_or_else(|| Fail::bad("Enter the time as hours and minutes, such as 09:00."))?;
+        weekly.time = weekly.at().map_or(weekly.time, |t| t.strftime("%H:%M").to_string());
+        let due = if events.contains(&Event::ThisWeek) { due } else { 0 };
+        let looks = if look == Look::Card { "card" } else { "discord" };
         let paused = s.paused.unwrap_or(old.as_ref().is_some_and(|o| o.paused));
         let db = self.db();
         let Some(old) = old else {
             let sealed = self.vault.seal("outgoing", address.ok_or_else(|| Fail::bad("Enter the address to send to."))?);
             let id = new_id();
             db.run(
-                "INSERT INTO outgoing (id, name, url, events, messages, paused, made_by, created, used, problem) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, '')",
-                vals![&id, &name, sealed, json(&events), json(&messages), i64::from(paused), by.name.chars().take(190).collect::<String>(), now()],
+                "INSERT INTO outgoing (id, name, url, events, messages, paused, made_by, created, weekly, due, look, used, problem) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '')",
+                vals![&id, &name, sealed, json(&events), json(&messages), i64::from(paused), by.name.chars().take(190).collect::<String>(), now(), json(&weekly), due.to_string(), looks],
             )
             .await?;
+            self.told.notify_one();
             self.record(&by.name, &format!("Created the outgoing webhook “{name}”")).await;
             return Ok(id);
         };
-        db.run("UPDATE outgoing SET name = ?, events = ?, messages = ?, paused = ? WHERE id = ?", vals![&name, json(&events), json(&messages), i64::from(paused), &old.id]).await?;
+        db.run(
+            "UPDATE outgoing SET name = ?, events = ?, messages = ?, paused = ?, weekly = ?, due = ?, look = ? WHERE id = ?",
+            vals![&name, json(&events), json(&messages), i64::from(paused), json(&weekly), due.to_string(), looks, &old.id],
+        )
+        .await?;
+        self.told.notify_one();
         if let Some(a) = address {
             db.run("UPDATE outgoing SET url = ?, problem = '' WHERE id = ?", vals![self.vault.seal("outgoing", a), &old.id]).await?;
         }
@@ -394,7 +547,7 @@ impl App {
             db.run("UPDATE outgoing SET problem = '' WHERE id = ?", vals![&old.id]).await?;
             self.record(&by.name, &format!("{} the outgoing webhook “{name}”", if paused { "Paused" } else { "Resumed" })).await;
         }
-        if address.is_some() || name != old.name || events != old.events || messages != old.messages {
+        if address.is_some() || name != old.name || events != old.events || messages != old.messages || weekly != old.weekly || look != old.look {
             self.record(&by.name, &format!("Changed the outgoing webhook “{name}”")).await;
         }
         Ok(old.id)
@@ -424,7 +577,7 @@ impl App {
             }
             let hook = text(&r, "id");
             // The same thing twice in a short time is one message, which then shows how it turned out.
-            let key = |e: Event| hash(&format!("{hook}\0{}\0{about}", e.about().name));
+            let key = |e: Event| row_key(&hook, e, about);
             let waiting = db.rows("SELECT id FROM outbox WHERE hook = ?", vals![&hook]).await?;
             let waits = |e: Event| waiting.iter().any(|w| text(w, "id") == key(e));
             if waiting.len() >= ROOM || (matches!(event, Event::Updated | Event::Edited) && waits(Event::Added)) {
@@ -445,10 +598,129 @@ impl App {
         Ok(())
     }
 
+    /// The titles that start in the seven days from this date on, earliest first. Those filed under TBD don't count, because their date isn't settled.
+    async fn starting(&self, from: Date) -> Res<Vec<String>> {
+        let end = from.saturating_add(jiff::Span::new().days(7));
+        let mut found = BTreeMap::new();
+        for t in self.trackers().await? {
+            for e in self.entries(&t.source).await?.iter() {
+                let settled = !matches!(e.cell("Quarter"), Some(Cell::Tags(t)) if t.iter().any(|t| t.name == "TBD"));
+                if settled && day(&e.row.start).is_some_and(|d| d >= from && d < end) {
+                    // In Notion, a title that runs into another year is listed in both.
+                    found.entry((e.row.start.clone(), e.row.title.clone(), e.row.season.clone())).or_insert(e.row.page_id.clone());
+                }
+            }
+        }
+        Ok(found.into_values().collect())
+    }
+
+    /// Queues a card for each title on a week's list. Only Discord gets those, as the list has everything for other apps.
+    async fn queue_cards(&self, hook: &Outgoing, titles: &[String], time: i64) -> Res<()> {
+        for (i, id) in titles.iter().take(CARDS).enumerate().filter(|_| hook.discord) {
+            let key = row_key(&hook.id, Event::ThisWeek, id);
+            let args = vals![key, &hook.id, Event::ThisWeek.about().name, id, time, time + 1 + i as i64];
+            self.db().claim("INSERT INTO outbox (id, hook, event, about, due, tries, created) VALUES (?, ?, ?, ?, ?, 0, ?)", args).await?;
+        }
+        Ok(())
+    }
+
+    /// Queues the weekly messages whose time has come. Returns when the next one is.
+    async fn queue_weekly(&self, hooks: &[Outgoing]) -> Res<Option<i64>> {
+        let (mut next, time) = (None::<i64>, now());
+        for o in hooks.iter().filter(|o| !o.paused && o.events.contains(&Event::ThisWeek)) {
+            let mut due = o.due;
+            if due <= time {
+                let date = jiff::Timestamp::from_second(due).map(|t| eastern().to_datetime(t).date());
+                // After a long outage it would be about a week that is partly over.
+                if let Some(from) = date.ok().filter(|_| time - due < PATIENCE) {
+                    let titles = self.starting(from).await?;
+                    if !titles.is_empty() {
+                        let about = from.to_string();
+                        let args = vals![row_key(&o.id, Event::ThisWeek, &about), &o.id, Event::ThisWeek.about().name, &about, time, time];
+                        self.db().claim("INSERT INTO outbox (id, hook, event, about, due, tries, created) VALUES (?, ?, ?, ?, ?, 0, ?)", args).await?;
+                        self.queue_cards(o, &titles, time).await?;
+                    }
+                }
+                due = o.weekly.next(time).unwrap_or(time + PATIENCE);
+                // Only now, so that a restart in between leaves it to be done again. Nothing is queued twice. If someone changed the time meanwhile, theirs counts.
+                self.db().run("UPDATE outgoing SET due = ? WHERE id = ? AND due = ?", vals![due.to_string(), &o.id, o.due.to_string()]).await?;
+            }
+            next = Some(next.map_or(due, |n| n.min(due)));
+        }
+        Ok(next)
+    }
+
+    /// The message about a week.
+    async fn week(self: &Arc<Self>, o: &Outgoing, from: Date) -> Res<Option<Body>> {
+        let mut cards = vec![];
+        for id in self.starting(from).await? {
+            cards.extend(self.card(Event::ThisWeek, &id).await?);
+        }
+        if cards.is_empty() {
+            return Ok(None);
+        }
+        let template = o.template(Event::ThisWeek);
+        let about = |n: &str| match n {
+            "title" => Some(cards.iter().map(|c| c.title.as_str()).collect::<Vec<_>>().join(", ")),
+            "app" | "tracker" => Some(brand::current().look.name.clone()),
+            "link" => Some(self.cfg.link("/")),
+            "season" | "person" => Some(String::new()),
+            _ => None,
+        };
+        if !o.discord {
+            let text = filled(template, about);
+            let titles: Vec<Value> = cards.iter().map(|c| c.plain_json(self, "this_week", &text)).collect();
+            return Ok(Some(Body::Json(
+                json!({"event": "this_week", "text": text, "content": text, "from": from.to_string(), "titles": titles, "link": self.cfg.link("/"), "at": now()}),
+            )));
+        }
+        let mut content = cut(&filled(template, |n| about(n).map(|v| if n == "link" { v } else { plain(&v) })), 900);
+        for (i, c) in cards.iter().enumerate() {
+            let date = day(&c.starts).map(|d| d.strftime("%a, %b %-d").to_string()).unwrap_or_default();
+            let rest = [&c.season, &c.network].into_iter().filter(|v| !v.is_empty()).map(|v| format!(" · {}", plain(v))).collect::<String>();
+            let line = format!("\n- {date} · {}{rest}", c.linked());
+            // Discord takes 2000 characters.
+            if content.chars().count() + line.chars().count() > 1950 {
+                content += &format!("\n- and {} more", cards.len() - i);
+                break;
+            }
+            content += &line;
+        }
+        Ok(Some(Body::Form(form(json!({"content": content, "allowed_mentions": mentions(template)}), vec![]))))
+    }
+
+    /// What to send for something in the queue, or nothing if there is no longer anything to tell.
+    async fn message(self: &Arc<Self>, o: &Outgoing, event: Event, about: &str) -> Res<Option<Body>> {
+        if event == Event::ThisWeek
+            && let Ok(from) = about.parse()
+        {
+            return self.week(o, from).await;
+        }
+        let Some(card) = self.card(event, about).await? else { return Ok(None) };
+        // The cards of a week come under its list, which has the text and made the sound.
+        let (template, quiet) = if event == Event::ThisWeek { ("", true) } else { (o.template(event), false) };
+        Ok(Some(self.body(o, event.about().name, template, &card, quiet).await))
+    }
+
+    async fn body(&self, o: &Outgoing, event: &str, template: &str, card: &Card, quiet: bool) -> Body {
+        if o.discord { Body::Form(self.discord(o.look, template, card, quiet).await) } else { Body::Json(card.plain_json(self, event, &filled(template, |n| card.value(n)))) }
+    }
+
+    /// Sends this week's message now, and says what is wrong if it doesn't arrive.
+    pub async fn send_week(self: &Arc<Self>, id: &str) -> Res<()> {
+        let o = self.one_outgoing(id).await?;
+        let Some(body) = self.week(&o, today()).await? else { return Err(Fail::bad("Nothing starts in the next seven days, so there's nothing to send.")) };
+        self.deliver_now(&o, body).await?;
+        self.queue_cards(&o, &self.starting(today()).await?, now()).await?;
+        self.told.notify_one();
+        Ok(())
+    }
+
     /// Sends what is due. Returns how many seconds to wait for the next.
     async fn send_due(self: &Arc<Self>) -> Res<u64> {
         let db = self.db();
         let hooks = self.outgoing().await?;
+        let weekly = self.queue_weekly(&hooks).await?;
         let mut held = HashSet::new();
         for r in db.rows("SELECT id, hook, event, about, tries, created FROM outbox WHERE due <= ? ORDER BY due, created, id", vals![now()]).await? {
             let (id, hook, tries, created) = (text(&r, "id"), text(&r, "hook"), int(&r, "tries"), int(&r, "created"));
@@ -460,9 +732,9 @@ impl App {
             if held.contains(&hook) {
                 continue;
             }
-            let sent = match self.card(event, &text(&r, "about")).await {
+            let sent = match self.message(o, event, &text(&r, "about")).await {
                 Ok(None) => Ok(false),
-                Ok(Some(card)) => self.deliver(o, event.about().name, o.messages.get(&event).map_or(event.about().message, |m| m), &card).await.map(|_| true),
+                Ok(Some(body)) => self.deliver(o, body).await.map(|_| true),
                 Err(f) => {
                     let why = f.message.clone();
                     let busy = f.why;
@@ -512,7 +784,8 @@ impl App {
             sleep(Duration::from_millis(500)).await;
         }
         let next = db.row("SELECT due FROM outbox ORDER BY due LIMIT 1", &[]).await?;
-        Ok(next.map_or(3600, |r| (int(&r, "due") - now()).clamp(1, 3600) as u64))
+        let next = [next.map(|r| int(&r, "due")), weekly].into_iter().flatten().min();
+        Ok(next.map_or(3600, |due| (due - now()).clamp(1, 3600) as u64))
     }
 
     /// What a message is about, or nothing if there is no longer anything to tell.
@@ -539,6 +812,7 @@ impl App {
         let usual = first_views();
         let view = gallery().find(|v| passes(v, &e)).or_else(|| gallery().next()).unwrap_or(&usual[0]);
         let shown = |name: &str, label: &str| Some((if label.is_empty() { name } else { label }.to_string(), e.cell(name)?.clone()));
+        let title_at = view.fields.iter().take_while(|f| f.name != "Title").filter(|f| e.cell(&f.name).is_some()).count();
         let lines = view.fields.iter().filter(|f| f.name != "Title").filter_map(|f| shown(&f.name, &f.label)).collect();
         Ok(Some(Card {
             movie: e.row.category.contains("Movie"),
@@ -553,6 +827,8 @@ impl App {
             network: e.row.platform.clone(),
             overview: e.cell("Logline").map(words).unwrap_or_default(),
             lines,
+            // A view can leave the title out, but a message can't.
+            title_at: if view.fields.iter().any(|f| f.name == "Title") { title_at } else { 0 },
             updates,
             cover: e.cover.clone(),
             poster: own.map(|o| o.poster).filter(|p| !p.is_empty()),
@@ -569,10 +845,10 @@ impl App {
         let season = w.season.map(|n| format!("S{n:02}")).unwrap_or_default();
         let kind = if w.kind == Kind::Movie { "Movie" } else { "Television" };
         let starts = w.starts.clone().unwrap_or_default();
+        let tags = |names: [&str; 2]| Cell::Tags(names.iter().filter(|n| !n.is_empty()).map(|n| Tag { name: n.to_string(), color: String::new() }).collect());
         let lines = [
             line("Air Dates", if starts.is_empty() { String::new() } else { long(&starts) }),
-            line("Season", season.clone()),
-            line("Category", kind.into()),
+            Some(("Category".to_string(), tags([&season, kind]))),
             line("Studio/Platform", w.network.clone().unwrap_or_default()),
             line("Asked for", format!("Asked for{} through {}", if w.people.is_empty() { String::new() } else { format!(" by {}", w.people.join(", ")) }, w.through.join(", "))),
             line("Logline", w.overview.clone().unwrap_or_default()),
@@ -591,6 +867,7 @@ impl App {
             network: w.network.unwrap_or_default(),
             overview: w.overview.unwrap_or_default(),
             lines: lines.into_iter().flatten().collect(),
+            title_at: 0,
             updates: vec![],
             cover: None,
             poster: w.poster,
@@ -598,7 +875,7 @@ impl App {
         }))
     }
 
-    async fn deliver(&self, o: &Outgoing, event: &str, template: &str, card: &Card) -> Result<(), Trouble> {
+    async fn deliver(&self, o: &Outgoing, body: Body) -> Result<(), Trouble> {
         let sealed = self.db().row("SELECT url FROM outgoing WHERE id = ?", vals![&o.id]).await.map_err(|f| Trouble::Down(f.message))?;
         let address =
             sealed.and_then(|r| self.vault.open("outgoing", &text(&r, "url"))).ok_or_else(|| Trouble::Gone("Its address can't be read any more. Enter it again.".into()))?;
@@ -606,8 +883,10 @@ impl App {
         self.check_address(&address).map_err(|f| Trouble::Gone(f.message))?;
         let http = if self.cfg.private_webhooks { &self.storage_http } else { &self.outside_http };
         let request = http.post(&address).timeout(Duration::from_secs(20));
-        let request =
-            if o.discord { request.multipart(self.discord(template, card).await) } else { request.json(&card.plain_json(self, event, &filled(template, |n| card.value(n)))) };
+        let request = match body {
+            Body::Form(f) => request.multipart(f),
+            Body::Json(v) => request.json(&v),
+        };
         let r = request.send().await.map_err(|e| {
             tracing::warn!(detail = crate::error::cause(e), "an outgoing webhook could not be reached");
             Trouble::Down("It couldn't be reached. The app keeps trying for a day.".into())
@@ -623,9 +902,19 @@ impl App {
     }
 
     /// The message with its pictures. Those only this app has are sent along, because Discord may not be able to reach it.
-    async fn discord(&self, template: &str, card: &Card) -> Form {
-        let mut embed = card.embed(self);
+    async fn discord(&self, look: Look, template: &str, card: &Card, quiet: bool) -> Form {
+        // Links are left as they are, so that they work.
+        let content = cut(&filled(template, |n| card.value(n).map(|v| if n == "link" { v } else { plain(&v) })), 900);
+        let mut body = json!({"allowed_mentions": mentions(template), "flags": if quiet { QUIET } else { 0 }});
         let logo = self.logo_of(card).await;
+        if look == Look::Card
+            && let Some(png) = self.painted(card, &logo).await
+        {
+            // The name isn't shown anywhere but in downloads.
+            body["content"] = format!("{content}\n{}", card.below(self)).trim().into();
+            return form(body, vec![("card.png".into(), card.spoken(), png)]);
+        }
+        let mut embed = card.embed(self);
         let art = self.art_of(card, &logo).await;
         let mut files = vec![];
         let mut place = |p: Picture, name: &str| match p {
@@ -633,7 +922,7 @@ impl App {
             Picture::Link(l) => Some(l),
             Picture::File(bytes) => {
                 let name = format!("{name}.{}", mime_of(&bytes)?.trim_start_matches("image/").replace("jpeg", "jpg"));
-                files.push((name.clone(), bytes));
+                files.push((name.clone(), String::new(), bytes));
                 Some(format!("attachment://{name}"))
             }
         };
@@ -646,13 +935,37 @@ impl App {
                 embed["author"]["icon_url"] = u.into();
             }
         }
-        // Links are left as they are, so that they work.
-        let content = filled(template, |n| card.value(n).map(|v| if n == "link" { v } else { plain(&v) }));
-        let body = json!({"content": cut(&content, 1900), "embeds": [embed], "allowed_mentions": mentions(template)});
-        files
-            .into_iter()
-            .enumerate()
-            .fold(Form::new().text("payload_json", body.to_string()), |f, (i, (name, bytes))| f.part(format!("files[{i}]"), Part::bytes(bytes).file_name(name)))
+        body["content"] = content.into();
+        body["embeds"] = json!([embed]);
+        form(body, files)
+    }
+
+    /// The card as it looks on the tracker, unless it can't be drawn.
+    async fn painted(&self, card: &Card, logo: &Picture) -> Option<Vec<u8>> {
+        let icon = self.bytes_of(logo).await;
+        let cover = match &card.cover {
+            Some(c) => self.bytes_of(&self.picture(c).await).await,
+            None => None,
+        };
+        let poster = match &card.poster {
+            Some(p) if cover.is_none() => self.tmdb_image(p).await.map_err(|f| f.log()).ok(),
+            _ => None,
+        };
+        let art = match (cover.or_else(|| logos::stand_in(&poster?, true, [0; 3], paint::COVER_SIZE).ok()), &icon) {
+            (Some(b), _) => paint::Art::Picture(b),
+            (None, Some(l)) => paint::Art::Logo(l.clone()),
+            _ => paint::Art::None,
+        };
+        let later = day(&card.starts).is_some_and(|d| d > today());
+        paint::card(&paint::Card { title: &card.title, title_at: card.title_at, icon: icon.as_deref(), art, lines: &card.lines, later })
+    }
+
+    async fn bytes_of(&self, p: &Picture) -> Option<Vec<u8>> {
+        match p {
+            Picture::None => None,
+            Picture::File(b) => Some(b.clone()),
+            Picture::Link(l) => self.fetch_picture(l).await.map_err(|f| f.log()).ok(),
+        }
     }
 
     /// A picture as something to send. One that can't be had is left out, because the message matters more.
@@ -699,8 +1012,8 @@ impl App {
             None => None,
         };
         let drawn = match (&poster, logo) {
-            (Some(p), _) => logos::stand_in(p, true, back),
-            (None, Picture::File(l)) => logos::stand_in(l, false, back),
+            (Some(p), _) => logos::stand_in(p, true, back, (780, 439)),
+            (None, Picture::File(l)) => logos::stand_in(l, false, back, (780, 439)),
             _ => return Picture::None,
         };
         drawn.map_or_else(
@@ -725,13 +1038,18 @@ impl App {
         }
         let Some((_, page)) = newest else { return Err(Fail::bad("Add a title first, so that there's something to send.")) };
         let card = self.card(Event::Added, &page).await?.ok_or_else(|| Fail::new(404, "That title was just removed. Please try again."))?;
-        match self.deliver(&o, "test", "This is a test from {app}.", &card).await {
+        let body = self.body(&o, "test", "This is a test from {app}.", &card, false).await;
+        self.deliver_now(&o, body).await
+    }
+
+    async fn deliver_now(&self, o: &Outgoing, body: Body) -> Res<()> {
+        match self.deliver(o, body).await {
             Ok(()) => {
-                self.db().run("UPDATE outgoing SET used = ?, problem = '' WHERE id = ?", vals![now(), id]).await?;
+                self.db().run("UPDATE outgoing SET used = ?, problem = '' WHERE id = ?", vals![now(), &o.id]).await?;
                 Ok(())
             }
             Err(Trouble::Busy(wait)) => Err(Fail::busy(wait.max(1) as u64, "It gets too many messages at the moment. Please try again shortly.")),
-            Err(t) => Err(Fail::service(format!("The test didn't arrive. {}", t.text()))),
+            Err(t) => Err(Fail::service(format!("The message didn't arrive. {}", t.text()))),
         }
     }
 }
@@ -769,7 +1087,20 @@ pub async fn section(app: &App, user: &User) -> Res<Markup> {
                             input name={ "message:" (k.name) } maxlength="500" placeholder=(k.message) value=[o.and_then(|o| o.messages.get(&k.event))] aria-label={ "Text: " (k.label) };
                         }
                     }
+                    @let w = o.map(|o| o.weekly.clone()).unwrap_or_default();
+                    div .weekly {
+                        span { "The weekly message goes out on" }
+                        select name="day" aria-label="Day" { @for (d, name) in DAYS { option value=(name.to_lowercase()) selected[d == w.day] { (name) } } }
+                        span { "at" }
+                        input type="time" name="time" value=(w.time) aria-label="Time";
+                        span { "ET" }
+                    }
                     em .hint { "The text goes above the card. It can contain {title}, {season}, {tracker}, {person}, {app} and {link}." }
+                }
+                fieldset { legend { "Show titles in Discord as" }
+                    @let look = o.map(|o| o.look).unwrap_or_default();
+                    label .tick { input type="radio" name="look" value="card" checked[look == Look::Card]; span { "A picture of the tracker's card" } }
+                    label .tick { input type="radio" name="look" value="discord" checked[look == Look::Discord]; span { "Discord's own layout, as text" } }
                 }
                 button .main name="do" value=(if o.is_some() { "out-change" } else { "out-add" }) { (if o.is_some() { "Save" } else { "Create webhook" }) }
             }
@@ -789,9 +1120,10 @@ pub async fn section(app: &App, user: &User) -> Res<Markup> {
                                     strong { (o.name) }
                                     small { (if o.discord { "Discord" } else { "JSON" }) " · " (o.host) " · made by " (o.made_by) " on " (moment(o.created)) }
                                     small { @if o.used == 0 { "never used" } @else { "last sent " (moment(o.used)) } }
+                                    @if o.due > 0 && !o.paused { small { "next weekly message " (moment(o.due)) } }
                                     @if let Some(p) = &o.problem { em { (p) } }
                                 }
-                                @if o.paused { span .tag { "Paused" } (button(o, "out-resume", "Resume")) } @else { (button(o, "out-test", "Send a test")) (button(o, "out-pause", "Pause")) }
+                                @if o.paused { span .tag { "Paused" } (button(o, "out-resume", "Resume")) } @else { @if o.due > 0 { (button(o, "out-week", "Send this week's now")) } (button(o, "out-test", "Send a test")) (button(o, "out-pause", "Pause")) }
                                 (button(o, "out-remove", "Remove"))
                             }
                             details { summary { (o.events.iter().map(|e| e.about().label).collect::<Vec<_>>().join(" · ")) } (form(Some(o))) }
@@ -810,7 +1142,9 @@ pub async fn change(app: &Arc<App>, user: &User, f: &Fields) -> Res<&'static str
     let sent = || {
         let events = EVENTS.iter().filter(|k| f.0.iter().any(|(n, v)| n == "event" && v == k.name)).map(|k| k.event).collect();
         let messages = EVENTS.iter().map(|k| (k.event, f.get(&format!("message:{}", k.name)).to_string())).collect();
-        Settings { name: Some(f.get("name").into()), address: Some(f.get("address").into()), events: Some(events), messages: Some(messages), paused: None }
+        let weekly = DAYS.iter().find(|(_, n)| n.eq_ignore_ascii_case(f.get("day"))).map(|(day, _)| Weekly { day: *day, time: f.get("time").into() });
+        let look = Some(if f.get("look") == "discord" { Look::Discord } else { Look::Card });
+        Settings { name: Some(f.get("name").into()), address: Some(f.get("address").into()), events: Some(events), messages: Some(messages), look, weekly, paused: None }
     };
     let pause = |paused| Settings { paused: Some(paused), ..Default::default() };
     match f.get("do") {
@@ -819,6 +1153,7 @@ pub async fn change(app: &Arc<App>, user: &User, f: &Fields) -> Res<&'static str
         "out-pause" => app.set_outgoing(user, Some(id), pause(true)).await.map(|_| "Paused."),
         "out-resume" => app.set_outgoing(user, Some(id), pause(false)).await.map(|_| "Resumed."),
         "out-remove" => app.remove_outgoing(user, id).await.map(|_| "Removed."),
+        "out-week" => app.send_week(id).await.map(|_| "This week's list was sent. The cards follow it."),
         "out-test" => app.try_outgoing(id).await.map(|_| "The test was sent."),
         _ => Err(Fail::bad("The form was not understood.")),
     }
@@ -827,6 +1162,21 @@ pub async fn change(app: &Arc<App>, user: &User, f: &Fields) -> Res<&'static str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn weekly_messages_keep_their_hour() {
+        let at = |t: &str| t.parse::<jiff::Timestamp>().unwrap().as_second();
+        let w = |day, time: &str| Weekly { day, time: time.into() };
+        let monday = w(Day::Monday, "09:00");
+        // 2027-01-04 is a Monday, and New York is five hours behind until the clocks change on March 14.
+        assert_eq!(monday.next(at("2027-01-01T12:00:00Z")), Some(at("2027-01-04T14:00:00Z")));
+        assert_eq!(monday.next(at("2027-01-04T13:59:59Z")), Some(at("2027-01-04T14:00:00Z")));
+        assert_eq!(monday.next(at("2027-01-04T14:00:00Z")), Some(at("2027-01-11T14:00:00Z")));
+        assert_eq!(monday.next(at("2027-03-08T14:00:00Z")), Some(at("2027-03-15T13:00:00Z")));
+        // Late on Sunday it is already Monday in Europe.
+        assert_eq!(w(Day::Sunday, "23:30").next(at("2027-01-04T01:00:00Z")), Some(at("2027-01-04T04:30:00Z")));
+        assert_eq!(w(Day::Friday, "nine").next(0), None);
+    }
 
     #[test]
     fn discord_is_known_by_its_address() {

@@ -78,9 +78,9 @@ To replace a logo: `curl -X PUT -H "Authorization: Bearer $KEY" --data-binary @l
 
 An editor or administrator makes them under **Manage → Webhooks**.
 
-**Outgoing** ones tell a Discord channel, or any app that takes JSON, when a title is added, edited or updated from TMDB, and when an update or a request is waiting for an editor. Each has its own choice of these and its own texts, so new titles can go to a public channel and what needs a decision to a private one. In Discord, make a webhook under the channel's settings → Integrations → Webhooks and paste its address. Messages contain only what visitors may see, go out after half a minute, and are tried for a day if the other side can't be reached. Addresses are encrypted.
+**Outgoing** ones tell a Discord channel, or any app that takes JSON, when a title is added, edited or updated from TMDB, and when an update or a request is waiting for an editor. Once a week, on a day and at a time of your choosing, they can also list what starts in the next seven days. In Discord, titles look like their cards on the tracker. Each has its own choice of these and its own texts, so new titles can go to a public channel and what needs a decision to a private one. In Discord, make a webhook under the channel's settings → Integrations → Webhooks and paste its address. Messages contain only what visitors may see, go out after half a minute, and are tried for a day if the other side can't be reached. Addresses are encrypted.
 
-**Incoming** ones let another app ask for titles, such as a calendar in which someone marks a show as watching. Paste the webhook's address into that app. What it sends waits under **Requests**, and only gets on a tracker when an editor adds it. The address can do nothing else.
+**Incoming** ones let another app ask for titles, such as a calendar in which someone marks a show as watching. Paste the webhook's address into that app. What it sends waits under **Requests**, and only gets on a tracker when an editor adds it. The address can do nothing else. Visitors can add to the same list with **Suggest a title**, which searches TMDB and sends nothing but the title and, if they like, a name. Each visitor can send ten an hour, and an administrator can turn it off under **Settings**.
 
 The other app posts one JSON object. `title` and `type` (`show` or `movie`) are enough, and `tmdb_id` and `season` make the match exact:
 
@@ -98,6 +98,6 @@ This product uses the TMDB API but is not endorsed or certified by TMDB. Air tim
 
 ## License
 
-The code is available under the MIT license, as is SortableJS in `assets/vendor/`.
+The code is available under the MIT license, as is SortableJS in `assets/vendor/`. The Inter font there, cut down to European letters, is under the SIL Open Font License.
 
 Streaming and studio logos aren't part of this project. The app fetches them from TMDB, or you can upload your own.
