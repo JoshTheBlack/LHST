@@ -23,6 +23,7 @@ mod outgoing;
 mod pages;
 mod paint;
 mod pictures;
+mod preview;
 mod refresh;
 mod requests;
 mod run;
@@ -93,6 +94,8 @@ pub struct App {
     asked: Notify,
     /// Rung when there is something for outgoing webhooks to send.
     told: Notify,
+    /// Cards drawn for other apps.
+    cards: Mutex<preview::Kept>,
     emoji: Mutex<Option<(Instant, Vec<Emoji>)>>,
     usage: SyncMutex<HashMap<String, (i64, u32)>>,
     /// Reaches picture storage, which may be on the same private network and so not use https.
@@ -220,6 +223,7 @@ fn router(app: Arc<App>) -> Router {
         .route("/logo/{platform}", get(pages::logo))
         .route("/tracker", get(board::show))
         .route("/picture/{id}", get(pictures::show))
+        .route("/card/{id}/{file}", get(preview::show))
         .route("/updates", get(refresh::updates).post(refresh::decide))
         .route("/requests", get(requests::show).post(requests::change))
         .route("/suggest", get(suggest::search).post(suggest::send))
@@ -313,6 +317,7 @@ async fn run() -> Result<(), String> {
         asking: Default::default(),
         asked: Default::default(),
         told: Default::default(),
+        cards: Default::default(),
         emoji: Default::default(),
         usage: Default::default(),
         storage_http: auth::client(false),

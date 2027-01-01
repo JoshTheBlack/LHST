@@ -13,15 +13,15 @@ use crate::{
     db::{int, json, parsed, text},
     error::{Fail, Res, Why},
     logos::{self, Logo},
-    model::{Cell, Icon, Tag},
+    model::{Cell, Entry, Icon, Tag},
     pages::csrf,
     paint,
     pictures::{id_in, leads_inside, mime_of},
     refresh::MATCH,
     requests::moment,
-    store::{clock, first_views, passes},
+    store::{Title, clock, first_views, passes},
     tmdb::{Item, Kind, image, season_number},
-    tracker::{Content, web_link},
+    tracker::{Content, Tracker, web_link},
     vals,
     view::words,
 };
@@ -157,6 +157,23 @@ pub enum Look {
     Card,
     /// In Discord's own layout, as text that can be selected and searched.
     Discord,
+    /// As a link only, for which Discord shows a preview with the card. A week is then a single message. Discord has to be
+    /// able to open the tracker, so while Browse is closed to visitors, pictures are sent instead.
+    Link,
+}
+
+impl Look {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Card => "card",
+            Self::Discord => "discord",
+            Self::Link => "link",
+        }
+    }
+
+    fn named(name: &str) -> Self {
+        [Self::Discord, Self::Link].into_iter().find(|l| l.name() == name).unwrap_or_default()
+    }
 }
 
 /// An app that gets told. Its address is a secret, so only where it leads is ever shown.
@@ -205,7 +222,7 @@ pub struct Settings {
 }
 
 /// A picture for a message.
-enum Picture {
+pub enum Picture {
     None,
     /// On the open web, where Discord can get it.
     Link(String),
@@ -219,9 +236,9 @@ enum Body {
 }
 
 /// Everything a message can have in it, in the order of the card on Browse.
-struct Card {
+pub struct Card {
     movie: bool,
-    title: String,
+    pub title: String,
     season: String,
     tmdb_id: Option<u64>,
     tracker: String,
@@ -231,17 +248,17 @@ struct Card {
     starts: String,
     ends: String,
     network: String,
-    overview: String,
-    lines: Vec<(String, Cell)>,
+    pub overview: String,
+    pub lines: Vec<(String, Cell)>,
     /// How many of those come before the title.
-    title_at: usize,
+    pub title_at: usize,
     /// A field, what it is now and what TMDB says.
     updates: Vec<(String, String, String)>,
     /// A picture's address on this site or the web.
-    cover: Option<String>,
+    pub cover: Option<String>,
     /// Path of TMDB's poster.
-    poster: Option<String>,
-    icon: Option<Icon>,
+    pub poster: Option<String>,
+    pub icon: Option<Icon>,
 }
 
 enum Trouble {
@@ -367,13 +384,32 @@ impl Card {
         })
     }
 
-    /// The title, leading to its page. The link is in brackets so that Discord doesn't add a preview of the page.
-    fn linked(&self) -> String {
-        format!("[**{}**](<{}>)", if self.title.is_empty() { "Unnamed".into() } else { plain(&cut(&self.title, 200)) }, self.link)
+    /// Where its network's logo is kept.
+    pub fn slot(&self) -> String {
+        App::slot_of(if self.movie { "Movie" } else { "Television" }, &self.network)
     }
 
-    /// What goes under the message's text when the card itself is a picture.
-    fn below(&self, app: &App) -> String {
+    /// Whether it is still to come, which gives the card another color.
+    pub fn later(&self) -> bool {
+        day(&self.starts).is_some_and(|d| d > today())
+    }
+
+    pub fn can_be_drawn(&self) -> bool {
+        paint::can_write(&self.title, &self.lines)
+    }
+
+    /// The title, leading to its page. Unless a preview of the page is wanted, the link is in brackets, which keeps Discord
+    /// from adding one. Discord remembers previews by address, so the card's version is part of it.
+    fn linked(&self, preview: Option<&str>) -> String {
+        let name = if self.title.is_empty() { "Unnamed".into() } else { plain(&cut(&self.title, 200)) };
+        match preview {
+            Some(version) => format!("[**{name}**]({}?card={version})", self.link),
+            None => format!("[**{name}**](<{}>)", self.link),
+        }
+    }
+
+    /// What goes under the message's text when the card itself is a picture or a preview.
+    fn below(&self, app: &App, preview: Option<&str>) -> String {
         let blank = |v: &str| if v.is_empty() { "Blank".to_string() } else { plain(&cut(v, 90)) };
         let changes = self
             .updates
@@ -381,11 +417,11 @@ impl Card {
             .take(6)
             .map(|(n, now, new)| format!("\n- {}: {}", plain(n), if n == MATCH { plain(&cut(new, 180)) } else { format!("{} → **{}**", blank(now), blank(new)) }));
         let decide = if self.updates.is_empty() { String::new() } else { format!("\n[Decide under Updates](<{}>)", app.cfg.link("/updates")) };
-        self.linked() + &changes.collect::<String>() + &decide
+        self.linked(preview) + &changes.collect::<String>() + &decide
     }
 
     /// The card in words, for those who can't see it.
-    fn spoken(&self) -> String {
+    pub fn spoken(&self) -> String {
         std::iter::once(self.title.clone()).chain(self.lines.iter().map(|(_, c)| words(c))).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n")
     }
 
@@ -457,7 +493,7 @@ impl App {
                 discord: u.as_ref().is_some_and(is_discord),
                 events: parsed(&text(r, "events")),
                 messages: parsed(&text(r, "messages")),
-                look: if text(r, "look") == "discord" { Look::Discord } else { Look::Card },
+                look: Look::named(&text(r, "look")),
                 weekly: parsed(&text(r, "weekly")),
                 due: text(r, "due").parse().unwrap_or(0),
                 paused: int(r, "paused") != 0,
@@ -517,7 +553,6 @@ impl App {
         let due = weekly.at().and_then(|_| weekly.next(now())).ok_or_else(|| Fail::bad("Enter the time as hours and minutes, such as 09:00."))?;
         weekly.time = weekly.at().map_or(weekly.time, |t| t.strftime("%H:%M").to_string());
         let due = if events.contains(&Event::ThisWeek) { due } else { 0 };
-        let looks = if look == Look::Card { "card" } else { "discord" };
         let paused = s.paused.unwrap_or(old.as_ref().is_some_and(|o| o.paused));
         let db = self.db();
         let Some(old) = old else {
@@ -525,7 +560,7 @@ impl App {
             let id = new_id();
             db.run(
                 "INSERT INTO outgoing (id, name, url, events, messages, paused, made_by, created, weekly, due, look, used, problem) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '')",
-                vals![&id, &name, sealed, json(&events), json(&messages), i64::from(paused), by.name.chars().take(190).collect::<String>(), now(), json(&weekly), due.to_string(), looks],
+                vals![&id, &name, sealed, json(&events), json(&messages), i64::from(paused), by.name.chars().take(190).collect::<String>(), now(), json(&weekly), due.to_string(), look.name()],
             )
             .await?;
             self.told.notify_one();
@@ -534,7 +569,7 @@ impl App {
         };
         db.run(
             "UPDATE outgoing SET name = ?, events = ?, messages = ?, paused = ?, weekly = ?, due = ?, look = ? WHERE id = ?",
-            vals![&name, json(&events), json(&messages), i64::from(paused), json(&weekly), due.to_string(), looks, &old.id],
+            vals![&name, json(&events), json(&messages), i64::from(paused), json(&weekly), due.to_string(), look.name(), &old.id],
         )
         .await?;
         self.told.notify_one();
@@ -616,6 +651,10 @@ impl App {
 
     /// Queues a card for each title on a week's list. Only Discord gets those, as the list has everything for other apps.
     async fn queue_cards(&self, hook: &Outgoing, titles: &[String], time: i64) -> Res<()> {
+        // With previews, the list has them already.
+        if self.look_for(hook).await? == Look::Link {
+            return Ok(());
+        }
         for (i, id) in titles.iter().take(CARDS).enumerate().filter(|_| hook.discord) {
             let key = row_key(&hook.id, Event::ThisWeek, id);
             let args = vals![key, &hook.id, Event::ThisWeek.about().name, id, time, time + 1 + i as i64];
@@ -675,10 +714,12 @@ impl App {
             )));
         }
         let mut content = cut(&filled(template, |n| about(n).map(|v| if n == "link" { v } else { plain(&v) })), 900);
+        let previews = self.look_for(o).await? == Look::Link;
         for (i, c) in cards.iter().enumerate() {
+            let version = if previews { Some(self.card_version(c).await?) } else { None };
             let date = day(&c.starts).map(|d| d.strftime("%a, %b %-d").to_string()).unwrap_or_default();
             let rest = [&c.season, &c.network].into_iter().filter(|v| !v.is_empty()).map(|v| format!(" · {}", plain(v))).collect::<String>();
-            let line = format!("\n- {date} · {}{rest}", c.linked());
+            let line = format!("\n- {date} · {}{rest}", c.linked(version.as_deref()));
             // Discord takes 2000 characters.
             if content.chars().count() + line.chars().count() > 1950 {
                 content += &format!("\n- and {} more", cards.len() - i);
@@ -699,11 +740,22 @@ impl App {
         let Some(card) = self.card(event, about).await? else { return Ok(None) };
         // The cards of a week come under its list, which has the text and made the sound.
         let (template, quiet) = if event == Event::ThisWeek { ("", true) } else { (o.template(event), false) };
-        Ok(Some(self.body(o, event.about().name, template, &card, quiet).await))
+        Ok(Some(self.body(o, event.about().name, template, &card, quiet).await?))
     }
 
-    async fn body(&self, o: &Outgoing, event: &str, template: &str, card: &Card, quiet: bool) -> Body {
-        if o.discord { Body::Form(self.discord(o.look, template, card, quiet).await) } else { Body::Json(card.plain_json(self, event, &filled(template, |n| card.value(n)))) }
+    /// How a webhook shows titles right now. Discord can only preview pages that visitors can open.
+    async fn look_for(&self, o: &Outgoing) -> Res<Look> {
+        let closed = o.look == Look::Link && self.setting("browse_public").await?.as_deref() == Some("no");
+        Ok(if closed { Look::Card } else { o.look })
+    }
+
+    async fn body(&self, o: &Outgoing, event: &str, template: &str, card: &Card, quiet: bool) -> Res<Body> {
+        // A request has no page yet that Discord could open.
+        let look = match self.look_for(o).await? {
+            Look::Link if event == Event::Request.about().name => Look::Card,
+            look => look,
+        };
+        Ok(if o.discord { Body::Form(self.discord(look, template, card, quiet).await) } else { Body::Json(card.plain_json(self, event, &filled(template, |n| card.value(n)))) })
     }
 
     /// Sends this week's message now, and says what is wrong if it doesn't arrive.
@@ -806,22 +858,27 @@ impl App {
             let (now, hidden) = (o.values(), self.columns().await?.into_iter().filter(|c| !c.public).map(|c| c.name).collect::<Vec<_>>());
             updates = o.updates.iter().filter(|(n, _)| !hidden.contains(n)).map(|(n, v)| (n.clone(), said(n, now.get(n)), said(n, Some(v)))).collect();
         }
+        Ok(Some(Card { updates, ..self.card_of(&e, &t, own.as_ref()).await? }))
+    }
+
+    /// A title's card, with what visitors may see of it.
+    pub async fn card_of(self: &Arc<Self>, e: &Entry, t: &Tracker, own: Option<&Title>) -> Res<Card> {
         // The same fields in the same order as on the card, which anyone can rearrange under Layout.
         let layout = self.layout(&t.source).await?;
         let gallery = || layout.views.iter().filter(|v| v.kind == "gallery");
         let usual = first_views();
-        let view = gallery().find(|v| passes(v, &e)).or_else(|| gallery().next()).unwrap_or(&usual[0]);
+        let view = gallery().find(|v| passes(v, e)).or_else(|| gallery().next()).unwrap_or(&usual[0]);
         let shown = |name: &str, label: &str| Some((if label.is_empty() { name } else { label }.to_string(), e.cell(name)?.clone()));
         let title_at = view.fields.iter().take_while(|f| f.name != "Title").filter(|f| e.cell(&f.name).is_some()).count();
         let lines = view.fields.iter().filter(|f| f.name != "Title").filter_map(|f| shown(&f.name, &f.label)).collect();
-        Ok(Some(Card {
+        Ok(Card {
             movie: e.row.category.contains("Movie"),
             title: e.row.title.clone(),
             season: e.row.season.clone(),
-            tmdb_id: own.as_ref().and_then(|o| Item::read(&o.item)).map(|i| i.id),
-            tracker: t.name,
+            tmdb_id: own.and_then(|o| Item::read(&o.item)).map(|i| i.id),
+            tracker: t.name.clone(),
             person: String::new(),
-            link: self.cfg.link(&format!("/title/{about}")),
+            link: self.cfg.link(&format!("/title/{}", e.row.page_id)),
             starts: e.row.start.get(..10).unwrap_or_default().into(),
             ends: e.row.end.get(..10).unwrap_or_default().into(),
             network: e.row.platform.clone(),
@@ -829,11 +886,11 @@ impl App {
             lines,
             // A view can leave the title out, but a message can't.
             title_at: if view.fields.iter().any(|f| f.name == "Title") { title_at } else { 0 },
-            updates,
+            updates: vec![],
             cover: e.cover.clone(),
-            poster: own.map(|o| o.poster).filter(|p| !p.is_empty()),
+            poster: own.map(|o| o.poster.clone()).filter(|p| !p.is_empty()),
             icon: e.icon.clone(),
-        }))
+        })
     }
 
     async fn request_card(&self, id: &str) -> Res<Option<Card>> {
@@ -906,12 +963,18 @@ impl App {
         // Links are left as they are, so that they work.
         let content = cut(&filled(template, |n| card.value(n).map(|v| if n == "link" { v } else { plain(&v) })), 900);
         let mut body = json!({"allowed_mentions": mentions(template), "flags": if quiet { QUIET } else { 0 }});
+        if look == Look::Link
+            && let Ok(version) = self.card_version(card).await.map_err(|f| f.log())
+        {
+            body["content"] = format!("{content}\n{}", card.below(self, Some(&version))).trim().into();
+            return form(body, vec![]);
+        }
         let logo = self.logo_of(card).await;
-        if look == Look::Card
-            && let Some(png) = self.painted(card, &logo).await
+        if look != Look::Discord
+            && let Some((png, _)) = self.painted(card, &logo).await
         {
             // The name isn't shown anywhere but in downloads.
-            body["content"] = format!("{content}\n{}", card.below(self)).trim().into();
+            body["content"] = format!("{content}\n{}", card.below(self, None)).trim().into();
             return form(body, vec![("card.png".into(), card.spoken(), png)]);
         }
         let mut embed = card.embed(self);
@@ -940,8 +1003,8 @@ impl App {
         form(body, files)
     }
 
-    /// The card as it looks on the tracker, unless it can't be drawn.
-    async fn painted(&self, card: &Card, logo: &Picture) -> Option<Vec<u8>> {
+    /// The card as it looks on the tracker, unless it can't be drawn, and whether its artwork could be had.
+    pub async fn painted(&self, card: &Card, logo: &Picture) -> Option<(Vec<u8>, bool)> {
         let icon = self.bytes_of(logo).await;
         let cover = match &card.cover {
             Some(c) => self.bytes_of(&self.picture(c).await).await,
@@ -951,14 +1014,15 @@ impl App {
             Some(p) if cover.is_none() => self.tmdb_image(p).await.map_err(|f| f.log()).ok(),
             _ => None,
         };
+        let whole = cover.is_some() || poster.is_some() || (card.cover.is_none() && card.poster.is_none());
         let art = match (cover, poster, &icon) {
             (Some(b), ..) => paint::Art::Picture(b),
             (_, Some(p), _) => paint::Art::Poster(p),
             (_, _, Some(l)) => paint::Art::Logo(l.clone()),
             _ => paint::Art::None,
         };
-        let later = day(&card.starts).is_some_and(|d| d > today());
-        paint::card(&paint::Card { title: &card.title, title_at: card.title_at, icon: icon.as_deref(), art, lines: &card.lines, later })
+        let png = paint::card(&paint::Card { title: &card.title, title_at: card.title_at, icon: icon.as_deref(), art, lines: &card.lines, later: card.later() })?;
+        Some((png, whole))
     }
 
     async fn bytes_of(&self, p: &Picture) -> Option<Vec<u8>> {
@@ -989,11 +1053,11 @@ impl App {
         }
     }
 
-    async fn logo_of(&self, card: &Card) -> Picture {
+    pub async fn logo_of(&self, card: &Card) -> Picture {
         match &card.icon {
             Some(Icon::Image(u)) => self.picture(u).await,
             Some(Icon::Emoji(_)) => Picture::None,
-            None => match self.logo(&App::slot_of(if card.movie { "Movie" } else { "Television" }, &card.network)).await {
+            None => match self.logo(&card.slot()).await {
                 Ok(Logo::Png { bytes, .. }) => Picture::File(bytes),
                 Ok(Logo::Emoji { url, .. }) => self.picture(&url).await,
                 _ => Picture::None,
@@ -1039,7 +1103,7 @@ impl App {
         }
         let Some((_, page)) = newest else { return Err(Fail::bad("Add a title first, so that there's something to send.")) };
         let card = self.card(Event::Added, &page).await?.ok_or_else(|| Fail::new(404, "That title was just removed. Please try again."))?;
-        let body = self.body(&o, "test", "This is a test from {app}.", &card, false).await;
+        let body = self.body(&o, "test", "This is a test from {app}.", &card, false).await?;
         self.deliver_now(&o, body).await
     }
 
@@ -1102,6 +1166,8 @@ pub async fn section(app: &App, user: &User) -> Res<Markup> {
                     @let look = o.map(|o| o.look).unwrap_or_default();
                     label .tick { input type="radio" name="look" value="card" checked[look == Look::Card]; span { "A picture of the tracker's card" } }
                     label .tick { input type="radio" name="look" value="discord" checked[look == Look::Discord]; span { "Discord's own layout, as text" } }
+                    label .tick { input type="radio" name="look" value="link" checked[look == Look::Link]; span { "Links that Discord previews with the card" } }
+                    em .hint { "With links, a week is one message, and Discord previews the first few titles in it. It must be able to open the tracker, so while Browse is closed to visitors, pictures are sent instead." }
                 }
                 button .main name="do" value=(if o.is_some() { "out-change" } else { "out-add" }) { (if o.is_some() { "Save" } else { "Create webhook" }) }
             }
@@ -1144,7 +1210,7 @@ pub async fn change(app: &Arc<App>, user: &User, f: &Fields) -> Res<&'static str
         let events = EVENTS.iter().filter(|k| f.0.iter().any(|(n, v)| n == "event" && v == k.name)).map(|k| k.event).collect();
         let messages = EVENTS.iter().map(|k| (k.event, f.get(&format!("message:{}", k.name)).to_string())).collect();
         let weekly = DAYS.iter().find(|(_, n)| n.eq_ignore_ascii_case(f.get("day"))).map(|(day, _)| Weekly { day: *day, time: f.get("time").into() });
-        let look = Some(if f.get("look") == "discord" { Look::Discord } else { Look::Card });
+        let look = Some(Look::named(f.get("look")));
         Settings { name: Some(f.get("name").into()), address: Some(f.get("address").into()), events: Some(events), messages: Some(messages), look, weekly, paused: None }
     };
     let pause = |paused| Settings { paused: Some(paused), ..Default::default() };
@@ -1154,7 +1220,7 @@ pub async fn change(app: &Arc<App>, user: &User, f: &Fields) -> Res<&'static str
         "out-pause" => app.set_outgoing(user, Some(id), pause(true)).await.map(|_| "Paused."),
         "out-resume" => app.set_outgoing(user, Some(id), pause(false)).await.map(|_| "Resumed."),
         "out-remove" => app.remove_outgoing(user, id).await.map(|_| "Removed."),
-        "out-week" => app.send_week(id).await.map(|_| "This week's list was sent. The cards follow it."),
+        "out-week" => app.send_week(id).await.map(|_| "This week's titles were sent."),
         "out-test" => app.try_outgoing(id).await.map(|_| "The test was sent."),
         _ => Err(Fail::bad("The form was not understood.")),
     }

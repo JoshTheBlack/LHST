@@ -140,6 +140,11 @@ impl Brand {
         }
     }
 
+    /// Changes whenever the look does.
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
     pub fn icon_link(&self) -> String {
         self.at(if self.icon.is_some() { "icon.png" } else { "icon.svg" })
     }

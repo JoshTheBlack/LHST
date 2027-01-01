@@ -232,7 +232,7 @@ impl App {
     /// Waits for a turn to build a page for someone who isn't signed in. A few at a time, so that no number of visitors
     /// can fill the app's memory. While titles are in Notion it is one at a time, and mostly answered from memory, so
     /// that they can't use up the requests that editors need either.
-    async fn visitors_turn(&self) -> Res<tokio::sync::SemaphorePermit<'_>> {
+    pub async fn visitors_turn(&self) -> Res<tokio::sync::SemaphorePermit<'_>> {
         let turn = self.visiting.acquire_many(if self.own() { 1 } else { VISITORS });
         match tokio::time::timeout(Duration::from_secs(15), turn).await {
             Ok(Ok(turn)) => Ok(turn),
@@ -242,7 +242,7 @@ impl App {
 
     /// One title for a visitor while titles are in Notion, from the rows already in memory. An address that
     /// isn't on a tracker costs nothing.
-    async fn title_for_visitor(&self, page_id: &str) -> Res<(Entry, Tracker)> {
+    pub async fn title_for_visitor(&self, page_id: &str) -> Res<(Entry, Tracker)> {
         for t in self.trackers().await? {
             let rows = self.entries_within(&t.source, VISITOR_FRESH).await?;
             if let Some(e) = rows.iter().find(|e| e.row.page_id == page_id) {
@@ -573,7 +573,7 @@ pub async fn title(State(app): State<Arc<App>>, Visitor(user): Visitor, Path(id)
     title_view(&app, user.as_ref(), found, Mode { view: &q.v, edit: if editor { &q.edit } else { "" }, saved: &q.saved, problem: None, boxes: None }).await
 }
 
-pub async fn title_view(app: &App, user: Option<&User>, (mut e, t): (Entry, Tracker), m: Mode<'_>) -> Res<Response> {
+pub async fn title_view(app: &Arc<App>, user: Option<&User>, (mut e, t): (Entry, Tracker), m: Mode<'_>) -> Res<Response> {
     let kept = if app.own() { Some(app.own_title(&e.row.page_id).await?) } else { None };
     let blocks: Vec<Block> = match &kept {
         Some(k) => crate::db::parsed(&k.notes),
@@ -704,7 +704,18 @@ pub async fn title_view(app: &App, user: Option<&User>, (mut e, t): (Entry, Trac
         views: views.iter().map(|o| (back_to(&t, &o.id), o.name.clone(), o.id == m.view)).collect(),
         on_page: false,
     };
-    Ok(hosts.attach(shown_to(user, &e.row.title, "/", &ways, body), !there.is_empty()))
+    let page = match user {
+        Some(u) => page_with(u, &e.row.title, "/", &ways, body),
+        None => {
+            // A page without a preview is better than none.
+            let head = app.preview(&e, &t, kept.as_ref()).await.unwrap_or_else(|f| {
+                f.log();
+                html! {}
+            });
+            crate::pages::public_page_with(&e.row.title, &ways, head, body)
+        }
+    };
+    Ok(hosts.attach(page, !there.is_empty()))
 }
 
 /// A short look at a title, for the window that opens when someone points at it. It lists what the title page does, in the same order, apart from how the title is filed.

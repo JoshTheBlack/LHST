@@ -22,6 +22,10 @@ const SHARP: f32 = 2.0;
 /// cards of different heights would come out with different widths and sizes of letters.
 const WIDTH: f32 = 425.0;
 const HEIGHT: f32 = 396.0;
+/// How big the picture is, unless a title has more fields than fit.
+pub const SIZE: (u32, u32) = ((WIDTH * SHARP) as u32, (HEIGHT * SHARP) as u32);
+/// To be raised whenever cards are drawn differently, so that chat apps fetch them again.
+pub const STYLE: u32 = 1;
 /// The artwork gets what the words leave, between these: enough to recognize it, and all of a 16:9 picture.
 const COVER: (f32, f32) = (120.0, 239.0);
 /// Above and below the words.
@@ -406,12 +410,17 @@ fn written<'a>(c: &Card, fonts: &'a [Face<'static>; 2], look: &Shades, icon: boo
     (page, icon_at)
 }
 
+/// Whether the font has every letter of these.
+pub fn can_write(title: &str, lines: &[(String, Cell)]) -> bool {
+    let known = |t: &str| FONTS.as_ref().is_some_and(|f| t.chars().all(|c| c.is_whitespace() || f[0].glyph_index(c).is_some()));
+    known(title) && lines.iter().all(|(_, v)| known(&words(v)))
+}
+
 /// The card as a PNG. Nothing if it has letters the font doesn't, which a chat app can show better itself.
 pub fn card(c: &Card) -> Option<Vec<u8>> {
     let fonts = FONTS.as_ref()?;
     let look = brand::current().shades();
-    let known = |t: &str| t.chars().all(|c| c.is_whitespace() || fonts[0].glyph_index(c).is_some());
-    if !known(c.title) || !c.lines.iter().all(|(_, v)| known(&words(v))) {
+    if !can_write(c.title, c.lines) {
         return None;
     }
     let icon = c.icon.and_then(|b| logos::read(b).ok());
@@ -490,7 +499,7 @@ mod tests {
     fn cards_have_one_shape() {
         let size = |t: &str| logos::dimensions(&plain("Shōgun", t).unwrap()).unwrap();
         for text in ["", "Short.", &"Quite a lot of words. ".repeat(25), &"word ".repeat(5000), &"w".repeat(900)] {
-            assert_eq!(size(text), (850, 792));
+            assert_eq!(size(text), SIZE);
         }
     }
 

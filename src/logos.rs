@@ -146,6 +146,16 @@ impl App {
         Ok(Logo::None)
     }
 
+    /// Changes whenever this logo does, without reading the picture itself.
+    pub async fn logo_mark(&self, platform: &str) -> Res<String> {
+        let kept = self.db().row("SELECT kind, png FROM logos WHERE platform = ?", vals![platform]).await?;
+        let custom = kept.as_ref().is_some_and(|r| text(r, "kind") == "custom");
+        if !custom && let Some((id, _)) = self.workspace_emoji(platform).await {
+            return Ok(id);
+        }
+        Ok(kept.map(|r| text(&r, "png")).unwrap_or_default())
+    }
+
     /// Draws a logo from TMDB and, if asked, keeps it for next time.
     pub async fn draw_logo(&self, slot: &str, maker: Option<&str>, keep: bool) -> Res<Logo> {
         let app = match slot.starts_with(MOVIE) {

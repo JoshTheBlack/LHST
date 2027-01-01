@@ -10,6 +10,7 @@ Give the app PRIVATE_WEBHOOKS=true as well, because the stand-in for Discord is 
 The SQL command receives one statement as its last argument; it is used to age sessions.
 """
 import base64, datetime, email, hashlib, json, os, re, struct, subprocess, sys, threading, time, uuid, zlib
+from html import unescape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -481,6 +482,25 @@ check("the week's titles come as one list and then a card each", len(wk) == 3 an
 png = wk[1][2].get("files[0]", b""); check("a card is a picture that links to the title", png[:4] == b"\x89PNG" and struct.unpack(">II", png[16:24]) == (850, 792) and wk[1][1]["content"] == f"[**First soon**](<{APP}/title/{soon[1]}>)" and wk[1][1]["flags"] == 4096 and "embeds" not in wk[1][1] and wk[1][1]["attachments"][0]["description"].startswith("First soon"))
 check("other apps get the week in one message", [t["title"] for t in wl[0][1]["titles"]] == ["First soon", "Second *soon*"] and wl[0][1]["event"] == "this_week" and wl[0][1]["from"] == str(start))
 check("the week can be sent at once", api("POST", f"webhooks/outgoing/{wj}/this-week", L).status_code == 204 and len(say("/sink/week")) == 2)
+# What other apps show for a link
+def tags(id): return {m[0]: unescape(m[1]) for m in re.findall(r'<meta (?:property|name)="((?:og|twitter):[^"]+)" content="([^"]*)"', requests.get(APP + "/title/" + id).text)}
+v = tags(soon[0]); pic = requests.get(v["og:image"])
+check("a link to a title has its card as a preview", v["og:title"] == "Second *soon* · S02" and v["og:url"] == APP + "/title/" + soon[0] and v["twitter:card"] == "summary_large_image" and pic.content[:4] == b"\x89PNG" and struct.unpack(">II", pic.content[16:24]) == (850, 792) == (int(v["og:image:width"]), int(v["og:image:height"])) and "immutable" in pic.headers["Cache-Control"])
+check("its address stays while nothing changes", tags(soon[0]) == v and tags(soon[1])["og:image"] != v["og:image"])
+api("PATCH", "entries/" + soon[0], L, json={"values": {"Logline": "Now with \"more\" <b>words"}}); n = tags(soon[0]); old = requests.get(v["og:image"])
+check("and changes with the title", n["og:image"] != v["og:image"] and "Now with \"more\" <b>words" in n["og:image:alt"] and requests.get(n["og:image"]).content != pic.content)
+check("an old address shows the present card, but not for good", old.content == requests.get(n["og:image"]).content and old.headers["Cache-Control"] == "no-store")
+api("PATCH", "entries/" + soon[0], L, json={"values": {"Title": "\u7bc0\u76ee"}}); n = tags(soon[0])
+check("without the letters to draw it there's no picture", "og:image" not in n and "more" in n["og:description"] and requests.get(v["og:image"]).status_code == 404)
+api("PATCH", "entries/" + soon[0], L, json={"values": {"Title": "Second *soon*"}}); v = tags(soon[0])
+check("no picture for titles that aren't there", [requests.get(APP + "/card/" + x).status_code for x in ["a" * 32 + "/x.png", "../x/x.png", "x/x.png"]] == [404] * 3 and "og:" not in e.get(APP + "/title/" + soon[0]).text)
+wp = hooked(name="Previews", address=ISS + "/api/webhooks/888888/links", events=["this_week"], look="link").json()["id"]; links = lambda: say("/api/webhooks/888888/links")
+check("the choice of previews is kept", api("PATCH", "webhooks/outgoing/" + wp, L, json={"name": "Links"}).status_code == 204 and next(h for h in api("GET", "webhooks/outgoing", L).json() if h["id"] == wp)["look"] == "link" and re.search(r'value="link" checked', e.get(APP + "/admin/webhooks").text) is not None)
+check("with previews the week is one message", api("POST", f"webhooks/outgoing/{wp}/this-week", L).status_code == 204 and (time.sleep(3) or len(links()) == 1) and re.search(r"\[\*\*Second \\\*soon\\\*\*\*\]\(" + re.escape(APP) + r"/title/\w+\?card=" + v["og:image"].split("/")[-1][:-4] + r"\)", links()[0][1]["content"]) and not links()[0][2])
+check("other messages have one link to preview", api("POST", f"webhooks/outgoing/{wp}/test", L).status_code == 204 and links()[1][1]["content"].count("?card=") == 1 and not links()[1][2] and "embeds" not in links()[1][1])
+api("PUT", "settings/browse_public", json={"value": "no"})
+check("while Browse is closed there are no previews, and pictures are sent instead", requests.get(v["og:image"], allow_redirects=False).status_code == 303 and "og:" not in requests.get(APP + "/title/" + soon[0]).text and api("POST", f"webhooks/outgoing/{wp}/test", L).status_code == 204 and links()[2][2].get("files[0]", b"")[:4] == b"\x89PNG")
+api("PUT", "settings/browse_public", json={"value": "yes"})
 for h in api("GET", "webhooks/outgoing", L).json(): api("DELETE", "webhooks/outgoing/" + h["id"], L)
 for p in soon: api("DELETE", "entries/" + p, L); api("DELETE", "trash/" + p)
 # A title that runs into the next year makes that year's tracker.

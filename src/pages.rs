@@ -44,7 +44,7 @@ static VERSION: LazyLock<String> = LazyLock::new(|| crypto::hash(concat!(include
 /// Dragging comes from SortableJS, kept in this repository so that nothing is ever loaded from elsewhere.
 const SORTABLE: &str = "sortable-1.15.7.min.js";
 
-fn shell(title: &str, body: Markup, arranging: bool) -> Html<String> {
+fn shell(title: &str, more: Markup, body: Markup, arranging: bool) -> Html<String> {
     let brand = brand::current();
     Html(
         html! {
@@ -55,6 +55,7 @@ fn shell(title: &str, body: Markup, arranging: bool) -> Html<String> {
                     meta name="viewport" content="width=device-width, initial-scale=1";
                     title { (title) " · " (brand.look.name) }
                     (brand.head())
+                    (more)
                     link rel="stylesheet" href={ "/assets/app.css?v=" (*VERSION) };
                     @if arranging { script src={ "/assets/" (SORTABLE) } defer {} }
                     script src={ "/assets/app.js?v=" (*VERSION) } defer {}
@@ -141,6 +142,7 @@ pub fn page_with(user: &User, title: &str, here: &str, ways: &Ways, body: Markup
     };
     shell(
         title,
+        html! {},
         html! {
             a .skip href="#main" { "Skip to content" }
             header .top.signed-in {
@@ -179,8 +181,14 @@ pub fn page_with(user: &User, title: &str, here: &str, ways: &Ways, body: Markup
 
 /// What people see without signing in: the logo, the years and a way to sign in.
 pub fn public_page(title: &str, ways: &Ways, body: Markup) -> Html<String> {
+    public_page_with(title, ways, html! {}, body)
+}
+
+/// The same with something more in the head.
+pub fn public_page_with(title: &str, ways: &Ways, head: Markup, body: Markup) -> Html<String> {
     shell(
         title,
+        head,
         html! {
             a .skip href="#main" { "Skip to content" }
             header .top {
@@ -201,7 +209,7 @@ pub fn csrf(user: &User) -> Markup {
 }
 
 pub fn message(title: &str, text: &str) -> Html<String> {
-    shell(title, html! { main .lone { div .panel { h1 { (title) } p { (text) } p { a .button href="/" { "Back to the start" } } } } }, false)
+    shell(title, html! {}, html! { main .lone { div .panel { h1 { (title) } p { (text) } p { a .button href="/" { "Back to the start" } } } } }, false)
 }
 
 pub fn login(next: &str) -> Html<String> {
@@ -209,6 +217,7 @@ pub fn login(next: &str) -> Html<String> {
     let next: String = url::form_urlencoded::byte_serialize(next.as_bytes()).collect();
     shell(
         "Sign in",
+        html! {},
         html! {
             main .lone {
                 // The heading says the name already.
