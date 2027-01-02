@@ -213,6 +213,9 @@ pub struct Waiting {
     pub page_id: String,
     pub title: String,
     pub season: String,
+    /// Its page on TMDB. Left out while it isn't connected to one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tmdb: Option<String>,
     /// The same show's rows in other years. What is decided for one goes for all.
     pub also: Vec<String>,
     pub changes: Vec<Offer>,
@@ -257,7 +260,8 @@ impl Title {
             .iter()
             .map(|(f, v)| Offer { field: f.clone(), now: now.get(f).cloned(), new: v.clone(), by_hand: self.by_hand.contains(f), now_video: None, new_video: None })
             .collect();
-        Waiting { page_id: self.id.clone(), title: self.one("Title"), season: self.one("Season"), also: vec![], changes }
+        let tmdb = Item::read(&self.item).map(|i| i.kind.page(i.id));
+        Waiting { page_id: self.id.clone(), title: self.one("Title"), season: self.one("Season"), tmdb, also: vec![], changes }
     }
 }
 
@@ -371,7 +375,7 @@ impl App {
         Ok(hits
             .iter()
             .filter(|h| h.kind == kind && h.title.trim().eq_ignore_ascii_case(name.trim()) && plausible(t, kind, &h.year))
-            .map(|h| format!("https://www.themoviedb.org/{}/{}", kind.path(), h.tmdb_id))
+            .map(|h| kind.page(h.tmdb_id))
             .find(|link| why == Why::Asked || !no.split(' ').any(|n| n == link)))
     }
 
@@ -743,7 +747,7 @@ pub async fn updates(State(app): State<Arc<App>>, Editor(user): Editor, Query(q)
                     (csrf(&user))
                     input type="hidden" name="id" value=(w.page_id);
                     input type="hidden" name="back" value=(q.title);
-                    h2 { a href={ "/title/" (w.page_id) } { (w.title) } small { (w.season) } }
+                    h2 { a href={ "/title/" (w.page_id) } { (w.title) } small { (w.season) } @if let Some(l) = &w.tmdb { small { a .tmdb href=(l) target="_blank" rel="noopener noreferrer" title="Read about it on TMDB" { "TMDB\u{a0}↗" } } } }
                     div .changes {
                         @for o in &w.changes {
                             @let bad = o.new_video.as_ref().is_some_and(|c| c.gone);

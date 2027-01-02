@@ -12,7 +12,7 @@ use crate::{
     error::{Fail, Res, Why},
     model::Row,
     outgoing::Event,
-    pages::{page, poster},
+    pages::{on_tmdb, page, poster},
     store::Title,
     tmdb::{self, Hit, Item, Kind, is_image_path, s, season_number},
     tracker::{Content, NewEntry, text_in, web_link},
@@ -553,6 +553,7 @@ pub async fn show(State(app): State<Arc<App>>, Editor(user): Editor) -> Res<Html
                     }
                     @if let Some(n) = &w.network { " · " (n) }
                     @if let Some(d) = &w.starts { " · " (dated(d)) } @else if let Some(y) = w.year { " · " (y) }
+                    @if let Some(id) = w.tmdb_id { " · " (on_tmdb(w.kind, id)) }
                 }
                 small {
                     @if !w.people.is_empty() { "Asked for by " (w.people.join(", ")) " " } @else { "Asked for " }

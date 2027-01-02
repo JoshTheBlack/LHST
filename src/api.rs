@@ -1373,7 +1373,7 @@ pub struct Created {
 /// Discord gets a picture of the title's card and a link, or an embed if `look` is `discord`. Any other address gets one JSON object with `event`, `text`, `title`, `type`, `season`, `tmdb_id`, `starts`, `ends`, `network`,
 /// `overview`, `tracker`, `person`, `link`, `image`, `poster`, `fields` (what the card shows, by name), `updates` (each with `field`, `now` and `new`) and `at`.
 ///
-/// `this_week` goes out once a week, at the day and US Eastern time in `weekly`, and is left out when nothing starts. Discord gets a list and then a card for each title. Any other
+/// `this_week` goes out once a week, at the day and US Eastern time in `weekly`, and is left out when nothing starts. Discord gets a list and then a card for each title, or only the list when `look` is `link` and no more than five titles start. Any other
 /// address gets one object with `titles`, each like the above, and `from`, the first of the seven days.
 #[utoipa::path(get, path = "/api/v1/webhooks/outgoing", responses((status = 200, body = Vec<OutgoingInfo>), (status = 403, body = Problem)))]
 async fn outgoing(State(app): AppState, KeyUser(u): KeyUser) -> Reply<Vec<OutgoingInfo>> {

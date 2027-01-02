@@ -177,8 +177,12 @@ section .inline + .inline { margin-top: 1rem; }
 .list li + li { border-top: 1px solid var(--line); }
 .list li > a, .list .row { display: flex; align-items: center; gap: .9rem; padding: .65rem .75rem; text-decoration: none; border-radius: 4px; }
 .list li > a:hover { background: var(--veil); }
-.list .done > a { opacity: .5; }
-.list .done > a:hover, .list .done > a:focus-visible { opacity: 1; }
+.list .beside { display: flex; align-items: center; }
+.list .beside > a:first-child { flex: 1; min-width: 0; }
+.tmdb { color: var(--soft); font-size: .88rem; white-space: nowrap; }
+.tmdb:hover { color: var(--ink); }
+.list .done > a:first-child { opacity: .5; }
+.list .done > a:first-child:hover, .list .done > a:first-child:focus-visible { opacity: 1; }
 .list .row form { margin: 0; }
 /* Boxes fill their line everywhere else, which here would leave the name no room. */
 .list .row > input { flex: 0 0 6.5rem; width: auto; }
@@ -383,7 +387,9 @@ a.card.later { background: var(--shade-3); }
 .written { display: block; max-width: 100%; border-radius: var(--radius); margin-bottom: 1.25rem; }
 .columns { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 1.25rem; }
 hr { border: 0; border-top: 1px solid var(--line); margin: 1.5rem 0; }
-.heading > .button + .remove { margin: 0; }
+.heading .outward { display: flex; align-items: center; gap: .75rem; margin-left: auto; }
+.heading .outward button, .heading .outward .button { margin: 0; }
+.heading .outward + .remove { margin: 0; }
 .remove { display: flex; align-items: center; margin-left: auto; }
 .remove label { cursor: pointer; }
 .remove .ask, .remove .sure { overflow: hidden; transition: max-width .38s cubic-bezier(.3, 1.2, .4, 1), opacity .22s, padding .3s, visibility .38s; }

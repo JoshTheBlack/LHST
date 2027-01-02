@@ -14,8 +14,8 @@ use crate::{
     layout::Piece,
     model::{Cell, Entry},
     notion::entry,
-    pages::{Ways, csrf, page_with},
-    tmdb::{list, s},
+    pages::{Ways, csrf, on_tmdb, page_with},
+    tmdb::{Item, list, s},
     tracker::{Tracker, Values, mismatches, web_link},
     vals,
     view::{Group, View, decoded, grouped, view, words},
@@ -618,6 +618,10 @@ pub async fn title_view(app: &Arc<App>, user: Option<&User>, (mut e, t): (Entry,
     let label = |name: &str| columns.iter().find(|c| c.name == name).map_or(name.to_string(), |c| c.label.clone());
     // Notion's fields can't be laid out here, so all of them are listed the way they always were.
     let pieces = if app.own() { app.template().await? } else { crate::layout::plain(&e) };
+    // A page without a preview is better than none.
+    let card = app.public_card(&e, &t, kept.as_ref()).await.map_err(|f| f.log()).ok();
+    let share = app.shared(&e, card.as_ref().map(|(_, version)| version.as_str()));
+    let item = kept.as_ref().and_then(|k| Item::read(&k.item));
     let mut form_shown = false;
     let mut parts: Vec<Markup> = vec![];
     for run in pieces.chunk_by(|a, b| a.is_row() && b.is_row()) {
@@ -632,7 +636,7 @@ pub async fn title_view(app: &Arc<App>, user: Option<&User>, (mut e, t): (Entry,
                     } @else if editor.is_some() { p { a .button href=(to("art")) { "Add artwork" } } }
                 }
             },
-            "@title" => heading(app, &e, !also.is_empty(), (user.is_some(), editor), &have, &mut hosts, m.view),
+            "@title" => heading(app, &e, !also.is_empty(), (user.is_some(), editor), &have, &mut hosts, m.view, (&share, item)),
             "@videos" => {
                 let pencil = to("videos");
                 let pencil = editor.map(|_| pencil.as_str());
@@ -707,11 +711,7 @@ pub async fn title_view(app: &Arc<App>, user: Option<&User>, (mut e, t): (Entry,
     let page = match user {
         Some(u) => page_with(u, &e.row.title, "/", &ways, body),
         None => {
-            // A page without a preview is better than none.
-            let head = app.preview(&e, &t, kept.as_ref()).await.unwrap_or_else(|f| {
-                f.log();
-                html! {}
-            });
+            let head = card.map_or(html! {}, |(c, version)| app.preview(&e, &c, &version));
             crate::pages::public_page_with(&e.row.title, &ways, head, body)
         }
     };
@@ -748,11 +748,26 @@ pub async fn details(State(app): State<Arc<App>>, Visitor(user): Visitor, Path(i
 }
 
 /// The title itself, with what can be done to it.
-fn heading(app: &App, e: &Entry, several: bool, (signed_in, editor): (bool, Option<&User>), have: &HashSet<String>, hosts: &mut Hosts, view: &str) -> Markup {
+#[allow(clippy::too_many_arguments)]
+fn heading(
+    app: &App,
+    e: &Entry,
+    several: bool,
+    (signed_in, editor): (bool, Option<&User>),
+    have: &HashSet<String>,
+    hosts: &mut Hosts,
+    view: &str,
+    (share, item): (&str, Option<Item>),
+) -> Markup {
     html! {
         div .heading {
             h1 { (icon(e, have, hosts)) (e.row.title) }
-            @if signed_in && !app.own() && web_link(&e.row.url, true).is_ok() { a .button href=(e.row.url) target="_blank" rel="noopener noreferrer" { "Open in Notion ↗" } }
+            div .outward {
+                @if let Some(i) = item { (on_tmdb(i.kind, i.id)) }
+                @if signed_in && !app.own() && web_link(&e.row.url, true).is_ok() { a .button href=(e.row.url) target="_blank" rel="noopener noreferrer" { "Open in Notion ↗" } }
+                span #share hidden { (share) }
+                button type="button" data-copy="share" title="Copy a link to paste into Discord" hidden { "Share" }
+            }
             @if let Some(u) = editor {
                 form .remove method="post" action={ "/title/" (e.row.page_id) } {
                     (csrf(u))

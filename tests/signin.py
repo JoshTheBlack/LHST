@@ -365,6 +365,7 @@ check("a test queues nothing", said({"event": "test", "title": None, "type": Non
 check("someone who stopped watching isn't a request", said({**full, "event": "unwatched"}) == "ignored" and queue() == [])
 rows_before = api("GET", "entries", L).text
 check("a title is queued", said(full) == "queued" and [(x["title"], x["season"], x["people"], x["through"], x["tmdb_id"], x["poster"]) for x in queue()] == [("Silo", 2, ["Josh"], ["Home " + evil], 125988, None)])
+check("a request leads to TMDB", 'href="https://www.themoviedb.org/tv/125988"' in e.get(APP + "/requests").text)
 check("the same delivery twice is one request", said(full) == "already_waiting" and len(queue()) == 1 and queue()[0]["people"] == ["Josh"])
 check("a second person joins the line", said({**full, "person": "Anna"}) == "already_waiting" and [x["people"] for x in queue()] == [["Josh", "Anna"]])
 check("another season has a line of its own", said({**full, "season": 3, "tmdb_id": "125988"}) == "queued" and len(queue()) == 2)
@@ -498,6 +499,16 @@ wp = hooked(name="Previews", address=ISS + "/api/webhooks/888888/links", events=
 check("the choice of previews is kept", api("PATCH", "webhooks/outgoing/" + wp, L, json={"name": "Links"}).status_code == 204 and next(h for h in api("GET", "webhooks/outgoing", L).json() if h["id"] == wp)["look"] == "link" and re.search(r'value="link" checked', e.get(APP + "/admin/webhooks").text) is not None)
 check("with previews the week is one message", api("POST", f"webhooks/outgoing/{wp}/this-week", L).status_code == 204 and (time.sleep(3) or len(links()) == 1) and re.search(r"\[\*\*Second \\\*soon\\\*\*\*\]\(" + re.escape(APP) + r"/title/\w+\?card=" + v["og:image"].split("/")[-1][:-4] + r"\)", links()[0][1]["content"]) and not links()[0][2])
 check("other messages have one link to preview", api("POST", f"webhooks/outgoing/{wp}/test", L).status_code == 204 and links()[1][1]["content"].count("?card=") == 1 and not links()[1][2] and "embeds" not in links()[1][1])
+for n in range(3): soon.append(begins(f"Busy {n}", 2))
+bz = hooked(name="Busy", address=ISS + "/api/webhooks/999999/busy", events=["this_week"], look="link").json()["id"]; busy = lambda: say("/api/webhooks/999999/busy")
+check("five titles still have previews", api("POST", f"webhooks/outgoing/{bz}/this-week", L).status_code == 204 and (time.sleep(3) or len(busy()) == 1) and busy()[0][1]["content"].count("?card=") == 5)
+soon.append(begins("Busy 3", 2)); api("POST", f"webhooks/outgoing/{bz}/this-week", L)
+for _ in range(25):
+    if len(busy()) >= 8: break
+    time.sleep(1)
+check("a week with more gets pictures", len(busy()) == 8 and "?card=" not in busy()[1][1]["content"] and busy()[1][1]["content"].count("/title/") == 6 and all(x[2].get("files[0]", b"")[:4] == b"\x89PNG" and "?card=" not in x[1]["content"] for x in busy()[2:]))
+shared = lambda html: unescape(re.search(r'<span id="share" hidden>([^<]*)</span>', html).group(1)); link = f"[Second \\*soon\\* · S02]({APP}/title/{soon[0]}?card=" + v["og:image"].split("/")[-1][:-4] + ")"
+check("a title can be shared by name", shared(requests.get(APP + "/title/" + soon[0]).text) == link == shared(e.get(APP + "/title/" + soon[0]).text))
 api("PUT", "settings/browse_public", json={"value": "no"})
 check("while Browse is closed there are no previews, and pictures are sent instead", requests.get(v["og:image"], allow_redirects=False).status_code == 303 and "og:" not in requests.get(APP + "/title/" + soon[0]).text and api("POST", f"webhooks/outgoing/{wp}/test", L).status_code == 204 and links()[2][2].get("files[0]", b"")[:4] == b"\x89PNG")
 api("PUT", "settings/browse_public", json={"value": "yes"})

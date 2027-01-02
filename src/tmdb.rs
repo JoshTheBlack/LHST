@@ -23,6 +23,11 @@ impl Kind {
             Kind::Movie => "movie",
         }
     }
+
+    /// Where people can read about it. Always the whole show, because a new season is often not listed there yet.
+    pub fn page(self, id: u64) -> String {
+        format!("https://www.themoviedb.org/{}/{id}", self.path())
+    }
 }
 
 /// A title or season on TMDB. It is saved as `tv:1399:2` or `movie:603`.

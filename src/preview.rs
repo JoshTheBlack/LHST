@@ -50,22 +50,41 @@ impl App {
         Ok(hash(&all).chars().take(16).collect())
     }
 
-    /// The part of a title page's head that other apps read. `e` has only what visitors may see.
-    pub async fn preview(self: &Arc<Self>, e: &Entry, t: &Tracker, own: Option<&Title>) -> Res<Markup> {
-        let c = self.card_of(e, t, own).await?;
+    /// A title's card as visitors see it, and its version.
+    pub async fn public_card(self: &Arc<Self>, e: &Entry, t: &Tracker, own: Option<&Title>) -> Res<(Card, String)> {
+        let mut e = e.clone();
+        for_visitor(self, None, std::iter::once(&mut e)).await?;
+        let c = self.card_of(&e, t, own).await?;
+        let version = self.card_version(&c).await?;
+        Ok((c, version))
+    }
+
+    /// A link to a title with its name, written the way chats take it. With the card's version in it, a title that changed gets a new preview.
+    pub fn shared(&self, e: &Entry, version: Option<&str>) -> String {
+        let mut name = String::new();
+        for c in title_of(e).chars() {
+            if matches!(c, '\\' | '[' | ']' | '*' | '_' | '~' | '`' | '|') {
+                name.push('\\');
+            }
+            name.push(c);
+        }
+        format!("[{name}]({}{})", self.title_link(&e.row.page_id), version.map_or(String::new(), |v| format!("?card={v}")))
+    }
+
+    /// The part of a title page's head that other apps read.
+    pub fn preview(&self, e: &Entry, c: &Card, version: &str) -> Markup {
         let picture = if c.can_be_drawn() {
-            Some(self.cfg.link(&format!("/card/{}/{}.png", e.row.page_id, self.card_version(&c).await?)))
+            Some(self.cfg.link(&format!("/card/{}/{version}.png", e.row.page_id)))
         } else {
             // Its artwork then, unless the address is one of Notion's, which soon stop working.
             let cover = c.cover.as_ref().filter(|_| self.own()).map(|u| if u.starts_with('/') { self.cfg.link(u) } else { u.clone() });
             cover.or_else(|| c.poster.as_ref().map(|p| image(p, "w780")))
         };
-        let title = if e.row.title.is_empty() { "Unnamed" } else { &e.row.title };
         let look = &brand::current().look;
-        Ok(html! {
+        html! {
             meta property="og:type" content="website";
             meta property="og:site_name" content=(look.name);
-            meta property="og:title" content={ (title) @if !e.row.season.is_empty() { " · " (e.row.season) } };
+            meta property="og:title" content=(title_of(e));
             meta property="og:url" content=(self.title_link(&e.row.page_id));
             meta name="theme-color" content=(look.accent);
             @if let Some(p) = &picture {
@@ -81,8 +100,13 @@ impl App {
                 // Without a picture, the words have to do.
                 meta property="og:description" content=(c.overview);
             }
-        })
+        }
     }
+}
+
+fn title_of(e: &Entry) -> String {
+    let title = if e.row.title.is_empty() { "Unnamed" } else { &e.row.title };
+    if e.row.season.is_empty() { title.into() } else { format!("{title} · {}", e.row.season) }
 }
 
 /// A title's card as a picture. An outdated address gets the present one, which is then not to be kept for long.

@@ -304,6 +304,11 @@ pub fn poster(path: Option<&String>) -> Markup {
     }
 }
 
+/// Leads to a title's page on TMDB, in a window of its own so that nobody loses their place.
+pub fn on_tmdb(kind: Kind, id: u64) -> Markup {
+    html! { a .tmdb href=(kind.page(id)) target="_blank" rel="noopener noreferrer" title="Read about it on TMDB" { "TMDB\u{a0}↗" } }
+}
+
 pub async fn home(State(app): AppState, Editor(user): Editor, Query(f): Query<Find>) -> Res<Html<String>> {
     if app.trackers().await?.is_empty() {
         return Ok(page(
@@ -355,7 +360,7 @@ pub async fn home(State(app): AppState, Editor(user): Editor, Query(f): Query<Fi
                 ul .list.panel {
                     @for h in &hits {
                         @let done = h.kind == Kind::Movie && !h.added.is_empty();
-                        li .done[done] {
+                        li .beside .done[done] {
                             a href=(with(&format!("/add/{}/{}", h.kind.path(), h.tmdb_id), &f.request)) {
                                 (poster(h.poster.as_ref()))
                                 span .what {
@@ -369,6 +374,7 @@ pub async fn home(State(app): AppState, Editor(user): Editor, Query(f): Query<Fi
                                     @else { "Add →" }
                                 }
                             }
+                            (on_tmdb(h.kind, h.tmdb_id))
                         }
                     }
                 }
@@ -533,7 +539,7 @@ pub async fn choose(State(app): AppState, Editor(user): Editor, Path((kind, id))
         html! {
             (back(&f.request))
             h1 { (title) }
-            p .soft { "Which season are you adding?" }
+            p .soft { "Which season are you adding? " (on_tmdb(Kind::Tv, id)) }
             @if seasons.is_empty() { p .empty { "TMDB doesn't list any seasons for this show yet." } }
             ul .list.panel {
                 @for x in seasons.iter().rev() {
@@ -807,7 +813,7 @@ async fn editor(app: &App, user: &User, d: &Draft, edited: Option<&NewEntry>, pr
     let body = html! {
         (back(request))
         h1 { (d.heading) }
-        p .soft { "Everything here can be changed, and nothing is sent until you've seen a preview." }
+        p .soft { "Everything here can be changed, and nothing is sent until you've seen a preview." @if let Some(id) = d.tmdb_id { " " (on_tmdb(d.kind, id)) } }
         @if let Some(y) = d.missing_year {
             div .notice {
                 p { "This starts in " (y) ", and there's no " (y) " tracker yet." }
@@ -1047,7 +1053,7 @@ async fn preview_page(app: &App, user: &User, t: &Tracker, e: &NewEntry, fields:
     };
     let body = html! {
         h1 { "Preview" }
-        p .soft { "Going into " (t.name) @for o in also { ", and " (o.name) " because it runs into that year" } "." }
+        p .soft { "Going into " (t.name) @for o in also { ", and " (o.name) " because it runs into that year" } "." @if let Some(id) = e.tmdb_id { " " (on_tmdb(e.kind, id)) } }
         @for m in e.mismatches(t) { p .notice { (m) } }
         @if let Some(d) = duplicate { p .notice.bad role="alert" { (d) " You can still add it as a second row." } }
         div .preview {

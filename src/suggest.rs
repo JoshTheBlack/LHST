@@ -8,7 +8,7 @@ use crate::{
     auth::{Visitor, now},
     error::{Fail, Res},
     hooks::caller,
-    pages::{Ways, page_with, poster, public_page},
+    pages::{Ways, on_tmdb, page_with, poster, public_page},
     requests::{Outcome, Wish, line},
     tmdb::{self, Hit, Kind, list, s},
 };
@@ -167,12 +167,13 @@ pub async fn search(State(app): State<Arc<App>>, guest: Guest, Query(f): Query<F
                     ul .list.panel {
                         @for h in &hits {
                             @let done = h.kind == Kind::Movie && !h.added.is_empty();
-                            li .done[done] {
+                            li .beside .done[done] {
                                 a href={ "/suggest/" (h.kind.path()) "/" (h.tmdb_id) } {
                                     (poster(h.poster.as_ref()))
                                     span .what { strong { (h.title) } small { (h.year) " · " @if h.kind == Kind::Tv { "TV" } @else { "Movie" } } }
                                     span .go { @if done { "On the tracker ✓" } @else if !h.added.is_empty() { (h.added.join(", ")) " on the tracker →" } @else { "Suggest →" } }
                                 }
+                                (on_tmdb(h.kind, h.tmdb_id))
                             }
                         }
                     }
@@ -225,7 +226,7 @@ pub async fn choose(State(app): State<Arc<App>>, guest: Guest, Path((kind, id)):
                         (poster(s(&d["poster_path"]).filter(|p| tmdb::is_image_path(p)).as_ref()))
                         span .what {
                             strong { (s(&d[name]).unwrap_or_default()) }
-                            small { (tmdb::day(&d[date]).map_or("No date yet".into(), |d| d.year().to_string())) " · " @if kind == Kind::Tv { "TV" } @else { "Movie" } }
+                            small { (tmdb::day(&d[date]).map_or("No date yet".into(), |d| d.year().to_string())) " · " @if kind == Kind::Tv { "TV" } @else { "Movie" } " · " (on_tmdb(kind, id)) }
                             @if let Some(o) = s(&d["overview"]) { p { (o) } }
                         }
                     }

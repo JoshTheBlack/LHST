@@ -49,6 +49,8 @@ const ROOM: usize = 500;
 const LARGEST: usize = 8 << 20;
 /// The most cards that follow a week's list.
 const CARDS: usize = 15;
+/// The most previews Discord adds to one message. A longer week gets pictures, so that no title goes without its card.
+const PREVIEWS: usize = 5;
 /// Discord's mark for a message that makes no sound.
 const QUIET: u32 = 1 << 12;
 
@@ -417,7 +419,14 @@ impl Card {
             .take(6)
             .map(|(n, now, new)| format!("\n- {}: {}", plain(n), if n == MATCH { plain(&cut(new, 180)) } else { format!("{} → **{}**", blank(now), blank(new)) }));
         let decide = if self.updates.is_empty() { String::new() } else { format!("\n[Decide under Updates](<{}>)", app.cfg.link("/updates")) };
-        self.linked(preview) + &changes.collect::<String>() + &decide
+        let read = self.read_up().map_or(String::new(), |l| format!("\n[Read about it on TMDB](<{l}>)"));
+        self.linked(preview) + &changes.collect::<String>() + &decide + &read
+    }
+
+    /// Where to read about a title that someone asked for. One on a tracker, which is the only kind to name it, has a page here that says enough.
+    fn read_up(&self) -> Option<String> {
+        let kind = if self.movie { Kind::Movie } else { Kind::Tv };
+        self.tmdb_id.filter(|_| self.tracker.is_empty()).map(|id| kind.page(id))
     }
 
     /// The card in words, for those who can't see it.
@@ -438,6 +447,9 @@ impl Card {
         let mut lines: Vec<String> = self.lines.iter().map(line).filter(|l| !l.trim().is_empty()).collect();
         if !self.updates.is_empty() {
             lines.push(format!("\n[Decide under Updates]({})", app.cfg.link("/updates")));
+        }
+        if let Some(l) = self.read_up() {
+            lines.push(format!("\n[Read about it on TMDB]({l})"));
         }
         let blank = |v: &str| if v.is_empty() { "Blank".to_string() } else { plain(&cut(v, 300)) };
         let updates = self
@@ -652,7 +664,7 @@ impl App {
     /// Queues a card for each title on a week's list. Only Discord gets those, as the list has everything for other apps.
     async fn queue_cards(&self, hook: &Outgoing, titles: &[String], time: i64) -> Res<()> {
         // With previews, the list has them already.
-        if self.look_for(hook).await? == Look::Link {
+        if self.week_has_previews(hook, titles.len()).await? {
             return Ok(());
         }
         for (i, id) in titles.iter().take(CARDS).enumerate().filter(|_| hook.discord) {
@@ -692,8 +704,9 @@ impl App {
     /// The message about a week.
     async fn week(self: &Arc<Self>, o: &Outgoing, from: Date) -> Res<Option<Body>> {
         let mut cards = vec![];
-        for id in self.starting(from).await? {
-            cards.extend(self.card(Event::ThisWeek, &id).await?);
+        let titles = self.starting(from).await?;
+        for id in &titles {
+            cards.extend(self.card(Event::ThisWeek, id).await?);
         }
         if cards.is_empty() {
             return Ok(None);
@@ -714,7 +727,7 @@ impl App {
             )));
         }
         let mut content = cut(&filled(template, |n| about(n).map(|v| if n == "link" { v } else { plain(&v) })), 900);
-        let previews = self.look_for(o).await? == Look::Link;
+        let previews = self.week_has_previews(o, titles.len()).await?;
         for (i, c) in cards.iter().enumerate() {
             let version = if previews { Some(self.card_version(c).await?) } else { None };
             let date = day(&c.starts).map(|d| d.strftime("%a, %b %-d").to_string()).unwrap_or_default();
@@ -749,10 +762,14 @@ impl App {
         Ok(if closed { Look::Card } else { o.look })
     }
 
+    async fn week_has_previews(&self, o: &Outgoing, titles: usize) -> Res<bool> {
+        Ok(titles <= PREVIEWS && self.look_for(o).await? == Look::Link)
+    }
+
     async fn body(&self, o: &Outgoing, event: &str, template: &str, card: &Card, quiet: bool) -> Res<Body> {
-        // A request has no page yet that Discord could open.
+        // A request has no page yet that Discord could open. The quiet ones are a week's cards, which are only sent when its list has no previews.
         let look = match self.look_for(o).await? {
-            Look::Link if event == Event::Request.about().name => Look::Card,
+            Look::Link if quiet || event == Event::Request.about().name => Look::Card,
             look => look,
         };
         Ok(if o.discord { Body::Form(self.discord(look, template, card, quiet).await) } else { Body::Json(card.plain_json(self, event, &filled(template, |n| card.value(n)))) })
@@ -1167,7 +1184,7 @@ pub async fn section(app: &App, user: &User) -> Res<Markup> {
                     label .tick { input type="radio" name="look" value="card" checked[look == Look::Card]; span { "A picture of the tracker's card" } }
                     label .tick { input type="radio" name="look" value="discord" checked[look == Look::Discord]; span { "Discord's own layout, as text" } }
                     label .tick { input type="radio" name="look" value="link" checked[look == Look::Link]; span { "Links that Discord previews with the card" } }
-                    em .hint { "With links, a week is one message, and Discord previews the first few titles in it. It must be able to open the tracker, so while Browse is closed to visitors, pictures are sent instead." }
+                    em .hint { "With links, a week is one message with a preview of each title. Pictures are sent instead when more than " (PREVIEWS) " titles start, because Discord doesn't preview more, and while Browse is closed to visitors, because Discord can't open the tracker then." }
                 }
                 button .main name="do" value=(if o.is_some() { "out-change" } else { "out-add" }) { (if o.is_some() { "Save" } else { "Create webhook" }) }
             }
