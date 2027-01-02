@@ -333,6 +333,7 @@ async fn run() -> Result<(), String> {
     app.find_titles().await.map_err(say)?;
     app.load_brand().await.map_err(say)?;
     app.load_suggesting().await.map_err(say)?;
+    app.load_week_start().await.map_err(say)?;
     app.gather_logos().await.unwrap_or_else(|f| f.log());
     tokio::spawn(refresh::keep_up(app.clone()));
     tokio::spawn(sync::keep_in_step(app.clone()));

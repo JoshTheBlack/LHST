@@ -248,6 +248,8 @@ if (timelines.length) {
         m.el.firstElementChild.textContent = w > 118 ? m.name : w > 42 ? m.name.slice(0, 3) : m.name[0];
       }
       for (const l of t.marks) for (const k of ["x1", "x2"]) l.el.setAttribute(k, l.x * to);
+      // Weeks this close together would only be a haze.
+      t.el.classList.toggle("far", to < 0.4);
       let end = t.width * to;
       for (const b of t.bars) {
         b.bar.setAttribute("x", b.x * to);

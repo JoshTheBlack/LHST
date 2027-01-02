@@ -239,6 +239,7 @@ impl App {
             "notion_token" => ("notion_token", "Notion"),
             "browse_public" if matches!(value, "yes" | "no") => ("browse_public", "public Browse"),
             "suggestions" if matches!(value, "yes" | "no") => ("suggestions", "suggestions"),
+            "week_start" if crate::dates::WEEK_DAYS.contains(&value) => ("week_start", "start of the week"),
             "tmdb_key" => ("tmdb_key", "TMDB"),
             _ => return Err(Fail::new(404, "There is no such setting.")),
         };
@@ -246,9 +247,12 @@ impl App {
             return Err(Fail::bad("That key can't be saved."));
         }
         self.save_setting(name, value).await?;
-        self.record(&by.name, &format!("Changed the {label} {}", if matches!(name, "browse_public" | "suggestions") { "setting" } else { "key" })).await;
+        self.record(&by.name, &format!("Changed the {label} {}", if matches!(name, "browse_public" | "suggestions" | "week_start") { "setting" } else { "key" })).await;
         if name == "suggestions" {
             self.load_suggesting().await?;
+        }
+        if name == "week_start" {
+            self.load_week_start().await?;
         }
         Ok(())
     }
@@ -870,6 +874,14 @@ pub async fn settings(State(app): AppState, a: Admin) -> Res<Html<String>> {
                         }
                         button name="do" value="suggestions" { "Save" }
                     }
+                    form .inline method="post" {
+                        (csrf(&a.0))
+                        label .field { span { "Weeks start on" }
+                            select name="value" { @for (n, d) in crate::dates::WEEK_DAYS.iter().enumerate() { option value=(d) selected[n as i8 == crate::dates::week_start().to_monday_zero_offset()] { (d[..1].to_uppercase()) (d[1..]) } } }
+                            em .hint { "Where timelines have the line for each week." }
+                        }
+                        button name="do" value="week_start" { "Save" }
+                    }
                 @if app.own() {
                     p .soft { "Single fields can be hidden from visitors under " a href="/admin/layout/fields" { "Layout" } "." }
                 } @else { p { "Visitors see every field, up to a few minutes behind Notion. Hiding fields, Layout and TMDB updates start working once titles are kept in this app. Notion can stay in use: changes go both ways until you turn it off." } }
@@ -941,7 +953,7 @@ pub async fn change_settings(State(app): AppState, s: Submitted) -> Res<Response
             app.record(&s.user.name, &format!("Moved {n} pictures {}", if way == "pictures-out" { "to S3 storage" } else { "into the database" })).await;
             return Ok(Redirect::to("/admin/settings").into_response());
         }
-        name @ ("notion_token" | "tmdb_key" | "browse_public" | "suggestions") => {
+        name @ ("notion_token" | "tmdb_key" | "browse_public" | "suggestions" | "week_start") => {
             app.change_setting(&s.user, name, s.form.get("value")).await?;
             return Ok(Redirect::to("/admin/settings").into_response());
         }

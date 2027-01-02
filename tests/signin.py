@@ -297,6 +297,29 @@ r = api("POST", "entries", L, json=both).json(); other = (r.get("also") or [{}])
 hand = api("POST", "entries", L, json={**both, "tmdb_id": 9, "tracker": y27, "values": {**both["values"], "Title": "By hand", "Air Dates": {"start": "2027-02-01", "end": "2027-03-01"}, "Year": "2027", "Quarter": "Q1"}}).json()
 api("PATCH", "entries/" + hand["page_id"], L, json={"values": {"Air Dates": {"start": "2026-12-20", "end": "2027-03-01"}}})
 check("dates moved back over New Year add the year before", [x["year"] for x in one(hand["page_id"]).json()["also"]] == [2026] and api("DELETE", "entries/" + hand["page_id"], L).status_code == 204)
+# Which years a title is listed in
+def listings():
+    yr = {t["year"]: t["id"] for t in api("GET", "trackers", L).json()}; y1, y2 = sorted(yr)[:2]
+    def put_in(y, title, cat="Television", dates=None, **k): return api("POST", "entries", L, json={"kind": "tv" if cat == "Television" else "movie", "tracker": yr[y], "values": {"Title": title, "Category": cat, **({"Season": "S01"} if cat == "Television" else {}), **({"Air Dates": dict(zip(["start", "end"], dates))} if dates else {})}, **k}).json()["page_id"]
+    def years_of(title): return [y for y in sorted(yr) for x in api("GET", "entries?tracker=" + yr[y], L).json() if x["title"] == title]
+    def list_in(id, *y): return api("PUT", f"entries/{id}/years", L, json={"years": list(y)})
+    early, late = (f"{y1}-03-24", f"{y1}-05-05"), (f"{y2}-03-24", f"{y2}-05-05")
+    u1 = put_in(y2, "Undated one"); r = list_in(u1, y1); check("an undated title can be moved to another year", r.json() == {"page_id": u1} and years_of("Undated one") == [y1] and f'"{y1}"' in field(u1, "Year"))
+    check("it can be in both, or go back to one", list_in(u1, y1, y2).status_code == 200 and years_of("Undated one") == [y1, y2] and list_in(u1, y1).json() == {"page_id": u1} and years_of("Undated one") == [y1])
+    check("but not in none, or one without a tracker", [list_in(u1, *y).status_code for y in [[], [1999]]] == [400, 400] and years_of("Undated one") == [y1])
+    d1, d2 = put_in(y1, "Devil", dates=early), put_in(y2, "Devil", dates=early, allow_duplicate=True); check("a second entry in the wrong year can be taken off it", list_in(d2, y1).json() == {"page_id": d1} and years_of("Devil") == [y1] and f"/title/{d1}" in e.get(APP + "/title/" + d2, allow_redirects=False).headers["Location"])
+    w1, w2 = put_in(y1, "Twins"), put_in(y2, "Twins", dates=late, allow_duplicate=True); api("PATCH", "entries/" + w2, L, json={"values": {"Air Dates": dict(zip(["start", "end"], early)), "Logline": "The newer"}}); check("new dates join an entry that is there already", years_of("Twins") == [y1] and "The newer" in api("GET", "entries/" + w1, L).text)
+    f1 = put_in(y2, "Film", "Movie", late); api("PATCH", "entries/" + f1, L, json={"values": {"Air Dates": dict(zip(["start", "end"], early))}}); check("a movie follows its date to the year before", years_of("Film") == [y1])
+    x = e.get(APP + f"/title/{u1}?v=&edit=fields").text; was = unescape(re.search(r'name="was" value="([^"]*)"', x).group(1)); form = [("csrf", te), ("part", "fields"), ("v", ""), ("was", was), ("f:Title", "Undated one"), ("f:Category", "Television"), ("f:Season", "S01"), ("f:Year", str(y1)), ("was_listed", str(y1))]
+    r = e.post(APP + f"/title/{u1}/edit", data=form + [("listed", str(y1)), ("listed", str(y2))], allow_redirects=False); check("the years can be ticked on the page", 'name="was_listed" value="%s"' % y1 in x and r.status_code == 303 and years_of("Undated one") == [y1, y2])
+    x = e.post(APP + f"/title/{u1}/edit", data=form[:-1] + [("was_listed", f"{y1},{y2}")]); check("leaving all of them out is refused", "at least one year" in x.text and years_of("Undated one") == [y1, y2])
+    e.post(APP + "/title/" + u1, data={"csrf": te, "only": str(y1)}); left = years_of("Undated one"); check("a title can be removed from one year only", left == [y2])
+    for id in [u1, d1, d2, w1, w2, f1]: api("DELETE", "entries/" + id, L)
+    for n in ["Undated one", "Devil", "Twins", "Film"]:
+        for y in yr:
+            for x in api("GET", "entries?tracker=" + yr[y], L).json(): x["title"] == n and api("DELETE", "entries/" + x["page_id"], L)
+    for x in api("GET", "trash", L).json(): x["title"] in ["Undated one", "Devil", "Twins", "Film"] and api("DELETE", "trash/" + x["page_id"])
+listings()
 lone = {"kind": "tv", "season": 3, "values": {"Title": "Nowhere", "Category": "Television", "Season": "S03", "Air Dates": {"start": "2026-12-20", "end": "2027-01-20"}}}
 made = api("POST", "entries", L, json=lone).json(); pid2 = made.get("page_id", "x"); second = (made.get("also") or [{}])[0].get("page_id", "x")
 check("a title can be added without TMDB, and its filing worked out", all(w in field(pid2, n) for n, w in [("Quarter", "Q4"), ("Year", '"2026"'), ("Week Day", "Sun")]) and "2026-2027" in field(second, "Year"))
@@ -507,7 +530,15 @@ for _ in range(25):
     if len(busy()) >= 8: break
     time.sleep(1)
 check("a week with more gets pictures", len(busy()) == 8 and "?card=" not in busy()[1][1]["content"] and busy()[1][1]["content"].count("/title/") == 6 and all(x[2].get("files[0]", b"")[:4] == b"\x89PNG" and "?card=" not in x[1]["content"] for x in busy()[2:]))
+film = api("POST", "entries", L, json={"kind": "movie", "tracker": api("GET", "trackers", L).json()[0]["id"], "values": {"Title": "Only a film", "Category": "Movie", "Air Dates": {"start": str(start + datetime.timedelta(2)), "end": str(start + datetime.timedelta(8))}}}).json()["page_id"]; soon.append(film)
+ws, wm = [hooked(name=n, address=ISS + "/sink/" + n, events=["this_week", "edited"], titles=n).json()["id"] for n in ["shows", "movies"]]; names = lambda n: [t["title"] for t in say("/sink/" + n)[-1][1]["titles"]]
+check("shows and movies can go to different places", [api("POST", f"webhooks/outgoing/{w}/this-week", L).status_code for w in [ws, wm]] == [204] * 2 and names("movies") == ["Only a film"] and len(names("shows")) == 6 and "Only a film" not in names("shows"))
+check("a test fits the choice, which is kept and shown", api("POST", f"webhooks/outgoing/{wm}/test", L).status_code == 204 and say("/sink/movies")[-1][1]["title"] == "Only a film" and api("PATCH", "webhooks/outgoing/" + wm, L, json={"name": "Films"}).status_code == 204 and next(h for h in api("GET", "webhooks/outgoing", L).json() if h["id"] == wm)["titles"] == "movies" and re.search(r'value="movies" checked', e.get(APP + "/admin/webhooks").text) is not None)
+n = len(say("/sink/shows")); sql("UPDATE outbox SET due = 0") if api("PATCH", "entries/" + film, L, json={"values": {"Logline": "About a film"}}).status_code == 204 else None; api("PATCH", "webhooks/outgoing/" + ws, L, json={"name": "Shows"}); time.sleep(3)
+check("other messages go by it too", len(say("/sink/shows")) == n and say("/sink/movies")[-1][1]["event"] == "edited")
+api("DELETE", "entries/" + film, L); nothing = api("POST", f"webhooks/outgoing/{wm}/this-week", L); check("a week without movies says so", nothing.status_code == 400 and "No movies" in nothing.text)
 shared = lambda html: unescape(re.search(r'<span id="share" hidden>([^<]*)</span>', html).group(1)); link = f"[Second \\*soon\\* · S02]({APP}/title/{soon[0]}?card=" + v["og:image"].split("/")[-1][:-4] + ")"
+check("a title's address can be shared", f'<span id="address" hidden>{APP}/title/{soon[0]}</span>' in requests.get(APP + "/title/" + soon[0]).text)
 check("a title can be shared by name", shared(requests.get(APP + "/title/" + soon[0]).text) == link == shared(e.get(APP + "/title/" + soon[0]).text))
 api("PUT", "settings/browse_public", json={"value": "no"})
 check("while Browse is closed there are no previews, and pictures are sent instead", requests.get(v["og:image"], allow_redirects=False).status_code == 303 and "og:" not in requests.get(APP + "/title/" + soon[0]).text and api("POST", f"webhooks/outgoing/{wp}/test", L).status_code == 204 and links()[2][2].get("files[0]", b"")[:4] == b"\x89PNG")
@@ -522,6 +553,7 @@ def suggest(ip, **k): return requests.post(APP + "/suggest", data={"kind": "tv",
 check("visitors can suggest titles", "Suggest a title" in requests.get(APP + "/").text and requests.get(APP + "/suggest").status_code == 200 and "Suggest a title" in e.get(APP + "/suggest").text)
 check("but not from another site", suggest("203.0.112.1", **{"Sec-Fetch-Site": "cross-site"}).status_code == 403 and suggest("203.0.112.1", data={"kind": "person"}).status_code == 404 and suggest("203.0.112.1", data={"season": "x"}).status_code == 400)
 r = [suggest("203.0.112.2") for _ in range(11)]; check("nor without end", all(x.status_code != 429 for x in r[:10]) and r[10].status_code == 429 and int(r[10].headers["Retry-After"]) > 60 and suggest("203.0.112.3").status_code != 429)
+check("weeks start on a Sunday, or any other day", api("GET", "settings").json()["week_start"] == "sunday" and post(a, "/admin/settings", csrf=t, do="week_start", value="monday").status_code == 303 and api("GET", "settings").json()["week_start"] == "monday" and api("PUT", "settings/week_start", json={"value": "someday"}).status_code == 404 and post(e, "/admin/settings", csrf=te, do="week_start", value="friday").status_code == 403 and api("PUT", "settings/week_start", json={"value": "sunday"}).status_code == 204)
 check("only administrators can turn suggestions off", post(e, "/admin/settings", csrf=te, do="suggestions", value="no").status_code == 403 and post(a, "/admin/settings", csrf=t, do="suggestions", value="no").status_code == 303 and api("GET", "settings").json()["suggestions"] is False)
 check("then there's nothing to see or send", "Suggest a title" not in requests.get(APP + "/").text and requests.get(APP + "/suggest").status_code == 404 and requests.get(APP + "/suggest/tv/5").status_code == 404 and suggest("203.0.112.4").status_code == 404)
 check("and they can be turned on again", api("PUT", "settings/suggestions", json={"value": "yes"}).status_code == 204 and requests.get(APP + "/suggest").status_code == 200 and api("PUT", "settings/suggestions", json={"value": "maybe"}).status_code == 404)

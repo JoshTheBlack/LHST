@@ -373,7 +373,12 @@ pub fn video_form(user: &User, e: &Entry, s: &Suggestions, there: &[(String, Str
 }
 
 /// `was` is the title as the person first saw it, and `now` is what the boxes hold.
-pub fn fields_form(user: &User, e: &Entry, fields: &[Field], was: &Values, now: &Values, view: &str, back: &str) -> Markup {
+pub fn fields_form(user: &User, e: &Entry, fields: &[Field], was: &Values, now: &Values, (years, listed): (&[i64], &[i64]), (view, back): (&str, &str)) -> Markup {
+    // What was ticked before, if the form comes back with a problem.
+    let ticked = |y: &i64| match now.get(YEARS) {
+        Some(Content::Many(v)) => v.contains(&y.to_string()),
+        _ => listed.contains(y),
+    };
     let styled = |f: &&Field| matches!(e.cell(&f.name), Some(Cell::Text(r)) if f.kind == "rich_text" && r.iter().any(|r| r.bold || r.italic || r.link.is_some()));
     let notes: BTreeMap<String, String> =
         fields.iter().filter(styled).map(|f| (f.name.clone(), "This has bold, italics or links. Changing it here turns it into plain text.".into())).collect();
@@ -384,12 +389,22 @@ pub fn fields_form(user: &User, e: &Entry, fields: &[Field], was: &Values, now: 
             input type="hidden" name="was" value=(serde_json::to_string(was).unwrap_or_default());
             div .grid { @for f in fields.iter().filter(small) { (input(f, now, &notes)) } }
             @for f in fields.iter().filter(|f| !small(f)) { (input(f, now, &notes)) }
+            @if years.len() > 1 {
+                fieldset .listed { legend { "Listed in" }
+                    input type="hidden" name="was_listed" value=(listed.iter().map(i64::to_string).collect::<Vec<_>>().join(","));
+                    div .inline { @for y in years { label .tick { input type="checkbox" name="listed" value=(y) checked[ticked(y)]; span { (y) } } } }
+                    em .hint { "Usually follows the air dates. A choice made here lasts until they change." }
+                }
+            }
             (closing(back))
         }
     }
 }
 
 // ---- Saving ----
+
+/// Where the form keeps the ticked years among the fields. No field can have this name.
+const YEARS: &str = "@years";
 
 /// What the person changed, going by the title as they first saw it. Fields someone else has
 /// changed since then come back separately when both changed the same one.
@@ -423,6 +438,9 @@ pub async fn save(State(app): State<Arc<App>>, Path(id): Path<String>, s: Submit
     let mut c = Change::default();
     let mut clash = None;
     let mut boxes = now.clone();
+    let years: Vec<String> = s.form.0.iter().filter(|(k, _)| k == "listed").map(|(_, v)| v.clone()).collect();
+    let years = Some(years).filter(|y| part == "fields" && app.own() && s.form.0.iter().any(|(k, _)| k == "was_listed") && y.join(",") != s.form.get("was_listed"));
+    let wanted: Option<Vec<i64>> = years.as_ref().map(|y| y.iter().filter_map(|y| y.parse().ok()).collect());
     let made = match part {
         "art" => chosen_cover(&app, &s).await.map(|cover| c.cover = cover),
         "videos" => {
@@ -442,11 +460,25 @@ pub async fn save(State(app): State<Arc<App>>, Path(id): Path<String>, s: Submit
             }
         }),
     };
+    if let Some(y) = years {
+        boxes.insert(YEARS.into(), Content::Many(y));
+    }
+    let saved = async |c: Change| {
+        if wanted.as_ref().is_some_and(Vec::is_empty) {
+            return Err(Fail::bad("Choose at least one year to list it in."));
+        }
+        app.change_title(&s.user, &e, &t, &fields, c).await?;
+        match wanted {
+            // New dates may have moved it already.
+            Some(w) => app.list_in(&s.user, &app.moved_to(&id).await?.unwrap_or(id.clone()), &w).await,
+            None => Ok(id.clone()),
+        }
+    };
     let problem = match (made, clash) {
         (Err(f), _) => f.message,
         (_, Some(m)) => m,
-        _ => match app.change_title(&s.user, &e, &t, &fields, c).await {
-            Ok(()) => return Ok(Redirect::to(&format!("{}&saved={part}#{part}", board::title_address(&e.row.page_id, s.form.get("v")))).into_response()),
+        _ => match saved(c).await {
+            Ok(now) => return Ok(Redirect::to(&format!("{}&saved={part}#{part}", board::title_address(&now, s.form.get("v")))).into_response()),
             Err(f) => {
                 f.log();
                 f.message

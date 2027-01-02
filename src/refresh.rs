@@ -487,9 +487,10 @@ impl App {
         let Some(mut home) = all.iter().find(|x| x.source == t.source).map(|x| x.year) else { return Ok(()) };
         if let Some(begins) = t.start().map(|d| d.year() as i64) {
             // A show that starts late in the year before belongs with this one, as the Lorehounds file them.
-            let fits = begins == home || begins + 1 == home;
+            let fits = begins == home || (begins + 1 == home && t.is_show());
             // A show listed in several years gains and loses rows instead, once it has been saved.
-            if !fits && t.run.is_empty() {
+            let alone = t.run.is_empty() || (!t.is_show() && self.siblings(t).await?.iter().all(|x| x.removed > 0));
+            if !fits && alone {
                 let to = match all.into_iter().find(|x| x.year == begins) {
                     None if self.makes_year(begins).await? => Some(self.add_year(by, begins).await?),
                     known => known,

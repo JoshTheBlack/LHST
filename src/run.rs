@@ -75,7 +75,7 @@ impl Key {
 }
 
 impl Title {
-    fn is_show(&self) -> bool {
+    pub fn is_show(&self) -> bool {
         self.one("Category") == "Television"
     }
 
@@ -88,7 +88,9 @@ impl Title {
 
     /// Files it by its start date, as the Lorehounds do: in the later year, under Q1 of “2026-2027”.
     fn file(&mut self, year: i64) {
-        let Some(start) = self.start() else { return };
+        let Some(start) = self.start() else {
+            return self.set("Year", &Content::One(year.to_string()));
+        };
         let (quarter, both) = quarter_year(start, year);
         for (name, v) in [("Quarter", quarter), ("Year", both)] {
             if !self.by_hand.iter().any(|h| h == name) {
@@ -194,7 +196,7 @@ pub fn removal(what: &str) -> Option<&str> {
 
 impl App {
     /// The same show's rows in other years, including any in the trash.
-    async fn siblings(&self, t: &Title) -> Res<Vec<Title>> {
+    pub async fn siblings(&self, t: &Title) -> Res<Vec<Title>> {
         if t.run.is_empty() { Ok(vec![]) } else { self.of_run(&t.run, &t.id).await }
     }
 
@@ -356,8 +358,20 @@ impl App {
             return Ok(());
         }
         let key = Key::of(&t);
-        if self.own_titles(&to.source).await?.iter().any(|x| Key::of(x).same_season(&key)) {
-            // Someone put it there by hand. The two are joined separately.
+        let there: Vec<Title> = self.own_titles(&to.source).await?.into_iter().filter(|x| Key::of(x).same_season(&key)).collect();
+        if let Some(twin) = there.first() {
+            // Someone put it there by hand. With several, or other dates, nothing says that it's the same one.
+            let theirs = Key::of(twin);
+            let same = theirs.dates.is_none() || key.dates.is_none() || theirs.one_run(&key);
+            if there.len() == 1 && same && self.siblings(twin).await?.iter().all(|x| x.removed > 0) {
+                if t.run.is_empty() {
+                    t.run = crypto::id();
+                }
+                let lost: Vec<Change> = t.absorb(twin).into_iter().map(|c| Change { from: to.year.to_string(), ..c }).collect();
+                self.db().run("UPDATE titles SET run = ? WHERE id = ?", vals![&t.run, &twin.id]).await?;
+                self.save_title(&t).await?;
+                self.record_changes(&by.name, &format!("Joined “{name}” with its entry in {}", to.name), &lost).await;
+            }
             return Ok(());
         }
         if t.run.is_empty() {
@@ -400,6 +414,59 @@ impl App {
             self.record(&by.name, &format!("Took “{}” off {from}, because its new dates are outside that year. It's in the trash. ({})", x.one("Title"), x.id)).await;
         }
         Ok(())
+    }
+
+    /// Lists a title in exactly these years, whatever its dates say. That lasts until its dates change.
+    /// Returns the ID of a row it still has, which is this one unless its year was left out.
+    pub async fn list_in(&self, by: &User, id: &str, wanted: &[i64]) -> Res<String> {
+        if wanted.is_empty() {
+            return Err(Fail::bad("Choose at least one year to list it in."));
+        }
+        let _only = self.editing.lock().await;
+        let years = self.trackers().await?;
+        if let Some(y) = wanted.iter().find(|w| !years.iter().any(|y| y.year == **w)) {
+            return Err(Fail::bad(format!("There's no {y} tracker yet.")));
+        }
+        let to: Vec<&Tracker> = years.iter().filter(|y| wanted.contains(&y.year)).collect();
+        let t = self.own_title(id).await?;
+        let name = t.one("Title");
+        let named = |source: &str| years.iter().find(|y| y.source == source).map(|y| y.name.clone()).unwrap_or_default();
+        let others = self.siblings(&t).await?;
+        let key = Key::of(&t);
+        let mut go: Vec<Title> = others.iter().filter(|x| x.removed == 0).chain([&t]).filter(|x| !to.iter().any(|y| y.source == x.source)).cloned().collect();
+        for y in &to {
+            if t.source == y.source || others.iter().any(|x| x.removed == 0 && x.source == y.source) {
+                continue;
+            }
+            let known = others.iter().any(|x| x.source == y.source) || self.own_titles(&y.source).await?.iter().any(|x| Key::of(x).same_season(&key));
+            match go.pop_if(|_| !known) {
+                // Moving keeps its address and whatever else was written on its page.
+                Some(mut x) => {
+                    let from = named(&x.source);
+                    x.source = y.source.clone();
+                    x.by_hand.retain(|h| !filed(h));
+                    x.updates.retain(|k, _| !filed(k));
+                    x.file(y.year);
+                    self.learn_options(&x.values()).await?;
+                    self.write_title(&x).await?;
+                    self.record(&by.name, &format!("Moved “{name}” from {from} to {}", y.name)).await;
+                }
+                None => self.bridge(by, id, y).await?,
+            }
+        }
+        let t = self.own_title(id).await?;
+        let rows: Vec<Title> = self.siblings(&t).await?.into_iter().filter(|x| x.removed == 0).chain([t]).collect();
+        if let Some(y) = to.iter().find(|y| !rows.iter().any(|x| x.source == y.source)) {
+            return Err(Fail::new(409, format!("{} already has another entry for this season of “{name}”. Remove that one first.", y.name)));
+        }
+        for x in go {
+            self.mark_removed(&x.id, now()).await?;
+            self.record(&by.name, &format!("Took “{name}” off {}. It's in the trash. ({})", named(&x.source), x.id)).await;
+        }
+        self.changed.notify_one();
+        self.rows.lock().await.clear();
+        let stays = |x: &&Title| to.iter().any(|y| y.source == x.source);
+        Ok(rows.iter().filter(stays).find(|x| x.id == id).or(rows.iter().find(stays)).map_or(id.into(), |x| x.id.clone()))
     }
 
     // ---- Joining ----

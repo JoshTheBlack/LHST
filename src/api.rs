@@ -176,6 +176,7 @@ pub fn router() -> (axum::Router<Arc<App>>, utoipa::openapi::OpenApi) {
         .routes(routes!(draft))
         .routes(routes!(rows, add))
         .routes(routes!(entry, edit, remove))
+        .routes(routes!(list_in))
         .routes(routes!(suggestions))
         .routes(routes!(views))
         .routes(routes!(view))
@@ -321,11 +322,35 @@ async fn add(State(app): AppState, KeyUser(u): KeyUser, body: Result<Json<NewEnt
     Ok(Json(app.add(&u, &e).await?))
 }
 
-/// Remove a title from its tracker. It goes to the trash, where it can be restored.
+/// Remove a title from its tracker, and from every other year it is listed in. It goes to the trash, where it can be restored.
+/// To take it off some of its years only, use `PUT /api/v1/entries/{page_id}/years`.
 #[utoipa::path(delete, path = "/api/v1/entries/{page_id}", params(("page_id" = String, Path)), responses((status = 204), (status = 404, body = Problem)))]
 async fn remove(State(app): AppState, KeyUser(u): KeyUser, Path(page_id): Path<String>) -> Done {
     app.remove_title(&u, &page_id).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct ListIn {
+    /// Each needs a tracker.
+    years: Vec<i64>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct ListedIn {
+    /// A row the title still has. Another one than before if that one's year was left out.
+    page_id: String,
+}
+
+/// List a title in exactly these years.
+///
+/// Shows follow their air dates on their own, and movies the year they come out. Use this for a title without dates, or to
+/// go against them. It lasts until the dates change.
+#[utoipa::path(put, path = "/api/v1/entries/{page_id}/years", params(("page_id" = String, Path)), request_body = ListIn, responses((status = 200, body = ListedIn), (status = 400, body = Problem), (status = 404, body = Problem), (status = 409, body = Problem)))]
+async fn list_in(State(app): AppState, KeyUser(u): KeyUser, Path(page_id): Path<String>, body: Body<ListIn>) -> Reply<ListedIn> {
+    let Json(b) = body?;
+    app.only_here()?;
+    Ok(Json(ListedIn { page_id: app.list_in(&u, &page_id, &b.years).await? }))
 }
 
 fn found(yes: bool) -> Done {
@@ -814,6 +839,8 @@ pub struct Settings {
     browse_public: bool,
     /// Whether visitors can suggest titles.
     suggestions: bool,
+    /// The day timelines draw a line for each week on, such as `sunday`.
+    week_start: &'static str,
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -850,7 +877,7 @@ pub struct Event {
 #[utoipa::path(get, path = "/api/v1/settings", responses((status = 200, body = Settings), (status = 403, body = Problem)))]
 async fn settings(State(app): AppState, _u: FullKey) -> Reply<Settings> {
     let mut keys = vec![];
-    for name in ["notion_token", "tmdb_key", "browse_public", "suggestions"] {
+    for name in ["notion_token", "tmdb_key", "browse_public", "suggestions", "week_start"] {
         keys.push(SettingInfo { name, saved: app.setting(name).await?.is_some(), pinned: app.pinned(name).is_some() });
     }
     Ok(Json(Settings {
@@ -860,10 +887,11 @@ async fn settings(State(app): AppState, _u: FullKey) -> Reply<Settings> {
         titles_in_app: app.own(),
         browse_public: app.setting("browse_public").await?.as_deref() != Some("no"),
         suggestions: crate::suggest::is_open(),
+        week_start: crate::dates::WEEK_DAYS[crate::dates::week_start().to_monday_zero_offset() as usize],
     }))
 }
 
-/// Replace `notion_token` or `tmdb_key`, or set `browse_public` or `suggestions` to `yes` or `no`. Full access.
+/// Replace `notion_token` or `tmdb_key`, or set `browse_public` or `suggestions` to `yes` or `no`, or `week_start` to a day such as `sunday`. Full access.
 #[utoipa::path(put, path = "/api/v1/settings/{name}", params(("name" = String, Path)), request_body = Secret, responses((status = 204), (status = 400, body = Problem), (status = 403, body = Problem), (status = 404, body = Problem)))]
 async fn change_setting(State(app): AppState, FullKey(u): FullKey, Path(name): Path<String>, body: Body<Secret>) -> Done {
     let Json(b) = body?;
@@ -1372,6 +1400,8 @@ pub struct Created {
 ///
 /// Discord gets a picture of the title's card and a link, or an embed if `look` is `discord`. Any other address gets one JSON object with `event`, `text`, `title`, `type`, `season`, `tmdb_id`, `starts`, `ends`, `network`,
 /// `overview`, `tracker`, `person`, `link`, `image`, `poster`, `fields` (what the card shows, by name), `updates` (each with `field`, `now` and `new`) and `at`.
+///
+/// A webhook's own `titles` says what it is about: `all`, `shows` or `movies`. Nothing else reaches it, so two of them can send shows and movies to different channels.
 ///
 /// `this_week` goes out once a week, at the day and US Eastern time in `weekly`, and is left out when nothing starts. Discord gets a list and then a card for each title, or only the list when `look` is `link` and no more than five titles start. Any other
 /// address gets one object with `titles`, each like the above, and `from`, the first of the seven days.

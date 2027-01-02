@@ -4,14 +4,14 @@ use crate::{
     App, Outside,
     blocks::{Block, player},
     brand,
-    dates::{dated, day, eastern, long, today},
+    dates::{dated, day, eastern, long, today, week_start},
     error::Res,
     model::{Cell, Entry, Icon, Run, Tag},
     tracker::{origin, web_link},
     view::{Group, View, words},
 };
 use axum::response::{Html, IntoResponse, Response};
-use jiff::civil::Date;
+use jiff::civil::{Date, Weekday};
 use maud::{Html as Markup, html};
 use std::{
     collections::{BTreeSet, HashSet},
@@ -258,6 +258,11 @@ fn months(n: i32) -> jiff::Span {
     jiff::Span::new().months(n)
 }
 
+/// The starts of weeks, in days after the first of a month. One that starts with a month is left out, because the month's line is enough.
+fn weeks(first: Date, days: i64, start: Weekday) -> impl Iterator<Item = i64> {
+    first.series(jiff::Span::new().days(1)).zip(0..days).filter(move |(d, _)| d.weekday() == start && d.day() > 1).map(|(_, n)| n)
+}
+
 /// Drawn as SVG because each bar needs its own position, and the security policy refuses inline styles.
 /// Also returns the months it covers.
 fn timeline(v: &View, g: &Group, have: &HashSet<String>, hosts: &mut Hosts, next: &str) -> (Markup, Vec<Date>) {
@@ -302,6 +307,7 @@ fn timeline(v: &View, g: &Group, have: &HashSet<String>, hosts: &mut Hosts, next
                 }
                 div .months { @for m in &shown { span .{ "m" (m.days_in_month()) } data-from=(m) { span { (m.strftime("%B %Y")) } } } }
                 svg width=(width) height=(height) {
+                    @for x in weeks(first, width / DAY, week_start()).map(|n| n * DAY) { line .week x1=(x) x2=(x) y1="0" y2=(height) {} }
                     @for m in &shown { line .grid x1=(days(*m) * DAY) x2=(days(*m) * DAY) y1="0" y2=(height) {} }
                     @if (0..=width).contains(&now) {
                         line .now x1=(now) x2=(now) y1="0" y2=(height) {}
@@ -471,6 +477,13 @@ pub fn edit_link(to: &str, label: &str) -> Markup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn weeks_start_on_the_chosen_day() {
+        let of = |start| weeks("2027-01-01".parse().unwrap(), 45, start).collect::<Vec<_>>();
+        assert_eq!(of(Weekday::Sunday), [2, 9, 16, 23, 30, 37, 44]);
+        assert_eq!(of(Weekday::Monday), [3, 10, 17, 24, 38], "February starts on a Monday");
+    }
     use crate::view::{tests::sample, view};
     use serde_json::json;
     use std::collections::HashMap;

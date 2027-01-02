@@ -369,7 +369,9 @@ a.card.later { background: var(--shade-3); }
 .months > span { flex: none; padding: .45rem 0; border-bottom: 1px solid var(--line); }
 .months > span > span { position: sticky; left: .5rem; padding: 0 .5rem; }
 .m28 { width: 140px; } .m29 { width: 145px; } .m30 { width: 150px; } .m31 { width: 155px; }
-.timeline .grid { display: block; stroke: var(--thin); }
+.timeline .grid { display: block; stroke: var(--line); }
+.timeline .week { stroke: var(--thin); }
+.timeline.far .week { display: none; }
 .timeline .now { stroke: var(--highlight); stroke-width: 2; }
 .timeline .bar { fill: var(--shade-4); stroke: var(--line); }
 .timeline a:hover .bar { fill: var(--shade-5); }
@@ -390,6 +392,7 @@ hr { border: 0; border-top: 1px solid var(--line); margin: 1.5rem 0; }
 .heading .outward { display: flex; align-items: center; gap: .75rem; margin-left: auto; }
 .heading .outward button, .heading .outward .button { margin: 0; }
 .heading .outward + .remove { margin: 0; }
+@media (max-width: 680px) { .heading .outward + .remove { margin-left: auto; } }
 .remove { display: flex; align-items: center; margin-left: auto; }
 .remove label { cursor: pointer; }
 .remove .ask, .remove .sure { overflow: hidden; transition: max-width .38s cubic-bezier(.3, 1.2, .4, 1), opacity .22s, padding .3s, visibility .38s; }
@@ -397,8 +400,13 @@ hr { border: 0; border-top: 1px solid var(--line); margin: 1.5rem 0; }
 .remove .sure { display: flex; align-items: center; gap: .6rem; max-width: 0; opacity: 0; visibility: hidden; white-space: nowrap; color: var(--soft); font-size: .9rem; }
 .remove :checked ~ .ask { max-width: 0; opacity: 0; padding-inline: 0; visibility: hidden; }
 .remove :checked ~ .sure { max-width: 24rem; opacity: 1; visibility: visible; }
+/* With several years there are more buttons, which may need a line of their own */
+.remove.multi :checked ~ .sure { max-width: 32rem; }
+.heading .remove.multi:has(:checked) { margin-left: auto; }
+@media (max-width: 680px) { .remove.multi .sure { flex-wrap: wrap; justify-content: flex-end; } }
 .remove :focus-visible + .ask { outline: 2px solid var(--accent); outline-offset: 2px; }
-.remove .yes { padding: .4rem; border-radius: 99px; line-height: 0; border-color: var(--highlight); color: var(--highlight); margin: 2px 0; }
+.remove .sure button { flex: none; margin: 2px 0; }
+.remove .sure .yes { padding: .4rem; border-radius: 99px; line-height: 0; border-color: var(--highlight); color: var(--highlight); margin: 2px 0; }
 .remove .yes:hover { background: var(--highlight); color: var(--on-highlight); }
 .remove :checked ~ .sure .yes { animation: pop .45s .08s cubic-bezier(.3, 1.6, .5, 1) backwards; }
 .check { fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; flex: none; }

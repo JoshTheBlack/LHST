@@ -280,6 +280,18 @@ impl App {
         Ok(t)
     }
 
+    /// Takes a title off this row's year and leaves it in its others.
+    pub async fn remove_from_year(&self, user: &User, page_id: &str) -> Res<Tracker> {
+        self.only_here()?;
+        let (e, t) = self.title_page(page_id).await?;
+        let others: Vec<i64> = self.also_listed(&self.own_title(&e.row.page_id).await?).await?.into_iter().map(|a| a.0).collect();
+        if others.is_empty() {
+            return Err(Fail::bad("It isn't listed in any other year."));
+        }
+        self.list_in(user, &e.row.page_id, &others).await?;
+        Ok(t)
+    }
+
     /// What is written on a page, below its fields.
     pub async fn blocks(&self, id: &str, depth: usize, budget: &mut usize) -> Res<Vec<Block>> {
         let mut out = vec![];
@@ -622,6 +634,15 @@ pub async fn title_view(app: &Arc<App>, user: Option<&User>, (mut e, t): (Entry,
     let card = app.public_card(&e, &t, kept.as_ref()).await.map_err(|f| f.log()).ok();
     let share = app.shared(&e, card.as_ref().map(|(_, version)| version.as_str()));
     let item = kept.as_ref().and_then(|k| Item::read(&k.item));
+    let (all_years, listed) = if kept.is_some() && m.edit == "fields" {
+        let sorted = |mut y: Vec<i64>| {
+            y.sort_unstable();
+            y
+        };
+        (sorted(app.trackers().await?.iter().map(|t| t.year).collect()), sorted(also.iter().map(|a| a.0).chain([t.year]).collect()))
+    } else {
+        Default::default()
+    };
     let mut form_shown = false;
     let mut parts: Vec<Markup> = vec![];
     for run in pieces.chunk_by(|a, b| a.is_row() && b.is_row()) {
@@ -636,7 +657,7 @@ pub async fn title_view(app: &Arc<App>, user: Option<&User>, (mut e, t): (Entry,
                     } @else if editor.is_some() { p { a .button href=(to("art")) { "Add artwork" } } }
                 }
             },
-            "@title" => heading(app, &e, !also.is_empty(), (user.is_some(), editor), &have, &mut hosts, m.view, (&share, item)),
+            "@title" => heading(app, &e, (!also.is_empty()).then_some(t.year), (user.is_some(), editor), &have, &mut hosts, m.view, (&share, item)),
             "@videos" => {
                 let pencil = to("videos");
                 let pencil = editor.map(|_| pencil.as_str());
@@ -659,7 +680,7 @@ pub async fn title_view(app: &Arc<App>, user: Option<&User>, (mut e, t): (Entry,
             // While the fields are being edited, one form stands in for all of them.
             _ if m.edit == "fields" && editor.is_some() => {
                 if std::mem::replace(&mut form_shown, true) { continue }
-                html! { section .part #fields { (state("fields")) @if let Some(u) = editor { (edit::fields_form(u, &e, &fields, &now, m.boxes.unwrap_or(&now), m.view, &back("fields"))) } } }
+                html! { section .part #fields { (state("fields")) @if let Some(u) = editor { (edit::fields_form(u, &e, &fields, &now, m.boxes.unwrap_or(&now), (&all_years, &listed), (m.view, &back("fields")))) } } }
             }
             _ if piece.is_row() => {
                 let first = !std::mem::replace(&mut form_shown, true);
@@ -752,7 +773,7 @@ pub async fn details(State(app): State<Arc<App>>, Visitor(user): Visitor, Path(i
 fn heading(
     app: &App,
     e: &Entry,
-    several: bool,
+    several: Option<i64>,
     (signed_in, editor): (bool, Option<&User>),
     have: &HashSet<String>,
     hosts: &mut Hosts,
@@ -766,18 +787,26 @@ fn heading(
                 @if let Some(i) = item { (on_tmdb(i.kind, i.id)) }
                 @if signed_in && !app.own() && web_link(&e.row.url, true).is_ok() { a .button href=(e.row.url) target="_blank" rel="noopener noreferrer" { "Open in Notion ↗" } }
                 span #share hidden { (share) }
-                button type="button" data-copy="share" title="Copy a link to paste into Discord" hidden { "Share" }
+                span #address hidden { (app.title_link(&e.row.page_id)) }
+                button type="button" data-copy="share" title="Copy the title as a link, for Discord" hidden { "Discord Link" }
+                button type="button" data-copy="address" title="Copy the address of this page" hidden { "Share" }
             }
             @if let Some(u) = editor {
-                form .remove method="post" action={ "/title/" (e.row.page_id) } {
+                form .remove .multi[several.is_some()] method="post" action={ "/title/" (e.row.page_id) } {
                     (csrf(u))
                     input type="hidden" name="v" value=(view);
                     // Ticking this hidden box is what slides the question open, so no script is needed.
                     input .hidden #sure type="checkbox" autocomplete="off" aria-label="Remove this title";
                     label .button.ask for="sure" { "Remove" }
                     span .sure {
-                        span { @if several { "Move to the trash, in every year?" } @else if app.own() { "Move to the trash?" } @else { "Move to Notion’s trash?" } }
+                        @if let Some(year) = several {
+                            span { "Remove from" }
+                            button name="only" value=(year) { (year) " only" }
+                            button name="only" value="" { "Every year" }
+                        } @else {
+                        span { @if app.own() { "Move to the trash?" } @else { "Move to Notion’s trash?" } }
                         button .yes aria-label={ "Yes, remove " (e.row.title) } title="Yes, remove it" { (check()) }
+                        }
                         label .button.quiet for="sure" { "Keep" }
                     }
                 }
@@ -841,7 +870,7 @@ pub async fn sample_page(app: &App, pieces: &[Piece]) -> Res<Response> {
 }
 
 pub async fn remove(State(app): State<Arc<App>>, Path(id): Path<String>, s: Submitted) -> Res<Redirect> {
-    let t = app.remove_title(&s.user, &id).await?;
+    let t = if s.form.get("only").is_empty() { app.remove_title(&s.user, &id).await? } else { app.remove_from_year(&s.user, &id).await? };
     Ok(Redirect::to(&format!("{}&removed=1", back_to(&t, s.form.get("v")))))
 }
 

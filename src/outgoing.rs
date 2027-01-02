@@ -178,6 +178,41 @@ impl Look {
     }
 }
 
+/// Which titles a webhook is about, so that shows and movies can go to different channels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Only {
+    #[default]
+    All,
+    Shows,
+    Movies,
+}
+
+/// Each with its name, and what it is called on the page.
+const ONLY: [(Only, &str, &str); 3] = [(Only::All, "all", "Shows and movies"), (Only::Shows, "shows", "Only shows"), (Only::Movies, "movies", "Only movies")];
+
+impl Only {
+    fn name(self) -> &'static str {
+        ONLY.iter().find(|o| o.0 == self).map_or("all", |o| o.1)
+    }
+
+    fn named(name: &str) -> Self {
+        ONLY.iter().find(|o| o.1 == name).map(|o| o.0).unwrap_or_default()
+    }
+
+    fn has(self, movie: bool) -> bool {
+        match self {
+            Self::All => true,
+            Self::Shows => !movie,
+            Self::Movies => movie,
+        }
+    }
+}
+
+fn is_movie(category: &str) -> bool {
+    category.contains("Movie")
+}
+
 /// An app that gets told. Its address is a secret, so only where it leads is ever shown.
 #[derive(Clone, Serialize, ToSchema)]
 pub struct Outgoing {
@@ -191,6 +226,8 @@ pub struct Outgoing {
     pub events: Vec<Event>,
     /// Texts to use instead of the usual ones.
     pub messages: BTreeMap<Event, String>,
+    /// Which titles it gets messages about.
+    pub titles: Only,
     pub look: Look,
     /// When the weekly message goes out, for webhooks that send it.
     pub weekly: Weekly,
@@ -216,6 +253,8 @@ pub struct Settings {
     pub events: Option<Vec<Event>>,
     /// Texts to use instead of the usual ones, by event. They can contain {title}, {season}, {tracker}, {person}, {app} and {link}.
     pub messages: Option<BTreeMap<Event, String>>,
+    /// Which titles to tell it about. The rest are left out of every message.
+    pub titles: Option<Only>,
     /// How titles are shown, which matters to Discord only.
     pub look: Option<Look>,
     /// When `this_week` goes out.
@@ -492,7 +531,7 @@ impl App {
     pub async fn outgoing(&self) -> Res<Vec<Outgoing>> {
         let rows = self
             .db()
-            .rows("SELECT id, name, url, events, messages, paused, made_by, created, used, problem, weekly, due, look FROM outgoing ORDER BY created DESC, id", &[])
+            .rows("SELECT id, name, url, events, messages, paused, made_by, created, used, problem, weekly, due, look, titles FROM outgoing ORDER BY created DESC, id", &[])
             .await?;
         let read = |r| {
             // Missing if APP_KEY was changed, and then it can only be entered again.
@@ -505,6 +544,7 @@ impl App {
                 discord: u.as_ref().is_some_and(is_discord),
                 events: parsed(&text(r, "events")),
                 messages: parsed(&text(r, "messages")),
+                titles: Only::named(&text(r, "titles")),
                 look: Look::named(&text(r, "look")),
                 weekly: parsed(&text(r, "weekly")),
                 due: text(r, "due").parse().unwrap_or(0),
@@ -560,6 +600,7 @@ impl App {
         if let Some(a) = address {
             self.check_address(a)?;
         }
+        let titles = s.titles.or(old.as_ref().map(|o| o.titles)).unwrap_or_default();
         let look = s.look.or(old.as_ref().map(|o| o.look)).unwrap_or_default();
         let mut weekly = s.weekly.or(old.as_ref().map(|o| o.weekly.clone())).unwrap_or_default();
         let due = weekly.at().and_then(|_| weekly.next(now())).ok_or_else(|| Fail::bad("Enter the time as hours and minutes, such as 09:00."))?;
@@ -571,8 +612,8 @@ impl App {
             let sealed = self.vault.seal("outgoing", address.ok_or_else(|| Fail::bad("Enter the address to send to."))?);
             let id = new_id();
             db.run(
-                "INSERT INTO outgoing (id, name, url, events, messages, paused, made_by, created, weekly, due, look, used, problem) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '')",
-                vals![&id, &name, sealed, json(&events), json(&messages), i64::from(paused), by.name.chars().take(190).collect::<String>(), now(), json(&weekly), due.to_string(), look.name()],
+                "INSERT INTO outgoing (id, name, url, events, messages, paused, made_by, created, weekly, due, look, titles, used, problem) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '')",
+                vals![&id, &name, sealed, json(&events), json(&messages), i64::from(paused), by.name.chars().take(190).collect::<String>(), now(), json(&weekly), due.to_string(), look.name(), titles.name()],
             )
             .await?;
             self.told.notify_one();
@@ -580,8 +621,8 @@ impl App {
             return Ok(id);
         };
         db.run(
-            "UPDATE outgoing SET name = ?, events = ?, messages = ?, paused = ?, weekly = ?, due = ?, look = ? WHERE id = ?",
-            vals![&name, json(&events), json(&messages), i64::from(paused), json(&weekly), due.to_string(), look.name(), &old.id],
+            "UPDATE outgoing SET name = ?, events = ?, messages = ?, paused = ?, weekly = ?, due = ?, look = ?, titles = ? WHERE id = ?",
+            vals![&name, json(&events), json(&messages), i64::from(paused), json(&weekly), due.to_string(), look.name(), titles.name(), &old.id],
         )
         .await?;
         self.told.notify_one();
@@ -594,7 +635,7 @@ impl App {
             db.run("UPDATE outgoing SET problem = '' WHERE id = ?", vals![&old.id]).await?;
             self.record(&by.name, &format!("{} the outgoing webhook “{name}”", if paused { "Paused" } else { "Resumed" })).await;
         }
-        if address.is_some() || name != old.name || events != old.events || messages != old.messages || weekly != old.weekly || look != old.look {
+        if address.is_some() || name != old.name || events != old.events || messages != old.messages || weekly != old.weekly || look != old.look || titles != old.titles {
             self.record(&by.name, &format!("Changed the outgoing webhook “{name}”")).await;
         }
         Ok(old.id)
@@ -646,13 +687,13 @@ impl App {
     }
 
     /// The titles that start in the seven days from this date on, earliest first. Those filed under TBD don't count, because their date isn't settled.
-    async fn starting(&self, from: Date) -> Res<Vec<String>> {
+    async fn starting(&self, from: Date, only: Only) -> Res<Vec<String>> {
         let end = from.saturating_add(jiff::Span::new().days(7));
         let mut found = BTreeMap::new();
         for t in self.trackers().await? {
             for e in self.entries(&t.source).await?.iter() {
                 let settled = !matches!(e.cell("Quarter"), Some(Cell::Tags(t)) if t.iter().any(|t| t.name == "TBD"));
-                if settled && day(&e.row.start).is_some_and(|d| d >= from && d < end) {
+                if settled && only.has(is_movie(&e.row.category)) && day(&e.row.start).is_some_and(|d| d >= from && d < end) {
                     // In Notion, a title that runs into another year is listed in both.
                     found.entry((e.row.start.clone(), e.row.title.clone(), e.row.season.clone())).or_insert(e.row.page_id.clone());
                 }
@@ -684,7 +725,7 @@ impl App {
                 let date = jiff::Timestamp::from_second(due).map(|t| eastern().to_datetime(t).date());
                 // After a long outage it would be about a week that is partly over.
                 if let Some(from) = date.ok().filter(|_| time - due < PATIENCE) {
-                    let titles = self.starting(from).await?;
+                    let titles = self.starting(from, o.titles).await?;
                     if !titles.is_empty() {
                         let about = from.to_string();
                         let args = vals![row_key(&o.id, Event::ThisWeek, &about), &o.id, Event::ThisWeek.about().name, &about, time, time];
@@ -704,7 +745,7 @@ impl App {
     /// The message about a week.
     async fn week(self: &Arc<Self>, o: &Outgoing, from: Date) -> Res<Option<Body>> {
         let mut cards = vec![];
-        let titles = self.starting(from).await?;
+        let titles = self.starting(from, o.titles).await?;
         for id in &titles {
             cards.extend(self.card(Event::ThisWeek, id).await?);
         }
@@ -751,6 +792,9 @@ impl App {
             return self.week(o, from).await;
         }
         let Some(card) = self.card(event, about).await? else { return Ok(None) };
+        if !o.titles.has(card.movie) {
+            return Ok(None);
+        }
         // The cards of a week come under its list, which has the text and made the sound.
         let (template, quiet) = if event == Event::ThisWeek { ("", true) } else { (o.template(event), false) };
         Ok(Some(self.body(o, event.about().name, template, &card, quiet).await?))
@@ -778,9 +822,16 @@ impl App {
     /// Sends this week's message now, and says what is wrong if it doesn't arrive.
     pub async fn send_week(self: &Arc<Self>, id: &str) -> Res<()> {
         let o = self.one_outgoing(id).await?;
-        let Some(body) = self.week(&o, today()).await? else { return Err(Fail::bad("Nothing starts in the next seven days, so there's nothing to send.")) };
+        let Some(body) = self.week(&o, today()).await? else {
+            let what = match o.titles {
+                Only::All => "Nothing starts",
+                Only::Shows => "No shows start",
+                Only::Movies => "No movies start",
+            };
+            return Err(Fail::bad(format!("{what} in the next seven days, so there's nothing to send.")));
+        };
         self.deliver_now(&o, body).await?;
-        self.queue_cards(&o, &self.starting(today()).await?, now()).await?;
+        self.queue_cards(&o, &self.starting(today(), o.titles).await?, now()).await?;
         self.told.notify_one();
         Ok(())
     }
@@ -889,7 +940,7 @@ impl App {
         let title_at = view.fields.iter().take_while(|f| f.name != "Title").filter(|f| e.cell(&f.name).is_some()).count();
         let lines = view.fields.iter().filter(|f| f.name != "Title").filter_map(|f| shown(&f.name, &f.label)).collect();
         Ok(Card {
-            movie: e.row.category.contains("Movie"),
+            movie: is_movie(&e.row.category),
             title: e.row.title.clone(),
             season: e.row.season.clone(),
             tmdb_id: own.and_then(|o| Item::read(&o.item)).map(|i| i.id),
@@ -1113,12 +1164,12 @@ impl App {
         let mut newest: Option<(String, String)> = None;
         for t in self.trackers().await? {
             for e in self.entries(&t.source).await?.iter() {
-                if newest.as_ref().is_none_or(|(at, _)| e.row.created > *at) {
+                if o.titles.has(is_movie(&e.row.category)) && newest.as_ref().is_none_or(|(at, _)| e.row.created > *at) {
                     newest = Some((e.row.created.clone(), e.row.page_id.clone()));
                 }
             }
         }
-        let Some((_, page)) = newest else { return Err(Fail::bad("Add a title first, so that there's something to send.")) };
+        let Some((_, page)) = newest else { return Err(Fail::bad("There's no title on the tracker yet that this webhook would tell about.")) };
         let card = self.card(Event::Added, &page).await?.ok_or_else(|| Fail::new(404, "That title was just removed. Please try again."))?;
         let body = self.body(&o, "test", "This is a test from {app}.", &card, false).await?;
         self.deliver_now(&o, body).await
@@ -1161,6 +1212,10 @@ pub async fn section(app: &App, user: &User) -> Res<Markup> {
                 label .field { span { "Address" }
                     input type="url" name="address" autocomplete="off" required[o.is_none()] maxlength="2000" placeholder=(if o.is_some() { "Leave empty to keep the present one" } else { "https://discord.com/api/webhooks/…" });
                     @if o.is_none() { em .hint { "In Discord: the channel's settings → Integrations → Webhooks → Copy Webhook URL. Any other address gets JSON." } }
+                }
+                fieldset .which { legend { "Titles" }
+                    @for (k, name, label) in ONLY { label .tick { input type="radio" name="titles" value=(name) checked[o.map(|o| o.titles).unwrap_or_default() == k]; span { (label) } } }
+                    em .hint { "To send shows and movies to different channels, make a webhook for each." }
                 }
                 fieldset .events { legend { "Send a message when" }
                     @for k in &EVENTS {
@@ -1210,7 +1265,7 @@ pub async fn section(app: &App, user: &User) -> Res<Markup> {
                                 @if o.paused { span .tag { "Paused" } (button(o, "out-resume", "Resume")) } @else { @if o.due > 0 { (button(o, "out-week", "Send this week's now")) } (button(o, "out-test", "Send a test")) (button(o, "out-pause", "Pause")) }
                                 (button(o, "out-remove", "Remove"))
                             }
-                            details { summary { (o.events.iter().map(|e| e.about().label).collect::<Vec<_>>().join(" · ")) } (form(Some(o))) }
+                            details { summary { @if o.titles != Only::All { (ONLY.iter().find(|k| k.0 == o.titles).map_or("", |k| k.2)) " · " } (o.events.iter().map(|e| e.about().label).collect::<Vec<_>>().join(" · ")) } (form(Some(o))) }
                         }
                     }
                 }
@@ -1228,7 +1283,8 @@ pub async fn change(app: &Arc<App>, user: &User, f: &Fields) -> Res<&'static str
         let messages = EVENTS.iter().map(|k| (k.event, f.get(&format!("message:{}", k.name)).to_string())).collect();
         let weekly = DAYS.iter().find(|(_, n)| n.eq_ignore_ascii_case(f.get("day"))).map(|(day, _)| Weekly { day: *day, time: f.get("time").into() });
         let look = Some(Look::named(f.get("look")));
-        Settings { name: Some(f.get("name").into()), address: Some(f.get("address").into()), events: Some(events), messages: Some(messages), look, weekly, paused: None }
+        let titles = Some(Only::named(f.get("titles")));
+        Settings { name: Some(f.get("name").into()), address: Some(f.get("address").into()), events: Some(events), messages: Some(messages), titles, look, weekly, paused: None }
     };
     let pause = |paused| Settings { paused: Some(paused), ..Default::default() };
     match f.get("do") {
